@@ -1,0 +1,22 @@
+[project]
+name = "noise-detect-tool"
+version = "0.1.0"
+description = "USB grayscale camera white-spot counting desktop application"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "matplotlib>=3.8",
+  "numpy>=1.26",
+  "opencv-python>=4.9",
+  "PySide6>=6.7",
+]
+
+[dependency-groups]
+dev = [
+    "pyinstaller>=6.21.0",
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

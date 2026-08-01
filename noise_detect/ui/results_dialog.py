@@ -1,0 +1,463 @@
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Literal
+
+import numpy as np  # type: ignore[import-not-found]
+from matplotlib import font_manager  # type: ignore[import-not-found]
+from matplotlib.backend_bases import MouseEvent  # type: ignore[import-not-found]
+from matplotlib.backends.backend_qt import (  # type: ignore[import-not-found]
+    NavigationToolbar2QT,
+)
+from matplotlib.backends.backend_qtagg import (  # type: ignore[import-not-found]
+    FigureCanvasQTAgg,
+)
+from matplotlib.figure import Figure  # type: ignore[import-not-found]
+from matplotlib.font_manager import FontProperties  # type: ignore[import-not-found]
+from matplotlib.ticker import MaxNLocator  # type: ignore[import-not-found]
+from PySide6.QtCore import Qt, QUrl  # type: ignore[import-not-found]
+from PySide6.QtGui import QDesktopServices, QPixmap
+from PySide6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from noise_detect.models import FrameRecord
+from noise_detect.recording.metrics import (  # type: ignore[import-not-found]
+    RecordingMetrics,
+    calculate_metrics,
+)
+
+
+def chinese_font_properties() -> FontProperties:
+    """Select an installed CJK font so Matplotlib can render Chinese text."""
+    preferred_families = (
+        "PingFang SC",
+        "Hiragino Sans GB",
+        "Heiti SC",
+        "Arial Unicode MS",
+        "Microsoft YaHei",
+        "SimHei",
+        "Noto Sans CJK SC",
+    )
+    installed = {font.name: font.fname for font in font_manager.fontManager.ttflist}
+    for family in preferred_families:
+        path = installed.get(family)
+        if path:
+            return FontProperties(fname=path)
+    return FontProperties(family="sans-serif")
+
+
+class ResultsDialog(QDialog):
+    """Interactive line chart shown after recording stops."""
+
+    WINDOW_SIZE_OPTIONS = (50, 100, 250, 500, 1000)
+    HOVER_DISTANCE_PIXELS = 12.0
+
+    def __init__(
+        self,
+        records: Sequence[FrameRecord],
+        output_directory: Path,
+        parent: QWidget | None = None,
+        *,
+        duration_seconds: float | None = None,
+        source_fps: float | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.records = tuple(records)
+        self.output_directory = output_directory
+        self.window_index = 0
+        self.visible_records: tuple[FrameRecord, ...] = ()
+        self.hovered_record: FrameRecord | None = None
+        self.chart_font = chinese_font_properties()
+        self.metrics = calculate_metrics(
+            self.records,
+            duration_seconds=duration_seconds,
+            source_fps=source_fps,
+        )
+
+        self.setWindowTitle("逐帧光斑统计折线图")
+        self.resize(1180, 760)
+        self.setModal(True)
+        self._build_ui()
+        self._render_chart()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+
+        toolbar_row = QHBoxLayout()
+        self.metric_labels: dict[str, QLabel] = {}
+        for key, text, tooltip in self._metric_presentations(self.metrics):
+            label = QLabel(text)
+            label.setStyleSheet(
+                "QLabel { font-weight: 600; padding: 4px 7px; "
+                "border-radius: 5px; } "
+                "QLabel:hover { background: rgba(37, 99, 235, 0.10); }"
+            )
+            label.setToolTip(tooltip)
+            label.setCursor(Qt.CursorShape.WhatsThisCursor)
+            toolbar_row.addWidget(label)
+            self.metric_labels[key] = label
+        toolbar_row.addStretch(1)
+        toolbar_row.addWidget(QLabel("每屏显示："))
+
+        self.window_size_combo = QComboBox()
+        for size in self.WINDOW_SIZE_OPTIONS:
+            self.window_size_combo.addItem(f"{size} 帧", size)
+        self.window_size_combo.addItem("全部帧", 0)
+        self.window_size_combo.setCurrentText("250 帧")
+        self.window_size_combo.currentIndexChanged.connect(self._window_size_changed)
+        toolbar_row.addWidget(self.window_size_combo)
+        root.addLayout(toolbar_row)
+
+        self.figure = Figure(figsize=(10, 6), dpi=100, layout="constrained")
+        self.canvas = FigureCanvasQTAgg(self.figure)
+        self.axes = self.figure.subplots()
+        self.navigation_toolbar = NavigationToolbar2QT(self.canvas, self)
+        self.navigation_toolbar.setToolTip(
+            "可使用缩放、平移和复位工具调整折线图显示范围"
+        )
+        root.addWidget(self.navigation_toolbar)
+        root.addWidget(self.canvas, 1)
+
+        self.hover_label = QLabel("将鼠标移动到折线数据点，可查看帧序号和光斑数")
+        self.hover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.hover_label.setMinimumHeight(30)
+        self.hover_label.setStyleSheet("font-weight: 600;")
+        root.addWidget(self.hover_label)
+
+        footer = QHBoxLayout()
+        self.previous_button = QPushButton("上一段")
+        self.next_button = QPushButton("下一段")
+        self.range_label = QLabel()
+        self.open_image_button = QPushButton("查看当前帧图片")
+        close_button = QPushButton("关闭")
+
+        self.previous_button.clicked.connect(self._previous_window)
+        self.next_button.clicked.connect(self._next_window)
+        self.open_image_button.clicked.connect(self._open_hovered_image)
+        close_button.clicked.connect(self.accept)
+
+        footer.addWidget(self.previous_button)
+        footer.addWidget(self.next_button)
+        footer.addWidget(self.range_label)
+        footer.addStretch(1)
+        footer.addWidget(self.open_image_button)
+        footer.addWidget(close_button)
+        root.addLayout(footer)
+
+        self.canvas.mpl_connect("motion_notify_event", self._handle_hover)
+        self.canvas.mpl_connect("figure_leave_event", self._clear_hover)
+
+    @property
+    def window_size(self) -> int:
+        value = self.window_size_combo.currentData()
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            return 250
+        return len(self.records) if parsed == 0 else parsed
+
+    @property
+    def window_count(self) -> int:
+        if not self.records:
+            return 1
+        size = max(1, self.window_size)
+        return (len(self.records) + size - 1) // size
+
+    def _render_chart(self) -> None:
+        self.window_index = min(max(self.window_index, 0), self.window_count - 1)
+        start = self.window_index * max(1, self.window_size)
+        end = start + max(1, self.window_size)
+        self.visible_records = self.records[start:end]
+        self.hovered_record = None
+
+        self.axes.clear()
+        if self.visible_records:
+            frame_indices = [record.frame_index for record in self.visible_records]
+            spot_counts = [record.spot_count for record in self.visible_records]
+            show_markers = len(self.visible_records) <= 500
+            self.line = self.axes.plot(
+                frame_indices,
+                spot_counts,
+                color="#2563eb",
+                linewidth=1.25,
+                marker="o" if show_markers else None,
+                markersize=3.5 if show_markers else 0,
+                markerfacecolor="#ffffff",
+                markeredgecolor="#2563eb",
+                markeredgewidth=1.0,
+            )[0]
+            self.axes.set_xlim(frame_indices[0], frame_indices[-1] or 1)
+        else:
+            self.line = self.axes.plot([], [])[0]
+            self.axes.text(
+                0.5,
+                0.5,
+                "本次记录没有有效帧",
+                transform=self.axes.transAxes,
+                horizontalalignment="center",
+                verticalalignment="center",
+            )
+
+        self.axes.set_title("每帧白色光斑数量", fontproperties=self.chart_font)
+        self.axes.set_xlabel("帧序号", fontproperties=self.chart_font)
+        self.axes.set_ylabel("光斑数", fontproperties=self.chart_font)
+        self.axes.xaxis.set_major_locator(MaxNLocator(integer=True))
+        self.axes.yaxis.set_major_locator(MaxNLocator(integer=True))
+        self.axes.grid(True, alpha=0.25)
+
+        self.annotation = self.axes.annotate(
+            "",
+            xy=(0, 0),
+            xytext=(14, 18),
+            textcoords="offset points",
+            bbox={"boxstyle": "round,pad=0.45", "fc": "white", "ec": "#2563eb"},
+            arrowprops={"arrowstyle": "->", "color": "#2563eb"},
+            annotation_clip=True,
+            fontsize=10,
+            fontproperties=self.chart_font,
+            zorder=5,
+        )
+        # Hover text must not participate in constrained-layout calculations;
+        # otherwise changing its text can resize and visually stretch the chart.
+        self.annotation.set_in_layout(False)
+        self.annotation.set_visible(False)
+
+        if self.visible_records:
+            first = self.visible_records[0].frame_index
+            last = self.visible_records[-1].frame_index
+            self.range_label.setText(
+                f"帧 {first}–{last} · 第 {self.window_index + 1}/{self.window_count} 段"
+            )
+        else:
+            self.range_label.setText("无数据")
+
+        self.previous_button.setEnabled(self.window_index > 0)
+        self.next_button.setEnabled(self.window_index + 1 < self.window_count)
+        self.open_image_button.setEnabled(False)
+        self.hover_label.setText("将鼠标移动到折线数据点，可查看帧序号和光斑数")
+        self.canvas.draw_idle()
+
+    @staticmethod
+    def _metric_presentations(
+        metrics: RecordingMetrics,
+    ) -> tuple[tuple[str, str, str], ...]:
+        return (
+            (
+                "total_frames",
+                f"总帧 {metrics.total_frames}",
+                "本次记录成功保存并参与统计的画面总帧数。",
+            ),
+            (
+                "active_rate",
+                f"活跃率 {metrics.active_rate:.2%}",
+                "至少检测到 1 个光斑的帧数 ÷ 总帧数，表示检测到光斑的时间占比。",
+            ),
+            (
+                "nonzero_median",
+                f"非零中位数 {metrics.nonzero_median:g}",
+                "只统计光斑数大于 0 的帧，其中位数表示活跃帧的典型光斑数量，不受大量 0 和极端尖峰明显影响。",
+            ),
+            (
+                "nonzero_p95",
+                f"非零 P95 {metrics.nonzero_p95:g}",
+                "只统计非零帧；约 95% 的活跃帧光斑数不超过该值，用于描述活跃帧的高位水平。",
+            ),
+            (
+                "spike_rate",
+                f"尖峰率(≥{metrics.spike_threshold}) {metrics.spike_rate:.2%}",
+                f"光斑数达到或超过 {metrics.spike_threshold} 的帧数 ÷ 总帧数，表示高光斑尖峰出现的频率。",
+            ),
+            (
+                "total_spots",
+                f"总光斑 {metrics.total_spots}",
+                "所有帧检测光斑数的累计总和；同一个持续光斑可能在连续多帧中被重复计数。",
+            ),
+            (
+                "spots_per_second",
+                f"每秒 {metrics.spots_per_second:.2f}",
+                "按相机 FPS 将记录切分为每秒帧组，分别累加各组光斑数后取算术平均；末组不足一秒时直接使用实际光斑数，不按完整一秒折算。",
+            ),
+            (
+                "spots_per_minute",
+                f"每分钟 {metrics.spots_per_minute:.2f}",
+                "按相机 FPS × 60 将记录切分为每分钟帧组，分别累加各组光斑数后取算术平均；末组不足一分钟时直接使用实际光斑数，不按完整一分钟折算。",
+            ),
+        )
+
+    def _handle_hover(self, event: MouseEvent) -> None:
+        if not self.visible_records:
+            self._clear_hover()
+            return
+        if event.inaxes is not self.axes or event.x is None or event.y is None:
+            self._clear_hover()
+            return
+
+        data_points = np.asarray(
+            [
+                (record.frame_index, record.spot_count)
+                for record in self.visible_records
+            ],
+            dtype=np.float64,
+        )
+        pixel_points = self.axes.transData.transform(data_points)
+        mouse = np.asarray([event.x, event.y], dtype=np.float64)
+        distances = np.linalg.norm(pixel_points - mouse, axis=1)
+        if distances.size == 0:
+            self._clear_hover()
+            return
+        nearest_index = distances.tolist().index(min(distances))
+        if distances[nearest_index] > self.HOVER_DISTANCE_PIXELS:
+            self._clear_hover()
+            return
+
+        record = self.visible_records[nearest_index]
+        self.hovered_record = record
+        self.annotation.xy = (record.frame_index, record.spot_count)
+        nearest_pixel = pixel_points[nearest_index].tolist()
+        if len(nearest_pixel) != 2:
+            self._clear_hover()
+            return
+        point_x, point_y = nearest_pixel
+        if not isinstance(point_x, (int, float)) or not isinstance(
+            point_y, (int, float)
+        ):
+            self._clear_hover()
+            return
+        offset, horizontal_alignment, vertical_alignment = (
+            self._adaptive_annotation_position(point_x, point_y)
+        )
+        self.annotation.set_position(offset)
+        self.annotation.set_horizontalalignment(horizontal_alignment)
+        self.annotation.set_verticalalignment(vertical_alignment)
+        self.annotation.set_text(
+            f"帧序号：{record.frame_index}\n光斑数：{record.spot_count}"
+        )
+        self.annotation.set_visible(True)
+        self.hover_label.setText(
+            f"第 {record.frame_index} 帧 · 检测到 {record.spot_count} 个光斑 · "
+            f"经过时间 {record.elapsed_seconds:.3f} 秒"
+        )
+        self.open_image_button.setEnabled(True)
+        self.canvas.draw_idle()
+
+    def _adaptive_annotation_position(
+        self,
+        point_x: float,
+        point_y: float,
+    ) -> tuple[
+        tuple[int, int],
+        Literal["left", "right"],
+        Literal["bottom", "top"],
+    ]:
+        """Place the tooltip toward the chart interior near every edge."""
+        axes_bounds = self.axes.get_window_extent()
+        place_left = point_x > axes_bounds.x0 + axes_bounds.width / 2
+        place_below = point_y > axes_bounds.y0 + axes_bounds.height / 2
+        horizontal_offset = -16 if place_left else 16
+        vertical_offset = -16 if place_below else 16
+        horizontal_alignment = "right" if place_left else "left"
+        vertical_alignment = "top" if place_below else "bottom"
+        return (
+            (horizontal_offset, vertical_offset),
+            horizontal_alignment,
+            vertical_alignment,
+        )
+
+    def _clear_hover(self, _event: object | None = None) -> None:
+        if hasattr(self, "annotation"):
+            self.annotation.set_visible(False)
+        self.hovered_record = None
+        self.open_image_button.setEnabled(False)
+        self.hover_label.setText("将鼠标移动到折线数据点，可查看帧序号和光斑数")
+        self.canvas.draw_idle()
+
+    def _window_size_changed(self) -> None:
+        self.window_index = 0
+        self._render_chart()
+
+    def _previous_window(self) -> None:
+        self.window_index -= 1
+        self._render_chart()
+
+    def _next_window(self) -> None:
+        self.window_index += 1
+        self._render_chart()
+
+    def _open_hovered_image(self) -> None:
+        record = self.hovered_record
+        if record is None:
+            QMessageBox.information(self, "未选择帧", "请将鼠标移动到一个数据点。")
+            return
+        image_path = self.output_directory / record.image_path
+        if not image_path.exists():
+            QMessageBox.warning(
+                self,
+                "图片不存在",
+                f"找不到第 {record.frame_index} 帧图片：\n{image_path}",
+            )
+            return
+        preview = ImagePreviewDialog(
+            record.frame_index,
+            record.spot_count,
+            image_path,
+            self,
+        )
+        preview.exec()
+
+
+class ImagePreviewDialog(QDialog):
+    def __init__(
+        self,
+        frame_index: int,
+        spot_count: int,
+        image_path: Path,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.image_path = image_path
+        self.setWindowTitle(f"第 {frame_index} 帧 · 光斑数 {spot_count}")
+        self.resize(960, 700)
+
+        root = QVBoxLayout(self)
+        title = QLabel(f"帧序号：{frame_index}　检测光斑数：{spot_count}")
+        title.setStyleSheet("font-size: 16px; font-weight: 600;")
+        root.addWidget(title)
+
+        image_label = QLabel()
+        image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        image_label.setStyleSheet(
+            "background: #111827; outline: 1px solid rgba(255,255,255,0.1);"
+        )
+        pixmap = QPixmap(str(image_path))
+        image_label.setPixmap(
+            pixmap.scaled(
+                920,
+                600,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        )
+        root.addWidget(image_label, 1)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        open_file_button = QPushButton("用系统应用打开")
+        close_button = QPushButton("关闭")
+        open_file_button.clicked.connect(self._open_file)
+        close_button.clicked.connect(self.accept)
+        buttons.addWidget(open_file_button)
+        buttons.addWidget(close_button)
+        root.addLayout(buttons)
+
+    def _open_file(self) -> None:
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.image_path))):
+            QMessageBox.warning(self, "无法打开", f"无法打开图片：\n{self.image_path}")
