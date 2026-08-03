@@ -11,7 +11,9 @@ from PySide6.QtGui import (  # type: ignore[import-not-found]
     QResizeEvent,
 )
 from PySide6.QtWidgets import (  # type: ignore[import-not-found]
+    QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -32,12 +34,25 @@ from noise_detect.camera.capture_worker import (
     probe_camera_indices,
 )
 from noise_detect.config import AppConfig
-from noise_detect.models import DetectionSettings
+from noise_detect.models import DetectionSettings, UsbPuControlSettings
 from noise_detect.recording.result_loader import (  # type: ignore[import-not-found]
     load_recording,
 )
 from noise_detect.recording.session import RecordingSession
 from noise_detect.ui.results_dialog import ResultsDialog  # type: ignore[import-not-found]
+
+
+USB_PU_CONTROL_UI_SPECS = (
+    ("brightness", "亮度", -1000.0, 1000.0, 1.0, 2),
+    ("contrast", "对比度", 0.0, 1000.0, 1.0, 2),
+    ("saturation", "饱和度", 0.0, 1000.0, 1.0, 2),
+    ("hue", "色调", -180.0, 180.0, 1.0, 2),
+    ("sharpness", "锐度", 0.0, 1000.0, 1.0, 2),
+    ("gamma", "Gamma", 0.0, 1000.0, 1.0, 2),
+    ("gain", "增益", 0.0, 1000.0, 1.0, 2),
+    ("backlight_compensation", "背光补偿", 0.0, 10.0, 1.0, 2),
+    ("white_balance_temperature", "白平衡色温", 1000.0, 12000.0, 100.0, 2),
+)
 
 
 class MainWindow(QMainWindow):
@@ -52,11 +67,16 @@ class MainWindow(QMainWindow):
         self.session: RecordingSession | None = None
         self.resolution: tuple[int, int] | None = None
         self.source_fps = 0.0
-        self.latest_pixmap: QPixmap | None = None
+        self.latest_plain_pixmap: QPixmap | None = None
+        self.latest_annotated_pixmap: QPixmap | None = None
         self.last_results_path: Path | None = None
+        self.usb_pu_control_checks: dict[str, QCheckBox] = {}
+        self.usb_pu_control_spins: dict[str, QDoubleSpinBox] = {}
+        self._updating_usb_pu_controls = False
 
         self._build_ui()
         self._apply_settings(self.config.detection)
+        self._apply_usb_pu_controls(self.config.usb_pu_controls)
         self.output_path_label.setText(str(self.config.output_directory))
         self._connect_signals()
         self._refresh_devices()
@@ -65,6 +85,11 @@ class MainWindow(QMainWindow):
         self.elapsed_timer = QTimer(self)
         self.elapsed_timer.setInterval(50)
         self.elapsed_timer.timeout.connect(self._update_elapsed_time)
+
+        self.usb_pu_apply_timer = QTimer(self)
+        self.usb_pu_apply_timer.setSingleShot(True)
+        self.usb_pu_apply_timer.setInterval(200)
+        self.usb_pu_apply_timer.timeout.connect(self._send_usb_pu_controls)
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -147,6 +172,12 @@ class MainWindow(QMainWindow):
         settings_form.addRow("最大光斑面积：", self.max_area_spin)
         settings_form.addRow("模糊核大小：", self.blur_spin)
         settings_form.addRow("形态学核大小：", self.morph_spin)
+        self.show_marker_boxes_check = QCheckBox("显示")
+        self.show_marker_boxes_check.setChecked(True)
+        self.show_marker_boxes_check.setToolTip(
+            "关闭后仅隐藏实时预览中的检测框和编号，不影响光斑统计和保存图片"
+        )
+        settings_form.addRow("画面标记框：", self.show_marker_boxes_check)
         settings_buttons = QHBoxLayout()
         self.save_settings_button = QPushButton("保存参数")
         self.reset_settings_button = QPushButton("恢复默认")
@@ -154,6 +185,28 @@ class MainWindow(QMainWindow):
         settings_buttons.addWidget(self.reset_settings_button)
         settings_form.addRow(settings_buttons)
         side_layout.addWidget(settings_group)
+
+        self.usb_pu_controls_group = QGroupBox("USB 相机 PU 控制")
+        self.usb_pu_controls_group.setToolTip(
+            "仅 USB 相机可用；各参数是否生效取决于相机和驱动支持"
+        )
+        usb_pu_form = QFormLayout(self.usb_pu_controls_group)
+        for key, label, minimum, maximum, step, decimals in USB_PU_CONTROL_UI_SPECS:
+            apply_check = QCheckBox("应用")
+            value_spin = self._make_control_spin(minimum, maximum, step, decimals)
+            row = QHBoxLayout()
+            row.addWidget(apply_check)
+            row.addWidget(value_spin, 1)
+            usb_pu_form.addRow(f"{label}：", row)
+            self.usb_pu_control_checks[key] = apply_check
+            self.usb_pu_control_spins[key] = value_spin
+        usb_pu_buttons = QHBoxLayout()
+        self.refresh_usb_pu_button = QPushButton("读取当前")
+        self.clear_usb_pu_button = QPushButton("清空应用")
+        usb_pu_buttons.addWidget(self.refresh_usb_pu_button)
+        usb_pu_buttons.addWidget(self.clear_usb_pu_button)
+        usb_pu_form.addRow(usb_pu_buttons)
+        side_layout.addWidget(self.usb_pu_controls_group)
         side_layout.addStretch(1)
         content_layout.addLayout(side_layout)
         root.addLayout(content_layout, 1)
@@ -168,6 +221,20 @@ class MainWindow(QMainWindow):
         spin.setSingleStep(step)
         return spin
 
+    @staticmethod
+    def _make_control_spin(
+        minimum: float,
+        maximum: float,
+        step: float,
+        decimals: int,
+    ) -> QDoubleSpinBox:
+        spin = QDoubleSpinBox()
+        spin.setRange(minimum, maximum)
+        spin.setSingleStep(step)
+        spin.setDecimals(decimals)
+        spin.setKeyboardTracking(False)
+        return spin
+
     def _connect_signals(self) -> None:
         self.source_combo.currentIndexChanged.connect(self._source_changed)
         self.rtsp_url_edit.textChanged.connect(self._update_controls)
@@ -178,6 +245,19 @@ class MainWindow(QMainWindow):
         self.start_button.clicked.connect(self._start_recording)
         self.stop_button.clicked.connect(self._stop_recording)
         self.view_results_button.clicked.connect(self._view_frame_results)
+        self.show_marker_boxes_check.toggled.connect(
+            lambda _checked: self._render_latest_frame()
+        )
+        self.refresh_usb_pu_button.clicked.connect(self._refresh_usb_pu_controls)
+        self.clear_usb_pu_button.clicked.connect(self._clear_usb_pu_controls)
+        for key, check in self.usb_pu_control_checks.items():
+            check.toggled.connect(
+                lambda _checked, key=key: self._usb_pu_controls_changed()
+            )
+        for key, spin in self.usb_pu_control_spins.items():
+            spin.valueChanged.connect(
+                lambda _value, key=key: self._usb_pu_spin_changed(key)
+            )
         self.save_settings_button.clicked.connect(self._save_settings)
         self.reset_settings_button.clicked.connect(self._reset_settings)
         for spin in self._setting_spins():
@@ -230,13 +310,15 @@ class MainWindow(QMainWindow):
         try:
             settings = self._current_settings()
             source = self._selected_source()
+            usb_pu_controls = self._current_usb_pu_controls()
         except (TypeError, ValueError) as error:
             QMessageBox.warning(self, "参数错误", str(error))
             return
 
-        worker = CaptureWorker(source, settings)
+        worker = CaptureWorker(source, settings, usb_pu_controls)
         worker.frame_ready.connect(self._handle_frame)
         worker.camera_opened.connect(self._handle_camera_opened)
+        worker.usb_pu_controls_ready.connect(self._handle_usb_pu_controls_ready)
         worker.camera_error.connect(self._handle_camera_error)
         worker.finished.connect(self._handle_worker_finished)
         self.worker = worker
@@ -283,16 +365,129 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("视频源已打开")
         self._update_controls()
 
-    @Slot(object, int, float)
-    def _handle_frame(
-        self,
-        frame: object,
-        spot_count: int,
-        fps: float,
-    ) -> None:
-        image_array = np.asarray(frame, dtype=np.uint8)
-        if image_array.ndim != 3 or image_array.shape[2] != 3:
+    def _set_usb_pu_spin_value(self, key: str, value: float) -> None:
+        spin = self.usb_pu_control_spins.get(key)
+        if spin is None:
             return
+        if value < spin.minimum():
+            spin.setMinimum(value)
+        if value > spin.maximum():
+            spin.setMaximum(value)
+        blocked = spin.blockSignals(True)
+        spin.setValue(value)
+        spin.blockSignals(blocked)
+
+    @Slot(object)
+    def _handle_usb_pu_controls_ready(self, values: object) -> None:
+        if not isinstance(values, dict):
+            return
+        try:
+            settings = UsbPuControlSettings.from_dict(
+                {str(key): value for key, value in values.items()}
+            )
+        except ValueError:
+            return
+        self._updating_usb_pu_controls = True
+        try:
+            for key, value in settings.active_values().items():
+                self._set_usb_pu_spin_value(key, value)
+        finally:
+            self._updating_usb_pu_controls = False
+        self.statusBar().showMessage("已读取 USB 相机 PU 参数")
+
+    @Slot()
+    def _refresh_usb_pu_controls(self) -> None:
+        worker = self.worker
+        if (
+            worker is None
+            or not worker.isRunning()
+            or self.active_source is None
+            or self.active_source.kind != "usb"
+        ):
+            self.statusBar().showMessage("请先打开 USB 相机再读取 PU 参数")
+            return
+        worker.refresh_usb_pu_controls()
+        self.statusBar().showMessage("正在读取 USB 相机 PU 参数……")
+
+    @Slot()
+    def _clear_usb_pu_controls(self) -> None:
+        self._apply_usb_pu_controls(UsbPuControlSettings())
+        self._usb_pu_controls_changed()
+        self.statusBar().showMessage("已清空 USB PU 参数应用项")
+
+    def _current_usb_pu_controls(self) -> UsbPuControlSettings:
+        values: dict[str, float] = {}
+        for key, check in self.usb_pu_control_checks.items():
+            if check.isChecked():
+                values[key] = self.usb_pu_control_spins[key].value()
+        return UsbPuControlSettings.from_dict(values)
+
+    def _apply_usb_pu_controls(self, settings: UsbPuControlSettings) -> None:
+        values = settings.active_values()
+        self._updating_usb_pu_controls = True
+        try:
+            for key, check in self.usb_pu_control_checks.items():
+                checked = key in values
+                blocked = check.blockSignals(True)
+                check.setChecked(checked)
+                check.blockSignals(blocked)
+                if checked:
+                    self._set_usb_pu_spin_value(key, values[key])
+        finally:
+            self._updating_usb_pu_controls = False
+
+    def _usb_pu_spin_changed(self, key: str) -> None:
+        if self._updating_usb_pu_controls:
+            return
+        check = self.usb_pu_control_checks.get(key)
+        if check is not None and not check.isChecked():
+            blocked = check.blockSignals(True)
+            check.setChecked(True)
+            check.blockSignals(blocked)
+        self._usb_pu_controls_changed()
+
+    def _usb_pu_controls_changed(self) -> None:
+        if self._updating_usb_pu_controls:
+            return
+        try:
+            settings = self._current_usb_pu_controls()
+        except ValueError as error:
+            QMessageBox.warning(self, "USB PU 参数错误", str(error))
+            return
+        self.config.usb_pu_controls = settings
+        if self._has_running_usb_camera():
+            self.usb_pu_apply_timer.start()
+            self.statusBar().showMessage("USB PU 参数将在停止调整后应用")
+
+    def _has_running_usb_camera(self) -> bool:
+        return (
+            self.worker is not None
+            and self.worker.isRunning()
+            and self.active_source is not None
+            and self.active_source.kind == "usb"
+        )
+
+    @Slot()
+    def _send_usb_pu_controls(self) -> None:
+        if not self._has_running_usb_camera() or self.worker is None:
+            return
+        try:
+            settings = self._current_usb_pu_controls()
+        except ValueError as error:
+            QMessageBox.warning(self, "USB PU 参数错误", str(error))
+            return
+        self.worker.update_usb_pu_controls(settings)
+        self.statusBar().showMessage("已发送 USB PU 控制参数")
+
+    @staticmethod
+    def _as_rgb_frame(frame: object) -> np.ndarray | None:
+        image_array = np.ascontiguousarray(np.asarray(frame, dtype=np.uint8))
+        if image_array.ndim != 3 or image_array.shape[2] != 3:
+            return None
+        return image_array
+
+    @staticmethod
+    def _pixmap_from_rgb_frame(image_array: np.ndarray) -> QPixmap:
         height, width, _ = image_array.shape
         bytes_per_line = image_array.strides[0]
         image = QImage(
@@ -302,14 +497,32 @@ class MainWindow(QMainWindow):
             bytes_per_line,
             QImage.Format.Format_RGB888,
         ).copy()
-        self.latest_pixmap = QPixmap.fromImage(image)
+        return QPixmap.fromImage(image)
+
+    @Slot(object, object, int, float)
+    def _handle_frame(
+        self,
+        plain_frame: object,
+        annotated_frame: object,
+        spot_count: int,
+        fps: float,
+    ) -> None:
+        plain_array = self._as_rgb_frame(plain_frame)
+        annotated_array = self._as_rgb_frame(annotated_frame)
+        if plain_array is None or annotated_array is None:
+            return
+        if plain_array.shape != annotated_array.shape:
+            return
+
+        self.latest_plain_pixmap = self._pixmap_from_rgb_frame(plain_array)
+        self.latest_annotated_pixmap = self._pixmap_from_rgb_frame(annotated_array)
         self._render_latest_frame()
         self.spot_count_label.setText(str(spot_count))
         self.fps_label.setText(f"{fps:.1f} FPS")
 
         if self.session is not None:
             try:
-                record = self.session.append(spot_count, image_array)
+                record = self.session.append(spot_count, annotated_array)
             except (OSError, RuntimeError, ValueError) as error:
                 self._recording_error(str(error))
                 return
@@ -340,7 +553,8 @@ class MainWindow(QMainWindow):
         self.fps_label.setText("0.0")
         self.video_label.setPixmap(QPixmap())
         self.video_label.setText(self._video_prompt())
-        self.latest_pixmap = None
+        self.latest_plain_pixmap = None
+        self.latest_annotated_pixmap = None
         self.statusBar().showMessage("视频源已关闭")
         self._update_controls()
 
@@ -477,11 +691,12 @@ class MainWindow(QMainWindow):
     def _save_settings(self) -> None:
         try:
             self.config.detection = self._current_settings()
+            self.config.usb_pu_controls = self._current_usb_pu_controls()
             self.config.save()
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "参数保存失败", str(error))
             return
-        self.statusBar().showMessage("检测参数已保存")
+        self.statusBar().showMessage("参数已保存")
 
     @Slot()
     def _reset_settings(self) -> None:
@@ -543,13 +758,36 @@ class MainWindow(QMainWindow):
         self.view_results_button.setEnabled(not recording)
         self.save_settings_button.setEnabled(not recording)
         self.reset_settings_button.setEnabled(not recording)
+        usb_pu_enabled = not is_rtsp and not recording
+        usb_pu_camera_open = (
+            camera_running
+            and self.active_source is not None
+            and self.active_source.kind == "usb"
+        )
+        self.usb_pu_controls_group.setEnabled(usb_pu_enabled)
+        self.refresh_usb_pu_button.setEnabled(usb_pu_enabled and usb_pu_camera_open)
         for spin in self._setting_spins():
             spin.setEnabled(not recording)
 
     def _render_latest_frame(self) -> None:
-        if self.latest_pixmap is None:
+        if self.latest_annotated_pixmap is None and self.latest_plain_pixmap is None:
             return
-        scaled = self.latest_pixmap.scaled(
+        show_marker_boxes_check = getattr(self, "show_marker_boxes_check", None)
+        show_marker_boxes = (
+            True
+            if show_marker_boxes_check is None
+            else show_marker_boxes_check.isChecked()
+        )
+        pixmap = (
+            self.latest_annotated_pixmap
+            if show_marker_boxes
+            else self.latest_plain_pixmap
+        )
+        if pixmap is None:
+            pixmap = self.latest_annotated_pixmap or self.latest_plain_pixmap
+        if pixmap is None:
+            return
+        scaled = pixmap.scaled(
             self.video_label.size(),
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,

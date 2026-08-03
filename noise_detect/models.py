@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+import math
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +52,67 @@ class DetectionSettings:
             morphology_kernel_size=read_int(
                 "morphology_kernel_size", defaults.morphology_kernel_size
             ),
+        )
+        settings.validate()
+        return settings
+
+
+@dataclass(frozen=True, slots=True)
+class UsbPuControlSettings:
+    """Optional USB UVC Processing Unit control values.
+
+    OpenCV exposes these properties through backend-dependent numeric ranges, so
+    values are stored as floats and validated only for finiteness.
+    """
+
+    brightness: float | None = None
+    contrast: float | None = None
+    saturation: float | None = None
+    hue: float | None = None
+    sharpness: float | None = None
+    gamma: float | None = None
+    gain: float | None = None
+    backlight_compensation: float | None = None
+    white_balance_temperature: float | None = None
+
+    @staticmethod
+    def _validated_float(key: str, raw_value: Any) -> float:
+        try:
+            value = float(raw_value)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"USB PU 参数 {key} 必须是数字。") from error
+        if not math.isfinite(value):
+            raise ValueError(f"USB PU 参数 {key} 必须是有限数字。")
+        return value
+
+    def _validated_values(self) -> dict[str, float]:
+        payload: dict[str, float] = {}
+        for field in fields(self):
+            value = getattr(self, field.name)
+            if value is not None:
+                payload[field.name] = self._validated_float(field.name, value)
+        return payload
+
+    def validate(self) -> None:
+        self._validated_values()
+
+    def to_dict(self) -> dict[str, float]:
+        return self._validated_values()
+
+    def active_values(self) -> dict[str, float]:
+        return self.to_dict()
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> UsbPuControlSettings:
+        valid_keys = {field.name for field in fields(cls)}
+
+        def read_optional_float(key: str) -> float | None:
+            if key not in data or data[key] in (None, ""):
+                return None
+            return cls._validated_float(key, data[key])
+
+        settings = cls(
+            **{key: read_optional_float(key) for key in valid_keys},
         )
         settings.validate()
         return settings

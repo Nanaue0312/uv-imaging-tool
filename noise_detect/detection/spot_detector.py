@@ -17,6 +17,7 @@ BoundingBox = tuple[int, int, int, int]
 class DetectionResult:
     spot_count: int
     bounding_boxes: tuple[BoundingBox, ...]
+    plain_frame: ColorFrame
     annotated_frame: ColorFrame
 
 
@@ -71,7 +72,8 @@ class SpotDetector:
                     )
                 )
 
-        annotated: ColorFrame = np.repeat(gray[:, :, np.newaxis], 3, axis=2)
+        plain: ColorFrame = np.repeat(gray[:, :, np.newaxis], 3, axis=2)
+        annotated: ColorFrame = plain.copy()
         for index, (x, y, width, height) in enumerate(boxes, start=1):
             cv2.rectangle(
                 annotated,
@@ -94,6 +96,7 @@ class SpotDetector:
         return DetectionResult(
             spot_count=len(boxes),
             bounding_boxes=tuple(boxes),
+            plain_frame=plain,
             annotated_frame=annotated,
         )
 

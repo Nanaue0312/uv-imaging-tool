@@ -22,7 +22,10 @@ def test_detects_separate_white_spots() -> None:
 
     assert result.spot_count == 2
     assert result.bounding_boxes == ((20, 10, 5, 5), (70, 50, 8, 8))
+    assert result.plain_frame.shape == (100, 120, 3)
     assert result.annotated_frame.shape == (100, 120, 3)
+    assert result.plain_frame[10, 20].tolist() == [255, 255, 255]
+    assert not np.array_equal(result.plain_frame, result.annotated_frame)
 
 
 def test_filters_spots_by_area() -> None:

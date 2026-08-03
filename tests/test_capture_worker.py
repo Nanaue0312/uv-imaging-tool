@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import cv2  # type: ignore[import-not-found]
 
@@ -11,10 +11,14 @@ from noise_detect.camera.capture_worker import (
     RTSP_OPEN_TIMEOUT_MSEC,
     RTSP_READ_TIMEOUT_MSEC,
     VideoSource,
+    apply_usb_pu_controls,
     open_capture,
     open_rtsp_capture,
+    open_video_capture,
     probe_camera_indices,
+    read_usb_pu_controls,
 )
+from noise_detect.models import UsbPuControlSettings
 
 
 def test_linux_probe_uses_video_device_paths() -> None:
@@ -50,6 +54,20 @@ def test_macos_probe_opens_camera_indices() -> None:
 
     assert [call.args[0] for call in open_capture.call_args_list] == [0, 1, 2]
     assert all(capture.release.called for capture in captures)
+
+
+def test_windows_open_video_capture_uses_directshow_backend() -> None:
+    capture = Mock()
+    with (
+        patch("noise_detect.camera.capture_worker.sys.platform", "win32"),
+        patch(
+            "noise_detect.camera.capture_worker.cv2.VideoCapture",
+            return_value=capture,
+        ) as open_video,
+    ):
+        assert open_video_capture(2) is capture
+
+    open_video.assert_called_once_with(2, cv2.CAP_DSHOW)
 
 
 def test_rtsp_source_validates_url_and_redacts_credentials() -> None:
@@ -108,3 +126,34 @@ def test_open_capture_delegates_to_rtsp_opener() -> None:
         assert open_capture(source) is capture
 
     open_rtsp.assert_called_once_with(source.rtsp_url)
+
+
+def test_apply_usb_pu_controls_writes_active_values() -> None:
+    capture = Mock()
+    capture.set.return_value = True
+
+    results = apply_usb_pu_controls(
+        capture,
+        UsbPuControlSettings(brightness=12.0, contrast=34.0),
+    )
+
+    assert results == {"brightness": True, "contrast": True}
+    assert capture.set.call_args_list == [
+        call(cv2.CAP_PROP_BRIGHTNESS, 12.0),
+        call(cv2.CAP_PROP_CONTRAST, 34.0),
+    ]
+
+
+def test_read_usb_pu_controls_returns_finite_values() -> None:
+    capture = Mock()
+    values = {
+        cv2.CAP_PROP_BRIGHTNESS: 12.0,
+        cv2.CAP_PROP_CONTRAST: 34.0,
+    }
+    capture.get.side_effect = lambda property_id: values.get(property_id, float("nan"))
+
+    controls = read_usb_pu_controls(capture)
+
+    assert controls["brightness"] == 12.0
+    assert controls["contrast"] == 34.0
+    assert "saturation" not in controls

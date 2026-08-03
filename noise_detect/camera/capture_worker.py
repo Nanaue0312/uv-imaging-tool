@@ -13,7 +13,7 @@ import cv2  # type: ignore[import-not-found]
 from PySide6.QtCore import QThread, Signal  # type: ignore[import-not-found]
 
 from noise_detect.detection.spot_detector import SpotDetector
-from noise_detect.models import DetectionSettings
+from noise_detect.models import DetectionSettings, UsbPuControlSettings
 
 RTSP_FFMPEG_CAPTURE_OPTIONS = "|".join(
     (
@@ -29,6 +29,17 @@ RTSP_FFMPEG_CAPTURE_OPTIONS = "|".join(
 )
 RTSP_OPEN_TIMEOUT_MSEC = 3_000
 RTSP_READ_TIMEOUT_MSEC = 1_000
+USB_PU_CONTROL_PROPERTIES = {
+    "brightness": "CAP_PROP_BRIGHTNESS",
+    "contrast": "CAP_PROP_CONTRAST",
+    "saturation": "CAP_PROP_SATURATION",
+    "hue": "CAP_PROP_HUE",
+    "sharpness": "CAP_PROP_SHARPNESS",
+    "gamma": "CAP_PROP_GAMMA",
+    "gain": "CAP_PROP_GAIN",
+    "backlight_compensation": "CAP_PROP_BACKLIGHT",
+    "white_balance_temperature": "CAP_PROP_WB_TEMPERATURE",
+}
 
 
 @dataclass(frozen=True)
@@ -75,15 +86,24 @@ class VideoSource:
 
 
 class CaptureWorker(QThread):
-    frame_ready = Signal(object, int, float)
+    frame_ready = Signal(object, object, int, float)
     camera_opened = Signal(int, int, float)
+    usb_pu_controls_ready = Signal(object)
     camera_error = Signal(str)
 
-    def __init__(self, source: VideoSource, settings: DetectionSettings) -> None:
+    def __init__(
+        self,
+        source: VideoSource,
+        settings: DetectionSettings,
+        usb_pu_controls: UsbPuControlSettings | None = None,
+    ) -> None:
         super().__init__()
         self.source = source
         self._settings = settings
         self._settings_lock = threading.Lock()
+        self._usb_pu_controls_lock = threading.Lock()
+        self._pending_usb_pu_controls: UsbPuControlSettings | None = usb_pu_controls
+        self._refresh_usb_pu_controls_requested = False
         self._stop_event = threading.Event()
         self._detector = SpotDetector()
 
@@ -91,6 +111,15 @@ class CaptureWorker(QThread):
         settings.validate()
         with self._settings_lock:
             self._settings = settings
+
+    def update_usb_pu_controls(self, settings: UsbPuControlSettings) -> None:
+        settings.validate()
+        with self._usb_pu_controls_lock:
+            self._pending_usb_pu_controls = settings
+
+    def refresh_usb_pu_controls(self) -> None:
+        with self._usb_pu_controls_lock:
+            self._refresh_usb_pu_controls_requested = True
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -116,10 +145,18 @@ class CaptureWorker(QThread):
             if not math.isfinite(source_fps) or source_fps <= 0:
                 source_fps = 0.0
             self.camera_opened.emit(width, height, source_fps)
+            if self.source.kind == "usb":
+                self._apply_pending_usb_pu_controls(capture)
+                self.usb_pu_controls_ready.emit(read_usb_pu_controls(capture))
 
             last_frame_at: float | None = None
             failed_reads = 0
             while not self._stop_event.is_set():
+                if self.source.kind == "usb":
+                    self._apply_pending_usb_pu_controls(capture)
+                    if self._take_usb_pu_refresh_request():
+                        self.usb_pu_controls_ready.emit(read_usb_pu_controls(capture))
+
                 ok, frame = capture.read()
                 captured_at = time.monotonic_ns()
                 if not ok or frame is None:
@@ -147,6 +184,7 @@ class CaptureWorker(QThread):
                 )
                 last_frame_at = now
                 self.frame_ready.emit(
+                    result.plain_frame,
                     result.annotated_frame,
                     result.spot_count,
                     fps,
@@ -154,6 +192,24 @@ class CaptureWorker(QThread):
         finally:
             if capture is not None:
                 capture.release()
+
+    def _take_pending_usb_pu_controls(self) -> UsbPuControlSettings | None:
+        with self._usb_pu_controls_lock:
+            settings = self._pending_usb_pu_controls
+            self._pending_usb_pu_controls = None
+        return settings
+
+    def _take_usb_pu_refresh_request(self) -> bool:
+        with self._usb_pu_controls_lock:
+            requested = self._refresh_usb_pu_controls_requested
+            self._refresh_usb_pu_controls_requested = False
+        return requested
+
+    def _apply_pending_usb_pu_controls(self, capture: cv2.VideoCapture) -> None:
+        settings = self._take_pending_usb_pu_controls()
+        if settings is None:
+            return
+        apply_usb_pu_controls(capture, settings)
 
     def _open_error_message(self) -> str:
         if self.source.kind == "rtsp":
@@ -180,6 +236,49 @@ def open_capture(source: VideoSource) -> cv2.VideoCapture:
     raise ValueError("无效的视频源。")
 
 
+def _usb_pu_property_id(key: str) -> int | None:
+    property_name = USB_PU_CONTROL_PROPERTIES.get(key)
+    if property_name is None:
+        return None
+    property_id = getattr(cv2, property_name, None)
+    return property_id if isinstance(property_id, int) else None
+
+
+def apply_usb_pu_controls(
+    capture: cv2.VideoCapture,
+    settings: UsbPuControlSettings,
+) -> dict[str, bool]:
+    """Try to write active USB PU controls and report backend acceptance."""
+    results: dict[str, bool] = {}
+    for key, value in settings.active_values().items():
+        property_id = _usb_pu_property_id(key)
+        if property_id is None:
+            results[key] = False
+            continue
+        try:
+            results[key] = bool(capture.set(property_id, value))
+        except cv2.error as error:
+            _ = error
+            results[key] = False
+    return results
+
+
+def read_usb_pu_controls(capture: cv2.VideoCapture) -> dict[str, float]:
+    """Read known USB PU controls from OpenCV when the backend exposes them."""
+    values: dict[str, float] = {}
+    for key in USB_PU_CONTROL_PROPERTIES:
+        property_id = _usb_pu_property_id(key)
+        if property_id is None:
+            continue
+        try:
+            value = float(capture.get(property_id))
+        except (TypeError, ValueError, cv2.error):
+            continue
+        if math.isfinite(value):
+            values[key] = value
+    return values
+
+
 def open_rtsp_capture(url: str) -> cv2.VideoCapture:
     """Open one RTSP stream with the application's fixed low-latency policy."""
     os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = RTSP_FFMPEG_CAPTURE_OPTIONS
@@ -198,6 +297,8 @@ def open_rtsp_capture(url: str) -> cv2.VideoCapture:
 def open_video_capture(device_index: int) -> cv2.VideoCapture:
     if sys.platform == "darwin":
         return cv2.VideoCapture(device_index, cv2.CAP_AVFOUNDATION)
+    if sys.platform == "win32":
+        return cv2.VideoCapture(device_index, cv2.CAP_DSHOW)
     return cv2.VideoCapture(device_index)
 
 
