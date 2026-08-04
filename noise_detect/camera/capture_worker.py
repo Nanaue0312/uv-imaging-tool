@@ -29,6 +29,8 @@ RTSP_FFMPEG_CAPTURE_OPTIONS = "|".join(
 )
 RTSP_OPEN_TIMEOUT_MSEC = 3_000
 RTSP_READ_TIMEOUT_MSEC = 1_000
+FPS_PROBE_WARMUP_FRAMES = 2
+FPS_PROBE_SAMPLE_FRAMES = 8
 USB_PU_CONTROL_PROPERTIES = {
     "brightness": "CAP_PROP_BRIGHTNESS",
     "contrast": "CAP_PROP_CONTRAST",
@@ -141,12 +143,11 @@ class CaptureWorker(QThread):
 
             width = round(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
             height = round(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            source_fps = capture.get(cv2.CAP_PROP_FPS)
-            if not math.isfinite(source_fps) or source_fps <= 0:
-                source_fps = 0.0
-            self.camera_opened.emit(width, height, source_fps)
             if self.source.kind == "usb":
                 self._apply_pending_usb_pu_controls(capture)
+            source_fps = resolve_capture_fps(capture)
+            self.camera_opened.emit(width, height, source_fps)
+            if self.source.kind == "usb":
                 self.usb_pu_controls_ready.emit(read_usb_pu_controls(capture))
 
             last_frame_at: float | None = None
@@ -234,6 +235,49 @@ def open_capture(source: VideoSource) -> cv2.VideoCapture:
     if source.kind == "usb" and source.device_index is not None:
         return open_video_capture(source.device_index)
     raise ValueError("无效的视频源。")
+
+
+def resolve_capture_fps(
+    capture: cv2.VideoCapture,
+    *,
+    warmup_frames: int = FPS_PROBE_WARMUP_FRAMES,
+    sample_frames: int = FPS_PROBE_SAMPLE_FRAMES,
+) -> float:
+    """Return backend FPS, measuring frame arrival when a driver reports zero."""
+    reported_fps = capture.get(cv2.CAP_PROP_FPS)
+    if math.isfinite(reported_fps) and reported_fps > 0:
+        return reported_fps
+
+    for _ in range(max(0, warmup_frames)):
+        ok, frame = capture.read()
+        if not ok or frame is None:
+            break
+
+    # Some USB drivers only populate CAP_PROP_FPS after streaming has started.
+    reported_fps = capture.get(cv2.CAP_PROP_FPS)
+    if math.isfinite(reported_fps) and reported_fps > 0:
+        return reported_fps
+
+    sample_count = max(2, sample_frames)
+    timestamps: list[int] = []
+    maximum_attempts = sample_count + 3
+    for _ in range(maximum_attempts):
+        ok, frame = capture.read()
+        captured_at = time.monotonic_ns()
+        if ok and frame is not None:
+            timestamps.append(captured_at)
+            if len(timestamps) >= sample_count:
+                break
+
+    if len(timestamps) < 2:
+        return 0.0
+    elapsed_seconds = (timestamps[-1] - timestamps[0]) / 1_000_000_000
+    if elapsed_seconds <= 0:
+        return 0.0
+    measured_fps = (len(timestamps) - 1) / elapsed_seconds
+    if not math.isfinite(measured_fps) or measured_fps <= 0:
+        return 0.0
+    return measured_fps
 
 
 def _usb_pu_property_id(key: str) -> int | None:

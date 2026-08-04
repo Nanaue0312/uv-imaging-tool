@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import numpy as np  # type: ignore[import-not-found]
@@ -67,6 +68,7 @@ class MainWindow(QMainWindow):
         self.session: RecordingSession | None = None
         self.resolution: tuple[int, int] | None = None
         self.source_fps = 0.0
+        self._fps_samples: list[float] = []
         self.latest_plain_pixmap: QPixmap | None = None
         self.latest_annotated_pixmap: QPixmap | None = None
         self.last_results_path: Path | None = None
@@ -519,6 +521,9 @@ class MainWindow(QMainWindow):
         self._render_latest_frame()
         self.spot_count_label.setText(str(spot_count))
         self.fps_label.setText(f"{fps:.1f} FPS")
+        if math.isfinite(fps) and fps > 0:
+            self._fps_samples.append(fps)
+            del self._fps_samples[:-30]
 
         if self.session is not None:
             try:
@@ -548,6 +553,7 @@ class MainWindow(QMainWindow):
             worker.deleteLater()
         self.resolution = None
         self.source_fps = 0.0
+        self._fps_samples.clear()
         self.active_source = None
         self.device_status_label.setText("未连接")
         self.fps_label.setText("0.0")
@@ -565,10 +571,21 @@ class MainWindow(QMainWindow):
             return
         try:
             settings = self._current_settings()
+            source_fps = self.source_fps
+            if source_fps <= 0 and self._fps_samples:
+                sorted_samples = sorted(self._fps_samples)
+                middle = len(sorted_samples) // 2
+                if len(sorted_samples) % 2:
+                    source_fps = sorted_samples[middle]
+                else:
+                    source_fps = (
+                        sorted_samples[middle - 1] + sorted_samples[middle]
+                    ) / 2
+                self.source_fps = source_fps
             session = RecordingSession(
                 self.config.output_directory,
                 settings,
-                source_fps=self.source_fps,
+                source_fps=source_fps,
             )
         except (OSError, ValueError) as error:
             QMessageBox.critical(self, "无法开始记录", str(error))

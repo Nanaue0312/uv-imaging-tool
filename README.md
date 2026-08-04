@@ -21,8 +21,19 @@
 
 ## 运行
 
-```bash
+项目固定使用 Python 3.13（OpenCV 在 Windows 上与该版本兼容稳定）。首次运行或
+切换过 Python 版本后，请重建虚拟环境：
+
+```powershell
+Remove-Item -Recurse -Force .venv
+uv python install 3.13
 uv sync
+uv run python main.py
+```
+
+后续直接运行：
+
+```powershell
 uv run python main.py
 ```
 
@@ -46,8 +57,11 @@ output/YYYYMMDD_HHMMSS_microseconds/
 └── session.json
 ```
 
-CSV 文件名包含相机实际报告帧率四舍五入后的整数，例如相机报告
-`30.00003 FPS` 时保存为 `spot_counts_fps_30.csv`。软件加载 CSV 时严格从文件名读取帧率，不使用写死的默认值。
+CSV 文件名包含相机源帧率四舍五入后的整数，例如相机报告
+`30.00003 FPS` 时保存为 `spot_counts_fps_30.csv`。如果 USB/视频后端未提供
+有效帧率，软件会在打开视频源时通过连续采样帧的到达间隔估算帧率；开始记录前
+仍不可用时，会使用界面最近 30 帧处理间隔的中位数。软件加载 CSV 时严格从
+文件名读取帧率，不使用写死的默认值。
 
 CSV 字段为：`frame_index,timestamp,elapsed_seconds,spot_count,image_path`。
 

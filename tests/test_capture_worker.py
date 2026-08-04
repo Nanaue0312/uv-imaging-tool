@@ -17,6 +17,7 @@ from noise_detect.camera.capture_worker import (
     open_video_capture,
     probe_camera_indices,
     read_usb_pu_controls,
+    resolve_capture_fps,
 )
 from noise_detect.models import UsbPuControlSettings
 
@@ -68,6 +69,49 @@ def test_windows_open_video_capture_uses_directshow_backend() -> None:
         assert open_video_capture(2) is capture
 
     open_video.assert_called_once_with(2, cv2.CAP_DSHOW)
+
+
+def test_resolve_capture_fps_uses_backend_value_without_reading_frames() -> None:
+    capture = Mock()
+    capture.get.return_value = 29.97
+
+    assert resolve_capture_fps(capture) == 29.97
+    capture.read.assert_not_called()
+
+
+def test_resolve_capture_fps_rechecks_after_stream_warmup() -> None:
+    capture = Mock()
+    capture.get.side_effect = [0.0, 30.0]
+    capture.read.return_value = (True, object())
+
+    assert resolve_capture_fps(capture, warmup_frames=2) == 30.0
+    assert capture.read.call_count == 2
+
+
+def test_resolve_capture_fps_measures_frame_arrival_when_driver_reports_zero() -> None:
+    capture = Mock()
+    capture.get.return_value = 0.0
+    capture.read.return_value = (True, object())
+
+    with patch(
+        "noise_detect.camera.capture_worker.time.monotonic_ns",
+        side_effect=[1_000_000_000, 1_050_000_000, 1_100_000_000, 1_150_000_000],
+    ):
+        measured_fps = resolve_capture_fps(
+            capture,
+            warmup_frames=0,
+            sample_frames=4,
+        )
+
+    assert measured_fps == 20.0
+
+
+def test_resolve_capture_fps_returns_zero_when_frames_cannot_be_sampled() -> None:
+    capture = Mock()
+    capture.get.return_value = float("nan")
+    capture.read.return_value = (False, None)
+
+    assert resolve_capture_fps(capture, warmup_frames=1, sample_frames=2) == 0.0
 
 
 def test_rtsp_source_validates_url_and_redacts_credentials() -> None:
