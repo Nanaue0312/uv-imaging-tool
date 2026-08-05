@@ -127,7 +127,7 @@ class ResultsDialog(QDialog):
         root.addWidget(self.navigation_toolbar)
         root.addWidget(self.canvas, 1)
 
-        self.hover_label = QLabel("将鼠标移动到折线数据点，可查看帧序号和光斑数")
+        self.hover_label = QLabel("将鼠标移动到折线数据点，可查看帧序号和光斑数；双击数据点自动显示对应图片")
         self.hover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.hover_label.setMinimumHeight(30)
         self.hover_label.setStyleSheet("font-weight: 600;")
@@ -137,23 +137,28 @@ class ResultsDialog(QDialog):
         self.previous_button = QPushButton("上一段")
         self.next_button = QPushButton("下一段")
         self.range_label = QLabel()
-        self.open_image_button = QPushButton("查看当前帧图片")
+        self.window_jump_combo = QComboBox()
+        self.window_jump_combo.setToolTip("直接跳转到指定分段")
         close_button = QPushButton("关闭")
 
         self.previous_button.clicked.connect(self._previous_window)
         self.next_button.clicked.connect(self._next_window)
-        self.open_image_button.clicked.connect(self._open_hovered_image)
+        self.window_jump_combo.currentIndexChanged.connect(
+            self._window_jump_changed
+        )
         close_button.clicked.connect(self.accept)
 
         footer.addWidget(self.previous_button)
         footer.addWidget(self.next_button)
         footer.addWidget(self.range_label)
         footer.addStretch(1)
-        footer.addWidget(self.open_image_button)
+        footer.addWidget(QLabel("跳转到："))
+        footer.addWidget(self.window_jump_combo)
         footer.addWidget(close_button)
         root.addLayout(footer)
 
         self.canvas.mpl_connect("motion_notify_event", self._handle_hover)
+        self.canvas.mpl_connect("button_press_event", self._handle_double_click)
         self.canvas.mpl_connect("figure_leave_event", self._clear_hover)
 
     @property
@@ -240,10 +245,10 @@ class ResultsDialog(QDialog):
         else:
             self.range_label.setText("无数据")
 
+        self._refresh_window_jump_options()
         self.previous_button.setEnabled(self.window_index > 0)
         self.next_button.setEnabled(self.window_index + 1 < self.window_count)
-        self.open_image_button.setEnabled(False)
-        self.hover_label.setText("将鼠标移动到折线数据点，可查看帧序号和光斑数")
+        self.hover_label.setText("将鼠标移动到折线数据点，可查看帧序号和光斑数；双击数据点自动显示对应图片")
         self.canvas.draw_idle()
 
     @staticmethod
@@ -293,13 +298,14 @@ class ResultsDialog(QDialog):
             ),
         )
 
-    def _handle_hover(self, event: MouseEvent) -> None:
-        if not self.visible_records:
-            self._clear_hover()
-            return
-        if event.inaxes is not self.axes or event.x is None or event.y is None:
-            self._clear_hover()
-            return
+    def _record_at_event(self, event: MouseEvent) -> FrameRecord | None:
+        if (
+            not self.visible_records
+            or event.inaxes is not self.axes
+            or event.x is None
+            or event.y is None
+        ):
+            return None
 
         data_points = np.asarray(
             [
@@ -312,17 +318,23 @@ class ResultsDialog(QDialog):
         mouse = np.asarray([event.x, event.y], dtype=np.float64)
         distances = np.linalg.norm(pixel_points - mouse, axis=1)
         if distances.size == 0:
-            self._clear_hover()
-            return
+            return None
         nearest_index = distances.tolist().index(min(distances))
         if distances[nearest_index] > self.HOVER_DISTANCE_PIXELS:
+            return None
+        return self.visible_records[nearest_index]
+
+    def _handle_hover(self, event: MouseEvent) -> None:
+        record = self._record_at_event(event)
+        if record is None:
             self._clear_hover()
             return
 
-        record = self.visible_records[nearest_index]
         self.hovered_record = record
         self.annotation.xy = (record.frame_index, record.spot_count)
-        nearest_pixel = pixel_points[nearest_index].tolist()
+        nearest_pixel = self.axes.transData.transform(
+            [(record.frame_index, record.spot_count)]
+        )[0].tolist()
         if len(nearest_pixel) != 2:
             self._clear_hover()
             return
@@ -346,8 +358,17 @@ class ResultsDialog(QDialog):
             f"第 {record.frame_index} 帧 · 检测到 {record.spot_count} 个光斑 · "
             f"经过时间 {record.elapsed_seconds:.3f} 秒"
         )
-        self.open_image_button.setEnabled(True)
         self.canvas.draw_idle()
+
+    def _handle_double_click(self, event: MouseEvent) -> None:
+        """Open the image when a chart data point is double-clicked."""
+        if not getattr(event, "dblclick", False) or event.button != 1:
+            return
+        record = self._record_at_event(event)
+        if record is None:
+            return
+        self.hovered_record = record
+        self._open_record_image(record)
 
     def _adaptive_annotation_position(
         self,
@@ -376,9 +397,36 @@ class ResultsDialog(QDialog):
         if hasattr(self, "annotation"):
             self.annotation.set_visible(False)
         self.hovered_record = None
-        self.open_image_button.setEnabled(False)
-        self.hover_label.setText("将鼠标移动到折线数据点，可查看帧序号和光斑数")
+        self.hover_label.setText("将鼠标移动到折线数据点，可查看帧序号和光斑数；双击数据点自动显示对应图片")
         self.canvas.draw_idle()
+
+    def _refresh_window_jump_options(self) -> None:
+        window_count = self.window_count
+        current_index = self.window_index
+        blocked = self.window_jump_combo.blockSignals(True)
+        try:
+            self.window_jump_combo.clear()
+            window_size = max(1, self.window_size)
+            for index in range(window_count):
+                start = index * window_size
+                end = min(start + window_size, len(self.records))
+                if start < end:
+                    first = self.records[start].frame_index
+                    last = self.records[end - 1].frame_index
+                    label = f"第 {index + 1} 段（帧 {first}–{last}）"
+                else:
+                    label = f"第 {index + 1} 段"
+                self.window_jump_combo.addItem(label, index)
+            self.window_jump_combo.setCurrentIndex(current_index)
+        finally:
+            self.window_jump_combo.blockSignals(blocked)
+        self.window_jump_combo.setEnabled(window_count > 1)
+
+    def _window_jump_changed(self, index: int) -> None:
+        if index < 0 or index == self.window_index:
+            return
+        self.window_index = index
+        self._render_chart()
 
     def _window_size_changed(self) -> None:
         self.window_index = 0
@@ -392,11 +440,7 @@ class ResultsDialog(QDialog):
         self.window_index += 1
         self._render_chart()
 
-    def _open_hovered_image(self) -> None:
-        record = self.hovered_record
-        if record is None:
-            QMessageBox.information(self, "未选择帧", "请将鼠标移动到一个数据点。")
-            return
+    def _open_record_image(self, record: FrameRecord) -> None:
         image_path = self.output_directory / record.image_path
         if not image_path.exists():
             QMessageBox.warning(

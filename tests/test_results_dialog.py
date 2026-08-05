@@ -43,7 +43,8 @@ def test_results_dialog_segments_chart_and_shows_hovered_frame(
     assert dialog.visible_records[0].frame_index == 1
     assert dialog.visible_records[-1].frame_index == 250
 
-    dialog._next_window()
+    assert dialog.window_jump_combo.count() == 2
+    dialog.window_jump_combo.setCurrentIndex(1)
 
     assert dialog.visible_records[0].frame_index == 251
     assert dialog.visible_records[-1].frame_index == 300
@@ -58,7 +59,21 @@ def test_results_dialog_segments_chart_and_shows_hovered_frame(
     assert f"光斑数：{record.spot_count}" in dialog.annotation.get_text()
     assert "状态：" not in dialog.annotation.get_text()
     assert "含义：" not in dialog.annotation.get_text()
-    assert dialog.open_image_button.isEnabled()
+    assert not hasattr(dialog, "open_image_button")
+
+    opened_records: list[FrameRecord] = []
+    dialog._open_record_image = lambda selected: opened_records.append(selected)  # type: ignore[method-assign]
+    double_click = MouseEvent(
+        "button_press_event",
+        dialog.canvas,
+        x,
+        y,
+        button=1,
+        dblclick=True,
+    )
+    dialog._handle_double_click(double_click)
+    assert opened_records == [record]
+
     assert not dialog.annotation.get_in_layout()
     dialog.canvas.draw()
 
