@@ -10,12 +10,14 @@ from noise_detect.camera.capture_worker import (
     RTSP_FFMPEG_CAPTURE_OPTIONS,
     RTSP_OPEN_TIMEOUT_MSEC,
     RTSP_READ_TIMEOUT_MSEC,
+    VideoDevice,
     VideoSource,
     apply_usb_pu_controls,
     open_capture,
     open_rtsp_capture,
     open_video_capture,
     probe_camera_indices,
+    probe_video_devices,
     read_usb_pu_controls,
     resolve_capture_fps,
 )
@@ -46,6 +48,10 @@ def test_macos_probe_opens_camera_indices() -> None:
 
     with (
         patch("noise_detect.camera.capture_worker.sys.platform", "darwin"),
+        patch(
+            "noise_detect.camera.capture_worker._macos_video_device_names",
+            return_value=[],
+        ),
         patch(
             "noise_detect.camera.capture_worker.open_video_capture",
             side_effect=make_capture,
@@ -114,6 +120,39 @@ def test_resolve_capture_fps_returns_zero_when_frames_cannot_be_sampled() -> Non
     assert resolve_capture_fps(capture, warmup_frames=1, sample_frames=2) == 0.0
 
 
+def test_macos_probe_preserves_capture_card_name() -> None:
+    captures = [Mock(), Mock()]
+    for capture in captures:
+        capture.isOpened.return_value = True
+
+    with (
+        patch("noise_detect.camera.capture_worker.sys.platform", "darwin"),
+        patch(
+            "noise_detect.camera.capture_worker._macos_video_device_names",
+            return_value=["AFN_Cap video", "FaceTime HD Camera"],
+        ),
+        patch(
+            "noise_detect.camera.capture_worker.open_video_capture",
+            side_effect=captures,
+        ) as open_capture,
+    ):
+        assert probe_video_devices() == [
+            VideoDevice(index=0, name="AFN_Cap video"),
+            VideoDevice(index=1, name="FaceTime HD Camera"),
+        ]
+
+    assert [call.args[0] for call in open_capture.call_args_list] == [0, 1]
+    assert all(capture.release.called for capture in captures)
+
+
+def test_usb_source_preserves_device_name_for_ui_and_session() -> None:
+    source = VideoSource.usb(0, "AFN_Cap video")
+
+    assert source.kind == "usb"
+    assert source.device_index == 0
+    assert source.label == "AFN_Cap video"
+
+
 def test_rtsp_source_validates_url_and_redacts_credentials() -> None:
     source = VideoSource.rtsp("rtsp://operator:secret@camera.example.test:8554/live")
 
@@ -159,6 +198,17 @@ def test_open_rtsp_capture_uses_fixed_low_latency_configuration() -> None:
             RTSP_READ_TIMEOUT_MSEC,
         ],
     )
+
+
+def test_open_capture_delegates_to_usb_opener() -> None:
+    source = VideoSource.usb(0, "AFN_Cap video")
+    capture = Mock()
+    with patch(
+        "noise_detect.camera.capture_worker.open_video_capture", return_value=capture
+    ) as open_usb:
+        assert open_capture(source) is capture
+
+    open_usb.assert_called_once_with(0)
 
 
 def test_open_capture_delegates_to_rtsp_opener() -> None:

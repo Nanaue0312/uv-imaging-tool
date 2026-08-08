@@ -31,8 +31,9 @@ from PySide6.QtWidgets import (  # type: ignore[import-not-found]
 
 from noise_detect.camera.capture_worker import (
     CaptureWorker,
+    VideoDevice,
     VideoSource,
-    probe_camera_indices,
+    probe_video_devices,
 )
 from noise_detect.config import AppConfig
 from noise_detect.models import DetectionSettings, UsbPuControlSettings
@@ -100,9 +101,9 @@ class MainWindow(QMainWindow):
         device_group = QGroupBox("设备与记录")
         device_layout = QHBoxLayout(device_group)
         self.source_combo = QComboBox()
-        self.source_combo.addItem("USB 相机", "usb")
+        self.source_combo.addItem("USB 视频设备", "usb")
         self.source_combo.addItem("RTSP 流", "rtsp")
-        self.usb_source_label = QLabel("USB 相机：")
+        self.usb_source_label = QLabel("USB 设备：")
         self.device_combo = QComboBox()
         self.refresh_button = QPushButton("刷新设备")
         self.rtsp_url_edit = QLineEdit()
@@ -137,7 +138,7 @@ class MainWindow(QMainWindow):
         root.addWidget(device_group)
 
         content_layout = QHBoxLayout()
-        self.video_label = QLabel("请打开 USB 相机")
+        self.video_label = QLabel("请打开 USB 相机或采集卡")
         self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.video_label.setMinimumSize(720, 540)
         self.video_label.setStyleSheet(
@@ -289,22 +290,26 @@ class MainWindow(QMainWindow):
         return self.source_combo.currentData() == "rtsp"
 
     def _video_prompt(self) -> str:
-        return "请输入 RTSP 地址并打开视频源" if self._is_rtsp_source() else "请打开 USB 相机"
+        return (
+            "请输入 RTSP 地址并打开视频源"
+            if self._is_rtsp_source()
+            else "请打开 USB 相机或采集卡"
+        )
 
     @Slot()
     def _refresh_devices(self) -> None:
         if self._is_rtsp_source():
             return
         self.device_combo.clear()
-        self.statusBar().showMessage("正在扫描相机设备……")
-        indices = probe_camera_indices()
-        for index in indices:
-            self.device_combo.addItem(f"相机 {index}", index)
-        if not indices:
-            self.device_combo.addItem("未发现相机", None)
-            self.statusBar().showMessage("未发现可用的 USB 相机")
+        self.statusBar().showMessage("正在扫描 USB 相机和采集卡……")
+        devices = probe_video_devices()
+        for device in devices:
+            self.device_combo.addItem(device.label, device)
+        if not devices:
+            self.device_combo.addItem("未发现 USB 视频设备", None)
+            self.statusBar().showMessage("未发现可用的 USB 相机或采集卡")
         else:
-            self.statusBar().showMessage(f"发现 {len(indices)} 个相机设备")
+            self.statusBar().showMessage(f"发现 {len(devices)} 个 USB 视频设备")
         self._update_controls()
 
     @Slot()
@@ -327,20 +332,21 @@ class MainWindow(QMainWindow):
         self.active_source = source
         worker.start()
         self.device_status_label.setText("正在连接……")
-        status_message = "正在连接 RTSP 流……" if source.kind == "rtsp" else "正在打开相机……"
+        status_message = (
+            "正在连接 RTSP 流……"
+            if source.kind == "rtsp"
+            else f"正在打开 {source.label}……"
+        )
         self.statusBar().showMessage(status_message)
         self._update_controls()
 
     def _selected_source(self) -> VideoSource:
         if self._is_rtsp_source():
             return VideoSource.rtsp(self.rtsp_url_edit.text())
-        device_index = self.device_combo.currentData()
-        if device_index is None:
-            raise ValueError("请选择一个可用的 USB 相机。")
-        try:
-            return VideoSource.usb(int(device_index))
-        except (TypeError, ValueError) as error:
-            raise ValueError("USB 相机编号无效。") from error
+        device = self.device_combo.currentData()
+        if not isinstance(device, VideoDevice):
+            raise ValueError("请选择一个可用的 USB 相机或采集卡。")
+        return VideoSource.usb(device.index, device.name)
 
     @Slot()
     def _close_camera(self) -> None:

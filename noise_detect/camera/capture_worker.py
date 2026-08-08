@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import math
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -31,6 +33,8 @@ RTSP_OPEN_TIMEOUT_MSEC = 3_000
 RTSP_READ_TIMEOUT_MSEC = 1_000
 FPS_PROBE_WARMUP_FRAMES = 2
 FPS_PROBE_SAMPLE_FRAMES = 8
+USB_PROBE_DEVICE_LIMIT = 16
+MACOS_CAMERA_PROFILER_TIMEOUT_SECONDS = 5.0
 USB_PU_CONTROL_PROPERTIES = {
     "brightness": "CAP_PROP_BRIGHTNESS",
     "contrast": "CAP_PROP_CONTRAST",
@@ -45,6 +49,18 @@ USB_PU_CONTROL_PROPERTIES = {
 
 
 @dataclass(frozen=True)
+class VideoDevice:
+    """One local video input exposed by the operating system."""
+
+    index: int
+    name: str
+
+    @property
+    def label(self) -> str:
+        return f"{self.name}（设备 {self.index}）"
+
+
+@dataclass(frozen=True)
 class VideoSource:
     """A local USB camera or an RTSP network stream.
 
@@ -54,11 +70,17 @@ class VideoSource:
 
     kind: str
     device_index: int | None = None
+    device_name: str | None = None
     rtsp_url: str | None = None
 
     @classmethod
-    def usb(cls, device_index: int) -> VideoSource:
-        return cls(kind="usb", device_index=device_index)
+    def usb(cls, device_index: int, device_name: str | None = None) -> VideoSource:
+        normalized_name = device_name.strip() if device_name is not None else None
+        return cls(
+            kind="usb",
+            device_index=device_index,
+            device_name=normalized_name or None,
+        )
 
     @classmethod
     def rtsp(cls, url: str) -> VideoSource:
@@ -75,7 +97,7 @@ class VideoSource:
     @property
     def label(self) -> str:
         if self.kind == "usb":
-            return f"相机 {self.device_index}"
+            return self.device_name or f"USB 视频设备 {self.device_index}"
         if self.kind == "rtsp" and self.rtsp_url is not None:
             parsed = urlparse(self.rtsp_url)
             host = parsed.hostname or "未知主机"
@@ -215,7 +237,7 @@ class CaptureWorker(QThread):
     def _open_error_message(self) -> str:
         if self.source.kind == "rtsp":
             return "无法连接 RTSP 流，请检查地址、网络、认证信息和服务端状态。"
-        message = f"无法打开 USB 相机 {self.source.device_index}。"
+        message = f"无法打开 USB 视频设备 {self.source.label}。"
         if sys.platform == "darwin":
             message += (
                 " 请在“系统设置 → 隐私与安全性 → 相机”中允许当前终端或 "
@@ -226,7 +248,7 @@ class CaptureWorker(QThread):
     def _read_error_message(self) -> str:
         if self.source.kind == "rtsp":
             return "RTSP 流已中断，已停止记录并保留已有结果。"
-        return "连续读取相机画面失败，请检查设备连接。"
+        return "连续读取 USB 视频设备画面失败，请检查设备连接和输入信号。"
 
 
 def open_capture(source: VideoSource) -> cv2.VideoCapture:
@@ -346,26 +368,63 @@ def open_video_capture(device_index: int) -> cv2.VideoCapture:
     return cv2.VideoCapture(device_index)
 
 
-def probe_camera_indices(max_devices: int = 8) -> list[int]:
-    # Linux exposes UVC cameras as /dev/videoN. macOS is also POSIX, but uses
-    # AVFoundation and has no /dev/video* entries, so it must be probed by index.
+def _macos_video_device_names() -> list[str]:
+    """Read AVFoundation video input names in the order reported by macOS."""
+    try:
+        result = subprocess.run(
+            ["system_profiler", "SPCameraDataType", "-json"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=MACOS_CAMERA_PROFILER_TIMEOUT_SECONDS,
+        )
+        payload = json.loads(result.stdout)
+    except (
+        FileNotFoundError,
+        json.JSONDecodeError,
+        subprocess.CalledProcessError,
+        subprocess.TimeoutExpired,
+    ):
+        return []
+
+    devices = payload.get("SPCameraDataType")
+    if not isinstance(devices, list):
+        return []
+    return [
+        name.strip()
+        for device in devices
+        if isinstance(device, dict)
+        and isinstance((name := device.get("_name")), str)
+        and name.strip()
+    ]
+
+
+def probe_video_devices(max_devices: int = USB_PROBE_DEVICE_LIMIT) -> list[VideoDevice]:
+    """Discover local UVC cameras and USB capture cards."""
     if sys.platform.startswith("linux"):
-        indices: list[int] = []
+        devices: list[VideoDevice] = []
         for path in sorted(Path("/dev").glob("video*")):
             suffix = path.name.removeprefix("video")
             if suffix.isdigit():
-                try:
-                    indices.append(int(suffix))
-                except ValueError:
-                    continue
-        return indices
+                devices.append(
+                    VideoDevice(index=int(suffix), name=f"USB 视频设备 {suffix}")
+                )
+        return devices
 
-    available: list[int] = []
-    for index in range(max_devices):
+    names = _macos_video_device_names() if sys.platform == "darwin" else []
+    probe_count = len(names) if names else max_devices
+    devices = []
+    for index in range(probe_count):
         capture = open_video_capture(index)
         try:
             if capture.isOpened():
-                available.append(index)
+                name = names[index] if index < len(names) else f"USB 视频设备 {index}"
+                devices.append(VideoDevice(index=index, name=name))
         finally:
             capture.release()
-    return available
+    return devices
+
+
+def probe_camera_indices(max_devices: int = USB_PROBE_DEVICE_LIMIT) -> list[int]:
+    """Backward-compatible index-only view of local video devices."""
+    return [device.index for device in probe_video_devices(max_devices)]
