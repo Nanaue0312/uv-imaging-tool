@@ -24,7 +24,10 @@ from PySide6.QtWidgets import (  # type: ignore[import-not-found]
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QProgressBar,
     QSpinBox,
+    QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -34,6 +37,10 @@ from noise_detect.camera.capture_worker import (
     VideoDevice,
     VideoSource,
     probe_video_devices,
+)
+from noise_detect.camera.video_analysis_worker import (
+    VideoAnalysisProgress,
+    VideoAnalysisWorker,
 )
 from noise_detect.config import AppConfig
 from noise_detect.models import DetectionSettings, UsbPuControlSettings
@@ -61,10 +68,11 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("灰度画面白色光斑统计")
-        self.resize(1180, 760)
+        self.resize(1180, 650)
 
         self.config = AppConfig.load()
         self.worker: CaptureWorker | None = None
+        self.analysis_worker: VideoAnalysisWorker | None = None
         self.active_source: VideoSource | None = None
         self.session: RecordingSession | None = None
         self.resolution: tuple[int, int] | None = None
@@ -137,10 +145,28 @@ class MainWindow(QMainWindow):
         device_layout.addWidget(self.view_results_button)
         root.addWidget(device_group)
 
+        analysis_group = QGroupBox("视频文件分析")
+        analysis_layout = QHBoxLayout(analysis_group)
+        self.analyze_video_button = QPushButton("选择视频并分析")
+        self.analyze_video_button.setToolTip(
+            "使用当前检测参数逐帧分析视频，自动保存 CSV、带框图片和会话记录"
+        )
+        self.cancel_analysis_button = QPushButton("停止分析并保存")
+        self.analysis_progress = QProgressBar()
+        self.analysis_progress.setRange(0, 100)
+        self.analysis_progress.setValue(0)
+        self.analysis_file_label = QLabel("未选择视频")
+        analysis_layout.addWidget(self.analyze_video_button)
+        analysis_layout.addWidget(self.cancel_analysis_button)
+        analysis_layout.addWidget(self.analysis_file_label, 1)
+        analysis_layout.addWidget(self.analysis_progress, 1)
+        root.addWidget(analysis_group)
+
         content_layout = QHBoxLayout()
         self.video_label = QLabel("请打开 USB 相机或采集卡")
         self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.video_label.setMinimumSize(720, 540)
+        self.video_label.setMinimumSize(480, 260)
+        self.video_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.video_label.setStyleSheet(
             "QLabel { background: #111827; color: #d1d5db; border: 1px solid #374151; }"
         )
@@ -211,8 +237,16 @@ class MainWindow(QMainWindow):
         usb_pu_form.addRow(usb_pu_buttons)
         side_layout.addWidget(self.usb_pu_controls_group)
         side_layout.addStretch(1)
-        content_layout.addLayout(side_layout)
+        side_panel = QWidget()
+        side_panel.setLayout(side_layout)
+        side_scroll = QScrollArea()
+        side_scroll.setWidget(side_panel)
+        side_scroll.setWidgetResizable(True)
+        side_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        side_scroll.setMinimumWidth(300)
+        content_layout.addWidget(side_scroll, 1)
         root.addLayout(content_layout, 1)
+        self.setMinimumSize(760, 0)
 
         self.setCentralWidget(central)
         self.statusBar().showMessage("就绪")
@@ -248,6 +282,8 @@ class MainWindow(QMainWindow):
         self.start_button.clicked.connect(self._start_recording)
         self.stop_button.clicked.connect(self._stop_recording)
         self.view_results_button.clicked.connect(self._view_frame_results)
+        self.analyze_video_button.clicked.connect(self._analyze_video)
+        self.cancel_analysis_button.clicked.connect(self._cancel_video_analysis)
         self.show_marker_boxes_check.toggled.connect(
             lambda _checked: self._render_latest_frame()
         )
@@ -640,6 +676,120 @@ class MainWindow(QMainWindow):
         self._update_controls()
 
     @Slot()
+    def _analyze_video(self) -> None:
+        if self.worker is not None or self.analysis_worker is not None:
+            return
+        try:
+            settings = self._current_settings()
+        except ValueError as error:
+            QMessageBox.warning(self, "参数错误", str(error))
+            return
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择需要分析的视频",
+            "",
+            "视频文件 (*.mp4 *.avi *.mov *.mkv *.m4v *.wmv *.mpg *.mpeg *.ts *.webm);;所有文件 (*)",
+        )
+        if not selected:
+            return
+        worker = VideoAnalysisWorker(
+            Path(selected), self.config.output_directory, settings
+        )
+        worker.progress.connect(self._handle_analysis_progress)
+        worker.finished.connect(self._handle_analysis_finished)
+        self.analysis_worker = worker
+        self.analysis_file_label.setText(Path(selected).name)
+        self.analysis_file_label.setToolTip(selected)
+        self.analysis_progress.setRange(0, 0)
+        self.analysis_progress.setFormat("正在读取视频……")
+        self.record_status_label.setText("正在分析视频")
+        self.device_status_label.setText("视频文件")
+        self.frame_label.setText("0")
+        self.spot_count_label.setText("0")
+        self.elapsed_label.setText("00:00:00.000")
+        self.last_results_path = None
+        self.statusBar().showMessage("正在逐帧分析视频并生成检测记录……")
+        self._update_controls()
+        worker.start()
+
+    @Slot()
+    def _cancel_video_analysis(self) -> None:
+        if self.analysis_worker is not None:
+            self.analysis_worker.stop()
+            self.cancel_analysis_button.setEnabled(False)
+            self.record_status_label.setText("正在停止并保存……")
+
+    @Slot(object)
+    def _handle_analysis_progress(self, progress: VideoAnalysisProgress) -> None:
+        if self.analysis_worker is None:
+            return
+        if progress.total_frames > 0:
+            self.analysis_progress.setRange(0, progress.total_frames)
+            self.analysis_progress.setValue(
+                min(progress.processed_frames, progress.total_frames)
+            )
+            self.analysis_progress.setFormat(
+                f"{progress.processed_frames} / {progress.total_frames} 帧（%p%）"
+            )
+        else:
+            self.analysis_progress.setFormat(f"已分析 {progress.processed_frames} 帧")
+        self.frame_label.setText(str(progress.processed_frames))
+        self.elapsed_label.setText(self._format_duration(progress.elapsed_seconds))
+        self._handle_frame(
+            progress.detection.plain_frame,
+            progress.detection.annotated_frame,
+            progress.detection.spot_count,
+            progress.processing_fps,
+        )
+
+    @Slot()
+    def _handle_analysis_finished(self) -> None:
+        worker = self.analysis_worker
+        if worker is None:
+            return
+        self.analysis_worker = None
+        result, error = worker.result, worker.error
+        worker.deleteLater()
+        self._fps_samples.clear()
+        self._update_controls()
+        if self.analysis_progress.maximum() == 0:
+            self.analysis_progress.setRange(0, 100)
+            self.analysis_progress.setValue(0)
+        state = (
+            "分析失败" if error else
+            "已停止（部分记录）" if result is not None and result.status == "cancelled"
+            else "分析完成"
+        )
+        self.record_status_label.setText(state)
+        self.analysis_progress.setFormat(state)
+        self.device_status_label.setText("未连接")
+        if result is not None:
+            summary = result.summary
+            self.last_results_path = summary.csv_path
+            self.elapsed_label.setText(self._format_duration(summary.duration_seconds))
+            self.frame_label.setText(str(summary.total_frames))
+            if result.status == "completed":
+                self.analysis_progress.setRange(0, 100)
+                self.analysis_progress.setValue(100)
+            self.statusBar().showMessage(f"{state}，记录已保存到 {summary.output_directory}")
+        else:
+            self.statusBar().showMessage(error or state)
+        if error:
+            saved_message = (
+                f"\n已保留 {result.summary.total_frames} 帧记录：{result.summary.output_directory}"
+                if result is not None else ""
+            )
+            QMessageBox.critical(self, "视频分析失败", error + saved_message)
+        if result is not None and result.records:
+            ResultsDialog(
+                result.records,
+                result.summary.output_directory,
+                self,
+                duration_seconds=result.summary.duration_seconds,
+                source_fps=result.source_fps,
+            ).exec()
+
+    @Slot()
     def _view_frame_results(self) -> None:
         initial_directory = (
             self.last_results_path.parent
@@ -762,22 +912,26 @@ class MainWindow(QMainWindow):
 
     def _update_controls(self) -> None:
         camera_running = self.worker is not None and self.worker.isRunning()
-        recording = self.session is not None
+        analyzing = self.analysis_worker is not None
+        recording = self.session is not None or analyzing
+        source_busy = camera_running or analyzing
         is_rtsp = self._is_rtsp_source()
         has_source = (
             bool(self.rtsp_url_edit.text().strip())
             if is_rtsp
             else self.device_combo.currentData() is not None
         )
-        self.source_combo.setEnabled(not camera_running)
-        self.refresh_button.setEnabled(not camera_running and not is_rtsp)
-        self.device_combo.setEnabled(not camera_running and not is_rtsp)
-        self.rtsp_url_edit.setEnabled(not camera_running and is_rtsp)
-        self.open_button.setEnabled(not camera_running and has_source)
+        self.analyze_video_button.setEnabled(self.worker is None and not analyzing)
+        self.cancel_analysis_button.setEnabled(analyzing)
+        self.source_combo.setEnabled(not source_busy)
+        self.refresh_button.setEnabled(not source_busy and not is_rtsp)
+        self.device_combo.setEnabled(not source_busy and not is_rtsp)
+        self.rtsp_url_edit.setEnabled(not source_busy and is_rtsp)
+        self.open_button.setEnabled(not source_busy and has_source)
         self.close_button.setEnabled(camera_running)
         self.output_button.setEnabled(not recording)
         self.start_button.setEnabled(camera_running and not recording)
-        self.stop_button.setEnabled(recording)
+        self.stop_button.setEnabled(self.session is not None)
         self.view_results_button.setEnabled(not recording)
         self.save_settings_button.setEnabled(not recording)
         self.reset_settings_button.setEnabled(not recording)
@@ -822,6 +976,18 @@ class MainWindow(QMainWindow):
         self._render_latest_frame()
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self.analysis_worker is not None:
+            self.analysis_worker.stop()
+            if not self.analysis_worker.wait(3000):
+                event.ignore()
+                self.record_status_label.setText("正在停止并保存，请稍后关闭窗口")
+                return
+            if self.analysis_worker.error:
+                event.ignore()
+                # The queued finished handler reports the error and saved files.
+                return
+            self.analysis_worker.deleteLater()
+            self.analysis_worker = None
         if self.session is not None:
             self._stop_recording()
         if self.worker is not None:

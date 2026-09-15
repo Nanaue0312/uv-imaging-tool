@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import time
 from datetime import datetime
 from pathlib import Path
@@ -63,10 +64,20 @@ class RecordingSession:
     def elapsed_seconds(self) -> float:
         return max(0.0, time.monotonic() - self.started_monotonic)
 
-    def append(self, spot_count: int, frame: np.ndarray) -> FrameRecord:
+    def append(
+        self,
+        spot_count: int,
+        frame: np.ndarray,
+        *,
+        elapsed_seconds: float | None = None,
+    ) -> FrameRecord:
         if self._closed:
             raise RuntimeError("记录会话已经结束。")
-        elapsed = self.elapsed_seconds
+        elapsed = self.elapsed_seconds if elapsed_seconds is None else elapsed_seconds
+        if not math.isfinite(elapsed) or elapsed < 0:
+            raise ValueError("帧时间必须是非负有限数字。")
+        if self.records and elapsed < self.records[-1].elapsed_seconds:
+            raise ValueError("帧时间不能早于上一帧。")
         frame_index = len(self.records) + 1
         relative_image_path = Path("frames") / f"frame_{frame_index:06d}.jpg"
         image_path = self.output_directory / relative_image_path
@@ -104,11 +115,18 @@ class RecordingSession:
         *,
         device: str,
         resolution: tuple[int, int] | None,
+        duration_seconds: float | None = None,
+        source_metadata: dict[str, object] | None = None,
+        status: str = "completed",
     ) -> SessionSummary:
         if self._closed:
             raise RuntimeError("记录会话已经结束。")
 
-        duration = self.elapsed_seconds
+        duration = self.elapsed_seconds if duration_seconds is None else duration_seconds
+        if not math.isfinite(duration) or duration < 0:
+            raise ValueError("记录时长必须是非负有限数字。")
+        if self.records and duration < self.records[-1].elapsed_seconds:
+            raise ValueError("记录时长不能小于最后一帧的时间。")
         ended_at = datetime.now().astimezone()
         self._file.flush()
         self._file.close()
@@ -137,6 +155,9 @@ class RecordingSession:
                 "frames": self.frames_directory.name,
             },
         }
+        if source_metadata is not None:
+            payload["source"] = source_metadata
+            payload["status"] = status
         self.session_path.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2),
             encoding="utf-8",

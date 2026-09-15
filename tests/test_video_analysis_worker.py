@@ -1,0 +1,59 @@
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from noise_detect.camera.video_analysis_worker import VideoAnalysisWorker
+from noise_detect.models import DetectionSettings
+
+
+def _write_video(path: Path) -> None:
+    writer = cv2.VideoWriter(
+        str(path), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (32, 24), True
+    )
+    assert writer.isOpened()
+    try:
+        for x in (4, 12, 20):
+            frame = np.zeros((24, 32, 3), dtype=np.uint8)
+            cv2.circle(frame, (x, 12), 2, (255, 255, 255), -1)
+            writer.write(frame)
+    finally:
+        writer.release()
+
+
+def test_video_analysis_writes_frame_time_axis_and_metadata(tmp_path: Path) -> None:
+    video_path = tmp_path / "spots.avi"
+    _write_video(video_path)
+
+    worker = VideoAnalysisWorker(video_path, tmp_path / "output", DetectionSettings())
+    worker.run()
+
+    assert worker.error is None
+    assert worker.result is not None
+    result = worker.result
+    assert result.status == "completed"
+    assert len(result.records) == 3
+    assert [record.frame_index for record in result.records] == [1, 2, 3]
+    assert result.records[0].elapsed_seconds == 0.0
+    assert result.records[-1].elapsed_seconds == 0.2
+    assert result.summary.csv_path.exists()
+    metadata = (result.summary.output_directory / "session.json").read_text(
+        encoding="utf-8"
+    )
+    assert '"kind": "video_file"' in metadata
+    assert '"time_basis": "frame_index / source_fps (first frame at 0)"' in metadata
+
+
+def test_video_analysis_can_cancel_and_keeps_partial_records(tmp_path: Path) -> None:
+    video_path = tmp_path / "spots.avi"
+    _write_video(video_path)
+
+    worker = VideoAnalysisWorker(video_path, tmp_path / "output", DetectionSettings())
+    worker.stop()
+    worker.run()
+
+    assert worker.error is None
+    assert worker.result is not None
+    assert worker.result.status == "cancelled"
+    assert worker.result.records == []
+    assert worker.result.summary.csv_path.exists()
