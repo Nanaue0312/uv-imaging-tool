@@ -1,16 +1,24 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Tuple, TypeAlias
 
-import cv2
-import numpy as np
-from numpy.typing import NDArray
+import cv2  # type: ignore[import-not-found]
+import numpy as np  # type: ignore[import-not-found]
+from numpy.typing import NDArray  # type: ignore[import-not-found]
 
 from noise_detect.models import DetectionSettings
 
-GrayFrame = NDArray[np.uint8]
-ColorFrame = NDArray[np.uint8]
-BoundingBox = tuple[int, int, int, int]
+GrayFrame: TypeAlias = NDArray[np.uint8]
+ColorFrame: TypeAlias = NDArray[np.uint8]
+BoundingBox: TypeAlias = Tuple[int, int, int, int]
+
+# Temporal denoising can attenuate short asynchronous flashes far below the
+# configured absolute white level.  Only on an almost completely dark frame do
+# we cap the threshold, preserving the configured value for normal pictures.
+DARK_FRAME_QUANTILE = 0.999
+DARK_FRAME_BACKGROUND_MAX = 8
+DARK_FRAME_WHITE_THRESHOLD = 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,9 +47,13 @@ class SpotDetector:
         else:
             gray_for_detection = gray
 
-        _, mask = cv2.threshold(
+        effective_white_threshold = self._effective_white_threshold(
             gray_for_detection,
             settings.white_threshold,
+        )
+        _, mask = cv2.threshold(
+            gray_for_detection,
+            effective_white_threshold,
             255,
             cv2.THRESH_BINARY,
         )
@@ -72,7 +84,7 @@ class SpotDetector:
                     )
                 )
 
-        plain: ColorFrame = np.repeat(gray[:, :, np.newaxis], 3, axis=2)
+        plain = self._normalize_color_frame(frame)
         annotated: ColorFrame = plain.copy()
         for index, (x, y, width, height) in enumerate(boxes, start=1):
             cv2.rectangle(
@@ -101,28 +113,68 @@ class SpotDetector:
         )
 
     @staticmethod
-    def _normalize_grayscale(frame: NDArray[np.generic]) -> GrayFrame:
+    def _effective_white_threshold(gray: GrayFrame, configured_threshold: int) -> int:
+        if configured_threshold <= DARK_FRAME_WHITE_THRESHOLD:
+            return configured_threshold
+
+        histogram = cv2.calcHist([gray], [0], None, [256], [0, 256]).ravel()
+        cumulative = np.cumsum(histogram)
+        quantile_count = gray.size * DARK_FRAME_QUANTILE
+        background_level = int(np.searchsorted(cumulative, quantile_count))
+        if background_level <= DARK_FRAME_BACKGROUND_MAX:
+            return DARK_FRAME_WHITE_THRESHOLD
+        return configured_threshold
+
+    @classmethod
+    def _normalize_grayscale(cls, frame: NDArray[np.generic]) -> GrayFrame:
         if frame.size == 0:
             raise ValueError("相机返回了空画面。")
         if frame.ndim == 2:
             gray = frame
         elif frame.ndim == 3 and frame.shape[2] == 1:
             gray = frame[:, :, 0]
-        elif frame.ndim == 3 and frame.shape[2] in (3, 4):
-            # Some UVC drivers expose grayscale sensors as repeated BGR channels.
-            gray = frame[:, :, 0]
+        elif frame.ndim == 3 and frame.shape[2] == 3:
+            # OpenCV returns color capture frames in BGR order.  Convert to a
+            # luminance image only for detection so the UI/recording can still
+            # use the original color frame.
+            gray = cv2.cvtColor(cls._normalize_uint8(frame), cv2.COLOR_BGR2GRAY)
+        elif frame.ndim == 3 and frame.shape[2] == 4:
+            gray = cv2.cvtColor(cls._normalize_uint8(frame), cv2.COLOR_BGRA2GRAY)
         else:
             raise ValueError(f"不支持的相机画面形状：{frame.shape}")
 
-        if gray.dtype == np.uint8:
-            gray_uint8 = gray.astype(np.uint8, copy=False)
+        return cls._normalize_uint8(gray)
+
+    @classmethod
+    def _normalize_color_frame(cls, frame: NDArray[np.generic]) -> ColorFrame:
+        if frame.size == 0:
+            raise ValueError("相机返回了空画面。")
+        if frame.ndim == 2:
+            rgb = np.repeat(cls._normalize_uint8(frame)[:, :, np.newaxis], 3, axis=2)
+        elif frame.ndim == 3 and frame.shape[2] == 1:
+            gray = cls._normalize_uint8(frame[:, :, 0])
+            rgb = np.repeat(gray[:, :, np.newaxis], 3, axis=2)
+        elif frame.ndim == 3 and frame.shape[2] == 3:
+            # Capture frames come from OpenCV as BGR; the Qt UI and recorder
+            # expect RGB, so preserve the original picture while swapping order.
+            rgb = cv2.cvtColor(cls._normalize_uint8(frame), cv2.COLOR_BGR2RGB)
+        elif frame.ndim == 3 and frame.shape[2] == 4:
+            rgb = cv2.cvtColor(cls._normalize_uint8(frame), cv2.COLOR_BGRA2RGB)
         else:
-            gray_float = np.asarray(gray, dtype=np.float64)
-            minimum = np.min(gray_float).item()
-            maximum = np.max(gray_float).item()
+            raise ValueError(f"不支持的相机画面形状：{frame.shape}")
+        return np.ascontiguousarray(rgb, dtype=np.uint8)
+
+    @staticmethod
+    def _normalize_uint8(frame: NDArray[np.generic]) -> NDArray[np.uint8]:
+        if frame.dtype == np.uint8:
+            frame_uint8 = frame.astype(np.uint8, copy=False)
+        else:
+            frame_float = np.asarray(frame, dtype=np.float64)
+            minimum = np.min(frame_float).item()
+            maximum = np.max(frame_float).item()
             if maximum <= minimum:
-                gray_uint8 = np.zeros(gray_float.shape, dtype=np.uint8)
+                frame_uint8 = np.zeros(frame_float.shape, dtype=np.uint8)
             else:
-                scaled = (gray_float - minimum) * (255.0 / (maximum - minimum))
-                gray_uint8 = np.clip(scaled, 0, 255).astype(np.uint8)
-        return np.ascontiguousarray(gray_uint8, dtype=np.uint8)
+                scaled = (frame_float - minimum) * (255.0 / (maximum - minimum))
+                frame_uint8 = np.clip(scaled, 0, 255).astype(np.uint8)
+        return np.ascontiguousarray(frame_uint8, dtype=np.uint8)

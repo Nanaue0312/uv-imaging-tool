@@ -170,7 +170,7 @@ class MainWindow(QMainWindow):
         self.video_label.setStyleSheet(
             "QLabel { background: #111827; color: #d1d5db; border: 1px solid #374151; }"
         )
-        content_layout.addWidget(self.video_label, 1)
+        content_layout.addWidget(self.video_label, 8)
 
         side_layout = QVBoxLayout()
         status_group = QGroupBox("运行状态")
@@ -244,7 +244,7 @@ class MainWindow(QMainWindow):
         side_scroll.setWidgetResizable(True)
         side_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         side_scroll.setMinimumWidth(300)
-        content_layout.addWidget(side_scroll, 1)
+        content_layout.addWidget(side_scroll, 2)
         root.addLayout(content_layout, 1)
         self.setMinimumSize(760, 0)
 
