@@ -45,11 +45,14 @@ class VideoAnalysisWorker(QThread):
         video_path: Path,
         output_root: Path,
         settings: DetectionSettings,
+        *,
+        show_marker_boxes: bool = True,
     ) -> None:
         super().__init__()
         self.video_path = video_path
         self.output_root = output_root
         self.settings = settings
+        self.show_marker_boxes = show_marker_boxes
         self.result: VideoAnalysisResult | None = None
         self.error: str | None = None
         self._stop_event = threading.Event()
@@ -106,9 +109,14 @@ class VideoAnalysisWorker(QThread):
                     )
                     frame = cv2.cvtColor(frame, conversion)
                 detection = detector.detect(frame, self.settings)
+                frame_to_save = (
+                    detection.annotated_frame
+                    if self.show_marker_boxes
+                    else detection.plain_frame
+                )
                 record = session.append(
                     detection.spot_count,
-                    detection.annotated_frame,
+                    frame_to_save,
                     elapsed_seconds=len(session.records) / source_fps,
                 )
                 now = time.monotonic()

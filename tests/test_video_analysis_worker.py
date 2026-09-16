@@ -44,6 +44,26 @@ def test_video_analysis_writes_frame_time_axis_and_metadata(tmp_path: Path) -> N
     assert '"time_basis": "frame_index / source_fps (first frame at 0)"' in metadata
 
 
+def test_video_analysis_hides_marker_boxes_in_saved_frames(tmp_path: Path) -> None:
+    video_path = tmp_path / "spots.avi"
+    _write_video(video_path)
+
+    worker = VideoAnalysisWorker(
+        video_path,
+        tmp_path / "output",
+        DetectionSettings(),
+        show_marker_boxes=False,
+    )
+    worker.run()
+
+    assert worker.error is None
+    assert worker.result is not None
+    image_path = worker.result.summary.output_directory / "frames/frame_000001.jpg"
+    saved_frame = cv2.imread(str(image_path))
+    assert saved_frame is not None
+    assert saved_frame[9, 2].max() < 80
+
+
 def test_video_analysis_can_cancel_and_keeps_partial_records(tmp_path: Path) -> None:
     video_path = tmp_path / "spots.avi"
     _write_video(video_path)

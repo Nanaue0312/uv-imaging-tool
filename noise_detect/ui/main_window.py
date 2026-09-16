@@ -204,7 +204,7 @@ class MainWindow(QMainWindow):
         self.show_marker_boxes_check = QCheckBox("显示")
         self.show_marker_boxes_check.setChecked(True)
         self.show_marker_boxes_check.setToolTip(
-            "关闭后仅隐藏实时预览中的检测框和编号，不影响光斑统计和保存图片"
+            "关闭后隐藏实时预览中的检测框和编号，保存的逐帧画面也不显示标记框"
         )
         settings_form.addRow("画面标记框：", self.show_marker_boxes_check)
         settings_buttons = QHBoxLayout()
@@ -569,7 +569,12 @@ class MainWindow(QMainWindow):
 
         if self.session is not None:
             try:
-                record = self.session.append(spot_count, annotated_array)
+                frame_to_save = (
+                    annotated_array
+                    if self.show_marker_boxes_check.isChecked()
+                    else plain_array
+                )
+                record = self.session.append(spot_count, frame_to_save)
             except (OSError, RuntimeError, ValueError) as error:
                 self._recording_error(str(error))
                 return
@@ -693,7 +698,10 @@ class MainWindow(QMainWindow):
         if not selected:
             return
         worker = VideoAnalysisWorker(
-            Path(selected), self.config.output_directory, settings
+            Path(selected),
+            self.config.output_directory,
+            settings,
+            show_marker_boxes=self.show_marker_boxes_check.isChecked(),
         )
         worker.progress.connect(self._handle_analysis_progress)
         worker.finished.connect(self._handle_analysis_finished)
