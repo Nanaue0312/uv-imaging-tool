@@ -87,6 +87,9 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._apply_settings(self.config.detection)
+        self.export_spot_coordinates_check.setChecked(
+            self.config.export_spot_coordinates
+        )
         self._apply_usb_pu_controls(self.config.usb_pu_controls)
         self.output_path_label.setText(str(self.config.output_directory))
         self._connect_signals()
@@ -207,6 +210,11 @@ class MainWindow(QMainWindow):
             "关闭后隐藏实时预览中的检测框和编号，保存的逐帧画面也不显示标记框"
         )
         settings_form.addRow("画面标记框：", self.show_marker_boxes_check)
+        self.export_spot_coordinates_check = QCheckBox("输出到 CSV")
+        self.export_spot_coordinates_check.setToolTip(
+            "开启后在 CSV 的 spot_coordinates 字段写入每帧光斑中心坐标，格式为 JSON 数组 [[x, y], ...]"
+        )
+        settings_form.addRow("光斑坐标：", self.export_spot_coordinates_check)
         settings_buttons = QHBoxLayout()
         self.save_settings_button = QPushButton("保存参数")
         self.reset_settings_button = QPushButton("恢复默认")
@@ -543,13 +551,14 @@ class MainWindow(QMainWindow):
         ).copy()
         return QPixmap.fromImage(image)
 
-    @Slot(object, object, int, float)
+    @Slot(object, object, int, float, object)
     def _handle_frame(
         self,
         plain_frame: object,
         annotated_frame: object,
         spot_count: int,
         fps: float,
+        spot_coordinates: tuple[tuple[float, float], ...] = (),
     ) -> None:
         plain_array = self._as_rgb_frame(plain_frame)
         annotated_array = self._as_rgb_frame(annotated_frame)
@@ -574,7 +583,15 @@ class MainWindow(QMainWindow):
                     if self.show_marker_boxes_check.isChecked()
                     else plain_array
                 )
-                record = self.session.append(spot_count, frame_to_save)
+                record = self.session.append(
+                    spot_count,
+                    frame_to_save,
+                    spot_coordinates=(
+                        spot_coordinates
+                        if self.export_spot_coordinates_check.isChecked()
+                        else ()
+                    ),
+                )
             except (OSError, RuntimeError, ValueError) as error:
                 self._recording_error(str(error))
                 return
@@ -633,6 +650,7 @@ class MainWindow(QMainWindow):
                 self.config.output_directory,
                 settings,
                 source_fps=source_fps,
+                export_spot_coordinates=self.export_spot_coordinates_check.isChecked(),
             )
         except (OSError, ValueError) as error:
             QMessageBox.critical(self, "无法开始记录", str(error))
@@ -702,6 +720,7 @@ class MainWindow(QMainWindow):
             self.config.output_directory,
             settings,
             show_marker_boxes=self.show_marker_boxes_check.isChecked(),
+            export_spot_coordinates=self.export_spot_coordinates_check.isChecked(),
         )
         worker.progress.connect(self._handle_analysis_progress)
         worker.finished.connect(self._handle_analysis_finished)
@@ -748,6 +767,7 @@ class MainWindow(QMainWindow):
             progress.detection.annotated_frame,
             progress.detection.spot_count,
             progress.processing_fps,
+            progress.detection.spot_coordinates,
         )
 
     @Slot()
@@ -873,6 +893,9 @@ class MainWindow(QMainWindow):
         try:
             self.config.detection = self._current_settings()
             self.config.usb_pu_controls = self._current_usb_pu_controls()
+            self.config.export_spot_coordinates = (
+                self.export_spot_coordinates_check.isChecked()
+            )
             self.config.save()
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "参数保存失败", str(error))
@@ -953,6 +976,7 @@ class MainWindow(QMainWindow):
         self.refresh_usb_pu_button.setEnabled(usb_pu_enabled and usb_pu_camera_open)
         for spin in self._setting_spins():
             spin.setEnabled(not recording)
+        self.export_spot_coordinates_check.setEnabled(not recording)
 
     def _render_latest_frame(self) -> None:
         if self.latest_annotated_pixmap is None and self.latest_plain_pixmap is None:

@@ -22,9 +22,19 @@ def test_load_recording_from_session_file(tmp_path: Path) -> None:
                 "elapsed_seconds",
                 "spot_count",
                 "image_path",
+                "spot_coordinates",
             ]
         )
-        writer.writerow([1, "2026-01-01T00:00:00+08:00", "0.1", 3, "frames/a.jpg"])
+        writer.writerow(
+            [
+                1,
+                "2026-01-01T00:00:00+08:00",
+                "0.1",
+                3,
+                "frames/a.jpg",
+                '[[2.0,3.0],[10.5,11.25]]',
+            ]
+        )
         writer.writerow([2, "2026-01-01T00:00:00+08:00", "0.2", 0, "frames/b.jpg"])
     session_path = output / "session.json"
     session_path.write_text(
@@ -46,3 +56,4 @@ def test_load_recording_from_session_file(tmp_path: Path) -> None:
     assert [record.frame_index for record in records] == [1, 2]
     assert [record.spot_count for record in records] == [3, 0]
     assert records[0].image_path == "frames/a.jpg"
+    assert records[0].spot_coordinates == ((2.0, 3.0), (10.5, 11.25))

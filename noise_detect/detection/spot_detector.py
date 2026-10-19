@@ -21,6 +21,17 @@ class DetectionResult:
     plain_frame: ColorFrame
     annotated_frame: ColorFrame
 
+    @property
+    def spot_coordinates(self) -> tuple[tuple[float, float], ...]:
+        """Return each detected spot's pixel-center coordinate as ``(x, y)``."""
+        return tuple(
+            (
+                x + (width - 1) / 2.0,
+                y + (height - 1) / 2.0,
+            )
+            for x, y, width, height in self.bounding_boxes
+        )
+
 
 class SpotDetector:
     def detect(

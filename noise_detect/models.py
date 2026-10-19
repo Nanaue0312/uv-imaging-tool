@@ -125,6 +125,9 @@ class FrameRecord:
     elapsed_seconds: float
     spot_count: int
     image_path: str
+    # Pixel-center coordinates (x, y) for the detected spots in this frame.
+    # Older CSV files do not contain this field, so it defaults to no points.
+    spot_coordinates: tuple[tuple[float, float], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

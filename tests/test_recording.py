@@ -31,6 +31,7 @@ def test_recording_exports_csv_chart_and_metadata(tmp_path: Path) -> None:
         "frames/frame_000001.jpg",
         "frames/frame_000002.jpg",
     ]
+    assert "spot_coordinates" not in rows[0]
     for row in rows:
         image_path = summary.output_directory / row["image_path"]
         assert image_path.exists()
@@ -43,6 +44,7 @@ def test_recording_exports_csv_chart_and_metadata(tmp_path: Path) -> None:
     assert metadata["files"]["csv"] == "spot_counts_fps_30.csv"
     assert metadata["calculation_duration_seconds"] == round(2 / 30, 6)
     assert metadata["files"]["frames"] == "frames"
+    assert metadata["export_spot_coordinates"] is False
     assert "chart" not in metadata["files"]
     assert metadata["metrics"]["total_frames"] == 2
     assert metadata["metrics"]["active_rate"] == 1.0
@@ -52,3 +54,24 @@ def test_recording_exports_csv_chart_and_metadata(tmp_path: Path) -> None:
     assert metadata["metrics"]["source_fps"] == 30.0
     assert metadata["metrics"]["spots_per_second"] == 6.0
     assert metadata["metrics"]["spots_per_minute"] == 6.0
+
+
+def test_recording_optionally_exports_spot_coordinates(tmp_path: Path) -> None:
+    session = RecordingSession(
+        tmp_path,
+        DetectionSettings(),
+        source_fps=30.0,
+        export_spot_coordinates=True,
+    )
+    frame = np.zeros((24, 32, 3), dtype=np.uint8)
+    session.append(2, frame, spot_coordinates=((2, 3), (10.5, 11.25)))
+    summary = session.stop(device="相机 0", resolution=(32, 24))
+
+    with summary.csv_path.open(encoding="utf-8-sig", newline="") as file:
+        rows = list(csv.DictReader(file))
+    assert rows[0]["spot_coordinates"] == "[[2.0,3.0],[10.5,11.25]]"
+    assert json.loads(rows[0]["spot_coordinates"]) == [[2.0, 3.0], [10.5, 11.25]]
+    assert session.records[0].spot_coordinates == ((2.0, 3.0), (10.5, 11.25))
+
+    metadata = json.loads(summary.session_path.read_text(encoding="utf-8"))
+    assert metadata["export_spot_coordinates"] is True

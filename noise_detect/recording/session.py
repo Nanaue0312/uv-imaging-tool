@@ -6,7 +6,7 @@ import math
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import TextIO
+from typing import Sequence, TextIO
 
 import cv2  # type: ignore[import-not-found]
 import numpy as np  # type: ignore[import-not-found]
@@ -31,6 +31,7 @@ class RecordingSession:
         settings: DetectionSettings,
         *,
         source_fps: float = 0.0,
+        export_spot_coordinates: bool = False,
     ) -> None:
         settings.validate()
         now = datetime.now()
@@ -43,6 +44,7 @@ class RecordingSession:
         self.frames_directory.mkdir()
         self.session_path = self.output_directory / "session.json"
         self.settings = settings
+        self.export_spot_coordinates = export_spot_coordinates
         self.started_at = now
         self.started_monotonic = time.monotonic()
         self.records: list[FrameRecord] = []
@@ -55,6 +57,7 @@ class RecordingSession:
                 "elapsed_seconds",
                 "spot_count",
                 "image_path",
+                *(["spot_coordinates"] if self.export_spot_coordinates else []),
             ]
         )
         self._file.flush()
@@ -70,6 +73,7 @@ class RecordingSession:
         frame: np.ndarray,
         *,
         elapsed_seconds: float | None = None,
+        spot_coordinates: Sequence[Sequence[float]] | None = None,
     ) -> FrameRecord:
         if self._closed:
             raise RuntimeError("记录会话已经结束。")
@@ -89,12 +93,18 @@ class RecordingSession:
         if not cv2.imwrite(str(image_path), bgr_frame):
             raise OSError(f"无法保存检测帧：{image_path}")
 
+        normalized_coordinates = (
+            self._normalize_spot_coordinates(spot_coordinates)
+            if self.export_spot_coordinates
+            else ()
+        )
         record = FrameRecord(
             frame_index=frame_index,
             timestamp=datetime.now().astimezone().isoformat(timespec="milliseconds"),
             elapsed_seconds=elapsed,
             spot_count=spot_count,
             image_path=relative_image_path.as_posix(),
+            spot_coordinates=normalized_coordinates,
         )
         self._writer.writerow(
             [
@@ -103,12 +113,43 @@ class RecordingSession:
                 f"{record.elapsed_seconds:.6f}",
                 record.spot_count,
                 record.image_path,
+                *(
+                    [
+                        json.dumps(
+                            record.spot_coordinates,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        )
+                    ]
+                    if self.export_spot_coordinates
+                    else []
+                ),
             ]
         )
         self.records.append(record)
         if record.frame_index % 30 == 0:
             self._file.flush()
         return record
+
+    @staticmethod
+    def _normalize_spot_coordinates(
+        spot_coordinates: Sequence[Sequence[float]] | None,
+    ) -> tuple[tuple[float, float], ...]:
+        if spot_coordinates is None:
+            return ()
+        normalized: list[tuple[float, float]] = []
+        try:
+            for coordinate in spot_coordinates:
+                if len(coordinate) != 2:
+                    raise ValueError("每个光斑坐标必须包含 x 和 y 两个值。")
+                x = float(coordinate[0])
+                y = float(coordinate[1])
+                if not math.isfinite(x) or not math.isfinite(y):
+                    raise ValueError("光斑坐标必须是有限数字。")
+                normalized.append((x, y))
+        except TypeError as error:
+            raise ValueError("光斑坐标必须是 (x, y) 数组。") from error
+        return tuple(normalized)
 
     def stop(
         self,
@@ -149,6 +190,7 @@ class RecordingSession:
             "device": device,
             "resolution": list(resolution) if resolution else None,
             "detection": self.settings.to_dict(),
+            "export_spot_coordinates": self.export_spot_coordinates,
             "metrics": metrics.to_dict(),
             "files": {
                 "csv": self.csv_path.name,

@@ -110,7 +110,7 @@ class VideoSource:
 
 
 class CaptureWorker(QThread):
-    frame_ready = Signal(object, object, int, float)
+    frame_ready = Signal(object, object, int, float, object)
     camera_opened = Signal(int, int, float)
     usb_pu_controls_ready = Signal(object)
     camera_error = Signal(str)
@@ -211,6 +211,7 @@ class CaptureWorker(QThread):
                     result.annotated_frame,
                     result.spot_count,
                     fps,
+                    result.spot_coordinates,
                 )
         finally:
             if capture is not None:

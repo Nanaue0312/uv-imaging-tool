@@ -15,10 +15,12 @@ class AppConfig:
         detection: DetectionSettings | None = None,
         output_directory: Path | None = None,
         usb_pu_controls: UsbPuControlSettings | None = None,
+        export_spot_coordinates: bool = False,
     ) -> None:
         self.detection = detection or DetectionSettings()
         self.output_directory = output_directory or Path.cwd() / "output"
         self.usb_pu_controls = usb_pu_controls or UsbPuControlSettings()
+        self.export_spot_coordinates = export_spot_coordinates
 
     @classmethod
     def load(cls, path: Path = CONFIG_PATH) -> AppConfig:
@@ -33,10 +35,21 @@ class AppConfig:
             usb_pu_raw = raw.get("usb_pu_controls", {})
             if not isinstance(usb_pu_raw, dict):
                 raise ValueError("usb_pu_controls 配置必须是对象。")
+            export_coordinates_raw = raw.get("export_spot_coordinates", False)
+            if isinstance(export_coordinates_raw, bool):
+                export_coordinates = export_coordinates_raw
+            elif isinstance(export_coordinates_raw, str) and export_coordinates_raw.lower() in {
+                "true",
+                "false",
+            }:
+                export_coordinates = export_coordinates_raw.lower() == "true"
+            else:
+                raise ValueError("export_spot_coordinates 配置必须是布尔值。")
             return cls(
                 detection=DetectionSettings.from_dict(detection_raw),
                 output_directory=Path(str(output_raw)).expanduser(),
                 usb_pu_controls=UsbPuControlSettings.from_dict(usb_pu_raw),
+                export_spot_coordinates=export_coordinates,
             )
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             return cls()
@@ -46,6 +59,7 @@ class AppConfig:
             "detection": self.detection.to_dict(),
             "output_directory": str(self.output_directory),
             "usb_pu_controls": self.usb_pu_controls.to_dict(),
+            "export_spot_coordinates": self.export_spot_coordinates,
         }
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(

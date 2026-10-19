@@ -47,12 +47,14 @@ class VideoAnalysisWorker(QThread):
         settings: DetectionSettings,
         *,
         show_marker_boxes: bool = True,
+        export_spot_coordinates: bool = False,
     ) -> None:
         super().__init__()
         self.video_path = video_path
         self.output_root = output_root
         self.settings = settings
         self.show_marker_boxes = show_marker_boxes
+        self.export_spot_coordinates = export_spot_coordinates
         self.result: VideoAnalysisResult | None = None
         self.error: str | None = None
         self._stop_event = threading.Event()
@@ -84,7 +86,10 @@ class VideoAnalysisWorker(QThread):
             if math.isfinite(reported_count) and reported_count > 0:
                 total_frames = round(reported_count)
             session = RecordingSession(
-                self.output_root, self.settings, source_fps=source_fps
+                self.output_root,
+                self.settings,
+                source_fps=source_fps,
+                export_spot_coordinates=self.export_spot_coordinates,
             )
             detector = SpotDetector()
             started = time.monotonic()
@@ -118,6 +123,7 @@ class VideoAnalysisWorker(QThread):
                     detection.spot_count,
                     frame_to_save,
                     elapsed_seconds=len(session.records) / source_fps,
+                    spot_coordinates=detection.spot_coordinates,
                 )
                 now = time.monotonic()
                 last_progress = VideoAnalysisProgress(
