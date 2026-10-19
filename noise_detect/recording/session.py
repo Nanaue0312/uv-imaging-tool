@@ -7,6 +7,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Sequence, TextIO
+from typing import Sequence, TextIO
 
 import cv2  # type: ignore[import-not-found]
 import numpy as np  # type: ignore[import-not-found]
@@ -40,7 +41,6 @@ class RecordingSession:
         *,
         source_fps: float = 0.0,
         export_spot_coordinates: bool = False,
-        record_video: bool = False,
     ) -> None:
         settings.validate()
         now = datetime.now()
@@ -54,6 +54,7 @@ class RecordingSession:
         self.session_path = self.output_directory / "session.json"
         self.settings = settings
         self.export_spot_coordinates = export_spot_coordinates
+        self.export_spot_coordinates = export_spot_coordinates
         self.started_at = now
         self.started_monotonic = time.monotonic()
         self.records: list[FrameRecord] = []
@@ -66,8 +67,6 @@ class RecordingSession:
                 "elapsed_seconds",
                 "spot_count",
                 "image_path",
-                "device_stream_id",
-                "device_frame_seq",
                 *(["spot_coordinates"] if self.export_spot_coordinates else []),
             ]
         )
@@ -89,8 +88,6 @@ class RecordingSession:
         *,
         elapsed_seconds: float | None = None,
         spot_coordinates: Sequence[Sequence[float]] | None = None,
-        device_stream_id: int | None = None,
-        device_frame_seq: int | None = None,
     ) -> FrameRecord:
         if self._closed:
             raise RuntimeError("记录会话已经结束。")
@@ -126,6 +123,11 @@ class RecordingSession:
             if self.export_spot_coordinates
             else ()
         )
+        normalized_coordinates = (
+            self._normalize_spot_coordinates(spot_coordinates)
+            if self.export_spot_coordinates
+            else ()
+        )
         record = FrameRecord(
             frame_index=frame_index,
             timestamp=datetime.now().astimezone().isoformat(timespec="milliseconds"),
@@ -133,8 +135,6 @@ class RecordingSession:
             spot_count=spot_count,
             image_path=relative_image_path.as_posix(),
             spot_coordinates=normalized_coordinates,
-            device_stream_id=device_stream_id,
-            device_frame_seq=device_frame_seq,
         )
         self._writer.writerow(
             [
@@ -143,8 +143,6 @@ class RecordingSession:
                 f"{record.elapsed_seconds:.6f}",
                 record.spot_count,
                 record.image_path,
-                record.device_stream_id if record.device_stream_id is not None else "",
-                record.device_frame_seq if record.device_frame_seq is not None else "",
                 *(
                     [
                         json.dumps(
@@ -162,45 +160,6 @@ class RecordingSession:
         if record.frame_index % 30 == 0:
             self._file.flush()
         return record
-
-    def _write_video_frame(self, bgr_frame: np.ndarray) -> None:
-        height, width = bgr_frame.shape[:2]
-        if self._video_writer is None:
-            self._open_video_writer(width, height)
-        elif self._video_frame_size != (width, height):
-            # VideoWriter requires a fixed frame size; resize to keep the stream valid.
-            bgr_frame = cv2.resize(bgr_frame, self._video_frame_size)
-        assert self._video_writer is not None
-        self._video_writer.write(bgr_frame)
-
-    def _open_video_writer(self, width: int, height: int) -> None:
-        fps = self.source_fps if self.source_fps > 0 else 30.0
-        last_error: str | None = None
-        for codec, suffix in VIDEO_CODEC_CANDIDATES:
-            path = self.output_directory / f"{VIDEO_FILENAME_STEM}{suffix}"
-            writer = cv2.VideoWriter(
-                str(path),
-                cv2.VideoWriter_fourcc(*codec),
-                fps,
-                (width, height),
-            )
-            if writer.isOpened():
-                self._video_writer = writer
-                self._video_frame_size = (width, height)
-                self.video_path = path
-                return
-            writer.release()
-            if path.exists():
-                path.unlink()
-            last_error = f"编码器 {codec} 不可用"
-        raise OSError(f"无法创建录像文件：{last_error}")
-
-    def _release_video_writer(self) -> None:
-        if self._video_writer is not None:
-            # Releasing finalizes the container so the file is truncated to the
-            # frames written so far and is playable.
-            self._video_writer.release()
-            self._video_writer = None
 
     @staticmethod
     def _normalize_spot_coordinates(
@@ -262,6 +221,7 @@ class RecordingSession:
             "device": device,
             "resolution": list(resolution) if resolution else None,
             "detection": self.settings.to_dict(),
+            "export_spot_coordinates": self.export_spot_coordinates,
             "export_spot_coordinates": self.export_spot_coordinates,
             "metrics": metrics.to_dict(),
             "files": {

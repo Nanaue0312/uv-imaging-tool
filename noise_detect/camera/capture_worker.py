@@ -124,6 +124,7 @@ class VideoSource:
 
 
 class CaptureWorker(QThread):
+    frame_ready = Signal(object, object, int, float, object)
     camera_opened = Signal(int, int, float)
     decode_info_ready = Signal(object)
     usb_pu_controls_ready = Signal(object)
@@ -267,18 +268,13 @@ class CaptureWorker(QThread):
                     else 1.0 / max(now - last_frame_at, 1e-9)
                 )
                 last_frame_at = now
-                sequence += 1
-                plain.setflags(write=False)
-                packet = FramePacket(sequence, now, plain, fps, result)
-                with self._recorder_lock:
-                    if self._frame_capture is not None:
-                        self._frame_capture.submit(packet)
-                    if self._recorder is not None:
-                        self._recorder.submit(packet, annotated=self._record_annotations)
-                with self._latest_lock:
-                    self._latest = packet
-        except (OSError, ValueError, RuntimeError, cv2.error):
-            self._report_error('视频源读取失败；已停止采集。')
+                self.frame_ready.emit(
+                    result.plain_frame,
+                    result.annotated_frame,
+                    result.spot_count,
+                    fps,
+                    result.spot_coordinates,
+                )
         finally:
             with self._recorder_lock:
                 if self._frame_capture is not None:

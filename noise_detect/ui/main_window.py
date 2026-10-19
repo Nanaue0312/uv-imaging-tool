@@ -104,6 +104,9 @@ class MainWindow(QMainWindow):
         self.export_spot_coordinates_check.setChecked(
             self.config.export_spot_coordinates
         )
+        self.export_spot_coordinates_check.setChecked(
+            self.config.export_spot_coordinates
+        )
         self._apply_usb_pu_controls(self.config.usb_pu_controls)
         self.output_path_label.setText(str(self.config.output_directory))
         self._connect_signals()
@@ -241,6 +244,11 @@ class MainWindow(QMainWindow):
             "关闭后隐藏实时预览中的检测框和编号，保存的逐帧画面也不显示标记框"
         )
         settings_form.addRow("画面标记框：", self.show_marker_boxes_check)
+        self.export_spot_coordinates_check = QCheckBox("输出到 CSV")
+        self.export_spot_coordinates_check.setToolTip(
+            "开启后在 CSV 的 spot_coordinates 字段写入每帧光斑中心坐标，格式为 JSON 数组 [[x, y], ...]"
+        )
+        settings_form.addRow("光斑坐标：", self.export_spot_coordinates_check)
         self.export_spot_coordinates_check = QCheckBox("输出到 CSV")
         self.export_spot_coordinates_check.setToolTip(
             "开启后在 CSV 的 spot_coordinates 字段写入每帧光斑中心坐标，格式为 JSON 数组 [[x, y], ...]"
@@ -756,12 +764,14 @@ class MainWindow(QMainWindow):
         return QPixmap.fromImage(image)
 
     @Slot(object, object, int, float, object)
+    @Slot(object, object, int, float, object)
     def _handle_frame(
         self,
         plain_frame: object,
         annotated_frame: object,
         spot_count: int,
         fps: float,
+        spot_coordinates: tuple[tuple[float, float], ...] = (),
         spot_coordinates: tuple[tuple[float, float], ...] = (),
     ) -> None:
         plain_array = self._as_rgb_frame(plain_frame)
@@ -779,6 +789,27 @@ class MainWindow(QMainWindow):
         if math.isfinite(fps) and fps > 0:
             self._fps_samples.append(fps)
             del self._fps_samples[:-30]
+
+        if self.session is not None:
+            try:
+                frame_to_save = (
+                    annotated_array
+                    if self.show_marker_boxes_check.isChecked()
+                    else plain_array
+                )
+                record = self.session.append(
+                    spot_count,
+                    frame_to_save,
+                    spot_coordinates=(
+                        spot_coordinates
+                        if self.export_spot_coordinates_check.isChecked()
+                        else ()
+                    ),
+                )
+            except (OSError, RuntimeError, ValueError) as error:
+                self._recording_error(str(error))
+                return
+            self.frame_label.setText(str(record.frame_index))
 
     @Slot(str)
     def _handle_camera_error(self, message: str) -> None:
@@ -840,7 +871,6 @@ class MainWindow(QMainWindow):
                 settings,
                 source_fps=source_fps,
                 export_spot_coordinates=self.export_spot_coordinates_check.isChecked(),
-                record_video=True,
             )
         except (OSError, ValueError) as error:
             QMessageBox.critical(self, "无法开始记录", str(error))
@@ -926,6 +956,7 @@ class MainWindow(QMainWindow):
             settings,
             show_marker_boxes=self.show_marker_boxes_check.isChecked(),
             export_spot_coordinates=self.export_spot_coordinates_check.isChecked(),
+            export_spot_coordinates=self.export_spot_coordinates_check.isChecked(),
         )
         worker.finished.connect(self._handle_analysis_finished)
         self.analysis_worker = worker
@@ -971,6 +1002,7 @@ class MainWindow(QMainWindow):
             progress.detection.annotated_frame,
             progress.detection.spot_count,
             progress.processing_fps,
+            progress.detection.spot_coordinates,
             progress.detection.spot_coordinates,
         )
 
@@ -1105,6 +1137,9 @@ class MainWindow(QMainWindow):
             self.config.export_spot_coordinates = (
                 self.export_spot_coordinates_check.isChecked()
             )
+            self.config.export_spot_coordinates = (
+                self.export_spot_coordinates_check.isChecked()
+            )
             self.config.save()
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "参数保存失败", str(error))
@@ -1205,6 +1240,7 @@ class MainWindow(QMainWindow):
         self.refresh_usb_pu_button.setEnabled(usb_pu_enabled and usb_pu_camera_open)
         for spin in self._setting_spins():
             spin.setEnabled(not recording)
+        self.export_spot_coordinates_check.setEnabled(not recording)
         self.export_spot_coordinates_check.setEnabled(not recording)
 
     def _tab_changed(self, index: int) -> None:
