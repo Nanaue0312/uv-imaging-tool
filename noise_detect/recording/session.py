@@ -67,6 +67,8 @@ class RecordingSession:
                 "elapsed_seconds",
                 "spot_count",
                 "image_path",
+                "device_stream_id",
+                "device_frame_seq",
                 *(["spot_coordinates"] if self.export_spot_coordinates else []),
             ]
         )
@@ -88,6 +90,8 @@ class RecordingSession:
         *,
         elapsed_seconds: float | None = None,
         spot_coordinates: Sequence[Sequence[float]] | None = None,
+        device_stream_id: int | None = None,
+        device_frame_seq: int | None = None,
     ) -> FrameRecord:
         if self._closed:
             raise RuntimeError("记录会话已经结束。")
@@ -135,6 +139,8 @@ class RecordingSession:
             spot_count=spot_count,
             image_path=relative_image_path.as_posix(),
             spot_coordinates=normalized_coordinates,
+            device_stream_id=device_stream_id,
+            device_frame_seq=device_frame_seq,
         )
         self._writer.writerow(
             [
@@ -143,6 +149,8 @@ class RecordingSession:
                 f"{record.elapsed_seconds:.6f}",
                 record.spot_count,
                 record.image_path,
+                record.device_stream_id if record.device_stream_id is not None else "",
+                record.device_frame_seq if record.device_frame_seq is not None else "",
                 *(
                     [
                         json.dumps(

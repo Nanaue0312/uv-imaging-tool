@@ -15,8 +15,7 @@ GrayFrame: TypeAlias = NDArray[np.uint8]
 ColorFrame: TypeAlias = NDArray[np.uint8]
 BoundingBox: TypeAlias = Tuple[int, int, int, int]
 
-
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DetectionResult:
     spot_count: int
     bounding_boxes: tuple[BoundingBox, ...]
