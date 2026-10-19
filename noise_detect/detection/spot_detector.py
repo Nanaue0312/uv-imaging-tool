@@ -7,12 +7,12 @@ import cv2  # type: ignore[import-not-found]
 import numpy as np  # type: ignore[import-not-found]
 from numpy.typing import NDArray  # type: ignore[import-not-found]
 
+from noise_detect.detection.frame_marker import decode_frame_marker
 from noise_detect.models import DetectionSettings
 
 GrayFrame: TypeAlias = NDArray[np.uint8]
 ColorFrame: TypeAlias = NDArray[np.uint8]
 BoundingBox: TypeAlias = Tuple[int, int, int, int]
-
 
 @dataclass(frozen=True, slots=True)
 class DetectionResult:
@@ -57,6 +57,16 @@ class SpotDetector:
             255,
             cv2.THRESH_BINARY,
         )
+
+        # The optional device frame marker is written after denoising. Remove
+        # its reserved corner before morphology so its white cells cannot be
+        # reported as noise spots.
+        device_marker = decode_frame_marker(gray)
+        if device_marker is not None:
+            mask[
+                device_marker.y : device_marker.y + device_marker.height,
+                device_marker.x : device_marker.x + device_marker.width,
+            ] = 0
 
         if settings.morphology_kernel_size > 1:
             kernel = np.ones(

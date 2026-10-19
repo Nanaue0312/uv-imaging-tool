@@ -96,6 +96,16 @@ def load_recording(
                             spot_coordinates=_parse_spot_coordinates(
                                 row.get("spot_coordinates")
                             ),
+                            device_stream_id=(
+                                int(row["device_stream_id"])
+                                if row.get("device_stream_id")
+                                else None
+                            ),
+                            device_frame_seq=(
+                                int(row["device_frame_seq"])
+                                if row.get("device_frame_seq")
+                                else None
+                            ),
                         )
                     )
                 except (KeyError, TypeError, ValueError) as error:

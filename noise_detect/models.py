@@ -128,6 +128,9 @@ class FrameRecord:
     # Pixel-center coordinates (x, y) for the detected spots in this frame.
     # Older CSV files do not contain this field, so it defaults to no points.
     spot_coordinates: tuple[tuple[float, float], ...] = ()
+    # Device-side binary marker identity. None means marker disabled or invalid.
+    device_stream_id: int | None = None
+    device_frame_seq: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

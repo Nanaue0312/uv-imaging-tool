@@ -11,6 +11,7 @@ from typing import Sequence, TextIO
 import cv2  # type: ignore[import-not-found]
 import numpy as np  # type: ignore[import-not-found]
 
+from noise_detect.detection.frame_marker import decode_frame_marker
 from noise_detect.models import (
     DetectionSettings,
     FrameRecord,
@@ -65,6 +66,8 @@ class RecordingSession:
                 "elapsed_seconds",
                 "spot_count",
                 "image_path",
+                "device_stream_id",
+                "device_frame_seq",
                 *(["spot_coordinates"] if self.export_spot_coordinates else []),
             ]
         )
@@ -86,6 +89,8 @@ class RecordingSession:
         *,
         elapsed_seconds: float | None = None,
         spot_coordinates: Sequence[Sequence[float]] | None = None,
+        device_stream_id: int | None = None,
+        device_frame_seq: int | None = None,
     ) -> FrameRecord:
         if self._closed:
             raise RuntimeError("记录会话已经结束。")
@@ -100,6 +105,15 @@ class RecordingSession:
         frame_array = np.asarray(frame, dtype=np.uint8)
         if frame_array.ndim != 3 or frame_array.shape[2] != 3:
             raise ValueError("保存的检测帧必须是 RGB 三通道图像。")
+        marker = decode_frame_marker(frame_array)
+        if device_stream_id is None and marker is not None:
+            device_stream_id = marker.stream_id
+        if device_frame_seq is None and marker is not None:
+            device_frame_seq = marker.frame_seq
+        if device_stream_id is not None and not 1 <= device_stream_id <= 0xFFFFFFFFFFFFFFFF:
+            raise ValueError("设备流编号必须在 1 到 0xffffffffffffffff 之间。")
+        if device_frame_seq is not None and not 1 <= device_frame_seq <= 0xFFFFFFFF:
+            raise ValueError("设备帧编号必须在 1 到 0xffffffff 之间。")
         # OpenCV writes BGR images; the detector/UI frame is RGB.
         bgr_frame = cv2.cvtColor(frame_array, cv2.COLOR_RGB2BGR)
         if not cv2.imwrite(str(image_path), bgr_frame):
@@ -119,6 +133,8 @@ class RecordingSession:
             spot_count=spot_count,
             image_path=relative_image_path.as_posix(),
             spot_coordinates=normalized_coordinates,
+            device_stream_id=device_stream_id,
+            device_frame_seq=device_frame_seq,
         )
         self._writer.writerow(
             [
@@ -127,6 +143,8 @@ class RecordingSession:
                 f"{record.elapsed_seconds:.6f}",
                 record.spot_count,
                 record.image_path,
+                record.device_stream_id if record.device_stream_id is not None else "",
+                record.device_frame_seq if record.device_frame_seq is not None else "",
                 *(
                     [
                         json.dumps(
@@ -254,6 +272,10 @@ class RecordingSession:
                     if self.video_path is not None
                     else {}
                 ),
+            },
+            "frame_identity": {
+                "csv_fields": ["device_stream_id", "device_frame_seq"],
+                "marker": "lower_left_16x10_crc16_v1",
             },
         }
         if source_metadata is not None:
