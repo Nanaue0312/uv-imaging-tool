@@ -70,7 +70,7 @@ def test_filters_spots_by_area() -> None:
         assert result.spot_count == 0
 
 
-def test_detects_dim_spot_on_almost_black_frame() -> None:
+def test_keeps_configured_threshold_on_almost_black_frame() -> None:
     frame = np.zeros((400, 400), dtype=np.uint8)
     frame[195:202, 195:202] = 40
 
@@ -85,8 +85,8 @@ def test_detects_dim_spot_on_almost_black_frame() -> None:
         ),
     )
 
-    assert result.spot_count == 1
-    assert result.bounding_boxes == ((195, 195, 7, 7),)
+    assert result.spot_count == 0
+    assert result.bounding_boxes == ()
 
 
 def test_keeps_configured_threshold_for_non_dark_frame() -> None:

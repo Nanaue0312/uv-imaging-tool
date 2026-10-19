@@ -13,13 +13,6 @@ GrayFrame: TypeAlias = NDArray[np.uint8]
 ColorFrame: TypeAlias = NDArray[np.uint8]
 BoundingBox: TypeAlias = Tuple[int, int, int, int]
 
-# Temporal denoising can attenuate short asynchronous flashes far below the
-# configured absolute white level.  Only on an almost completely dark frame do
-# we cap the threshold, preserving the configured value for normal pictures.
-DARK_FRAME_QUANTILE = 0.999
-DARK_FRAME_BACKGROUND_MAX = 8
-DARK_FRAME_WHITE_THRESHOLD = 10
-
 
 @dataclass(frozen=True, slots=True)
 class DetectionResult:
@@ -47,13 +40,9 @@ class SpotDetector:
         else:
             gray_for_detection = gray
 
-        effective_white_threshold = self._effective_white_threshold(
-            gray_for_detection,
-            settings.white_threshold,
-        )
         _, mask = cv2.threshold(
             gray_for_detection,
-            effective_white_threshold,
+            settings.white_threshold,
             255,
             cv2.THRESH_BINARY,
         )
@@ -111,19 +100,6 @@ class SpotDetector:
             plain_frame=plain,
             annotated_frame=annotated,
         )
-
-    @staticmethod
-    def _effective_white_threshold(gray: GrayFrame, configured_threshold: int) -> int:
-        if configured_threshold <= DARK_FRAME_WHITE_THRESHOLD:
-            return configured_threshold
-
-        histogram = cv2.calcHist([gray], [0], None, [256], [0, 256]).ravel()
-        cumulative = np.cumsum(histogram)
-        quantile_count = gray.size * DARK_FRAME_QUANTILE
-        background_level = int(np.searchsorted(cumulative, quantile_count))
-        if background_level <= DARK_FRAME_BACKGROUND_MAX:
-            return DARK_FRAME_WHITE_THRESHOLD
-        return configured_threshold
 
     @classmethod
     def _normalize_grayscale(cls, frame: NDArray[np.generic]) -> GrayFrame:
