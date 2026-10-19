@@ -23,6 +23,13 @@ from noise_detect.recording.metrics import (  # type: ignore[import-not-found]
     calculate_metrics,
 )
 
+VIDEO_FILENAME_STEM = "recording"
+# Try MP4 first; fall back to MJPG/AVI when the OpenCV build lacks an MP4 encoder.
+VIDEO_CODEC_CANDIDATES: tuple[tuple[str, str], ...] = (
+    ("mp4v", ".mp4"),
+    ("MJPG", ".avi"),
+)
+
 
 class RecordingSession:
     def __init__(
@@ -32,6 +39,7 @@ class RecordingSession:
         *,
         source_fps: float = 0.0,
         export_spot_coordinates: bool = False,
+        record_video: bool = False,
     ) -> None:
         settings.validate()
         now = datetime.now()
@@ -62,6 +70,10 @@ class RecordingSession:
         )
         self._file.flush()
         self._closed = False
+        self.record_video = record_video
+        self.video_path: Path | None = None
+        self._video_writer: cv2.VideoWriter | None = None
+        self._video_frame_size: tuple[int, int] | None = None
 
     @property
     def elapsed_seconds(self) -> float:
@@ -92,6 +104,8 @@ class RecordingSession:
         bgr_frame = cv2.cvtColor(frame_array, cv2.COLOR_RGB2BGR)
         if not cv2.imwrite(str(image_path), bgr_frame):
             raise OSError(f"无法保存检测帧：{image_path}")
+        if self.record_video:
+            self._write_video_frame(bgr_frame)
 
         normalized_coordinates = (
             self._normalize_spot_coordinates(spot_coordinates)
@@ -130,6 +144,45 @@ class RecordingSession:
         if record.frame_index % 30 == 0:
             self._file.flush()
         return record
+
+    def _write_video_frame(self, bgr_frame: np.ndarray) -> None:
+        height, width = bgr_frame.shape[:2]
+        if self._video_writer is None:
+            self._open_video_writer(width, height)
+        elif self._video_frame_size != (width, height):
+            # VideoWriter requires a fixed frame size; resize to keep the stream valid.
+            bgr_frame = cv2.resize(bgr_frame, self._video_frame_size)
+        assert self._video_writer is not None
+        self._video_writer.write(bgr_frame)
+
+    def _open_video_writer(self, width: int, height: int) -> None:
+        fps = self.source_fps if self.source_fps > 0 else 30.0
+        last_error: str | None = None
+        for codec, suffix in VIDEO_CODEC_CANDIDATES:
+            path = self.output_directory / f"{VIDEO_FILENAME_STEM}{suffix}"
+            writer = cv2.VideoWriter(
+                str(path),
+                cv2.VideoWriter_fourcc(*codec),
+                fps,
+                (width, height),
+            )
+            if writer.isOpened():
+                self._video_writer = writer
+                self._video_frame_size = (width, height)
+                self.video_path = path
+                return
+            writer.release()
+            if path.exists():
+                path.unlink()
+            last_error = f"编码器 {codec} 不可用"
+        raise OSError(f"无法创建录像文件：{last_error}")
+
+    def _release_video_writer(self) -> None:
+        if self._video_writer is not None:
+            # Releasing finalizes the container so the file is truncated to the
+            # frames written so far and is playable.
+            self._video_writer.release()
+            self._video_writer = None
 
     @staticmethod
     def _normalize_spot_coordinates(
@@ -171,6 +224,7 @@ class RecordingSession:
         ended_at = datetime.now().astimezone()
         self._file.flush()
         self._file.close()
+        self._release_video_writer()
         self._closed = True
 
         metrics = calculate_metrics(
@@ -195,6 +249,11 @@ class RecordingSession:
             "files": {
                 "csv": self.csv_path.name,
                 "frames": self.frames_directory.name,
+                **(
+                    {"video": self.video_path.name}
+                    if self.video_path is not None
+                    else {}
+                ),
             },
         }
         if source_metadata is not None:
@@ -217,4 +276,5 @@ class RecordingSession:
         if not self._closed:
             self._file.flush()
             self._file.close()
+            self._release_video_writer()
             self._closed = True

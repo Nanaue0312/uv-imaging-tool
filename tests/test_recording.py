@@ -75,3 +75,35 @@ def test_recording_optionally_exports_spot_coordinates(tmp_path: Path) -> None:
 
     metadata = json.loads(summary.session_path.read_text(encoding="utf-8"))
     assert metadata["export_spot_coordinates"] is True
+
+
+def test_recording_saves_video_and_finalizes_on_stop(tmp_path: Path) -> None:
+    session = RecordingSession(
+        tmp_path, DetectionSettings(), source_fps=30.0, record_video=True
+    )
+    frame = np.zeros((24, 32, 3), dtype=np.uint8)
+    for _ in range(5):
+        session.append(1, frame)
+    assert session.video_path is not None
+    summary = session.stop(device="相机 0", resolution=(32, 24))
+
+    assert session.video_path.exists()
+    assert session.video_path.stat().st_size > 0
+    metadata = json.loads(summary.session_path.read_text(encoding="utf-8"))
+    assert metadata["files"]["video"] == session.video_path.name
+
+    capture = cv2.VideoCapture(str(session.video_path))
+    try:
+        assert capture.isOpened()
+        assert round(capture.get(cv2.CAP_PROP_FRAME_COUNT)) == 5
+    finally:
+        capture.release()
+
+
+def test_recording_without_video_by_default(tmp_path: Path) -> None:
+    session = RecordingSession(tmp_path, DetectionSettings(), source_fps=30.0)
+    session.append(1, np.zeros((24, 32, 3), dtype=np.uint8))
+    summary = session.stop(device="相机 0", resolution=(32, 24))
+    assert session.video_path is None
+    metadata = json.loads(summary.session_path.read_text(encoding="utf-8"))
+    assert "video" not in metadata["files"]

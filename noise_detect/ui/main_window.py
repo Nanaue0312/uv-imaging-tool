@@ -651,6 +651,7 @@ class MainWindow(QMainWindow):
                 settings,
                 source_fps=source_fps,
                 export_spot_coordinates=self.export_spot_coordinates_check.isChecked(),
+                record_video=True,
             )
         except (OSError, ValueError) as error:
             QMessageBox.critical(self, "无法开始记录", str(error))
