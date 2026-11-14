@@ -490,11 +490,15 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _handle_usb_pu_control_error(self, message: str) -> None:
+        if self.sender() is not None and self.sender() is not self.worker:
+            return
         self.usb_pu_status_label.setText(message)
         self.statusBar().showMessage(message)
 
     @Slot(object)
     def _handle_usb_pu_capabilities(self, ranges: object) -> None:
+        if self.sender() is not None and self.sender() is not self.worker:
+            return
         if not isinstance(ranges, dict):
             return
         self._updating_usb_pu_controls = True
@@ -520,6 +524,8 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _handle_usb_pu_controls_ready(self, values: object) -> None:
+        if self.sender() is not None and self.sender() is not self.worker:
+            return
         if not isinstance(values, dict):
             return
         try:
@@ -1044,7 +1050,6 @@ class MainWindow(QMainWindow):
             if is_rtsp
             else self.device_combo.currentData() is not None
         )
-        self.analyze_video_button.setEnabled(self.worker is None and not analyzing)
         self.cancel_analysis_button.setEnabled(analyzing)
         self.source_combo.setEnabled(not source_busy)
         self.refresh_button.setEnabled(not source_busy and not is_rtsp)

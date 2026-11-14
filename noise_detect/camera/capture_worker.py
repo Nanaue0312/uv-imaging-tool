@@ -181,6 +181,12 @@ class CaptureWorker(QThread):
             packet, self._latest = self._latest, None
             return packet
 
+    def _report_error(self, message: str) -> None:
+        with self._recorder_lock:
+            if self._recorder is not None:
+                self._recorder.finish(error=message)
+        self.camera_error.emit(message)
+
     def run(self) -> None:
         capture: cv2.VideoCapture | None = None
         try:
@@ -189,11 +195,11 @@ class CaptureWorker(QThread):
             except cv2.error as error:
                 # Do not expose backend details because they can include the RTSP URL.
                 _ = error
-                self.camera_error.emit(self._open_error_message())
+                self._report_error(self._open_error_message())
                 return
 
             if capture is None or not capture.isOpened():
-                self.camera_error.emit(self._open_error_message())
+                self._report_error(self._open_error_message())
                 return
 
             if self.preview_only and self.source.kind == 'usb':
@@ -223,7 +229,7 @@ class CaptureWorker(QThread):
                 if not ok or frame is None:
                     failed_reads += 1
                     if failed_reads >= 10:
-                        self.camera_error.emit(self._read_error_message())
+                        self._report_error(self._read_error_message())
                         break
                     self._stop_event.wait(0.02)
                     continue
@@ -239,7 +245,7 @@ class CaptureWorker(QThread):
                         result = self._detector.detect(frame, settings)
                         plain = result.plain_frame
                 except (ValueError, cv2.error):
-                    self.camera_error.emit("处理视频画面失败；请检查输入格式。")
+                    self._report_error("处理视频画面失败；请检查输入格式。")
                     break
 
                 now = captured_at / 1_000_000_000
@@ -258,7 +264,7 @@ class CaptureWorker(QThread):
                 with self._latest_lock:
                     self._latest = packet
         except (OSError, ValueError, cv2.error):
-            self.camera_error.emit('视频源读取失败；已停止采集。')
+            self._report_error('视频源读取失败；已停止采集。')
         finally:
             if capture is not None:
                 capture.release()

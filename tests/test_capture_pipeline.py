@@ -88,3 +88,26 @@ def test_read_exception_releases_device_and_reports_safe_error(monkeypatch):
     assert capture.released
     assert len(errors) == 1
     assert 'secret' not in errors[0]
+
+
+def test_source_failure_marks_recording_incomplete_and_preserves_accepted_frames(tmp_path, monkeypatch):
+    import json
+    from noise_detect.recording.session import RecordingSession
+    from noise_detect.recording.background import BackgroundRecorder
+    session = RecordingSession(tmp_path, DetectionSettings(), source_fps=30)
+    recorder = BackgroundRecorder(session, device='test', resolution=(8, 8))
+    worker = CaptureWorker(VideoSource.rtsp('rtsp://example.test/live'), DetectionSettings())
+    worker.set_recorder(recorder)
+    class Disconnected(FakeCapture):
+        def read(self):
+            if self.index == 3:
+                raise cv2.error('connection lost')
+            return super().read()
+    monkeypatch.setattr(cv2, 'VideoCapture', lambda *args: Disconnected(worker))
+    recorder.start()
+    worker.run()
+    recorder.finish()
+    assert recorder.wait(3000)
+    assert recorder.summary.total_frames == 3
+    assert recorder.error
+    assert json.loads(session.session_path.read_text())['status'] == 'failed'

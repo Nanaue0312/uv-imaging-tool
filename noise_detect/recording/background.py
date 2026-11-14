@@ -48,8 +48,10 @@ class BackgroundRecorder(QThread):
                 self._ended_at = time.monotonic()
                 return False
 
-    def finish(self) -> None:
+    def finish(self, *, error: str | None = None) -> None:
         with self._lock:
+            if error is not None and self.error is None:
+                self.error = error
             self._closing = True
             if self._ended_at is None:
                 self._ended_at = time.monotonic()
@@ -70,6 +72,7 @@ class BackgroundRecorder(QThread):
                                     elapsed_seconds=packet.captured_at - self.session.started_monotonic)
                 if self._first_sequence is None:
                     self._first_sequence = packet.sequence
+                    self.resolution = (packet.plain_frame.shape[1], packet.plain_frame.shape[0])
                 self._last_sequence = packet.sequence
                 self.written_count += 1
         except (OSError, RuntimeError, ValueError, cv2.error):
