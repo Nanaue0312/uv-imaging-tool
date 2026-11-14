@@ -1,0 +1,46 @@
+{
+  "platform": "macOS-27.0.1-arm64-arm-64bit",
+  "machine": "arm64",
+  "python": "3.12.13",
+  "opencv": "4.14.0",
+  "mode": "monitor",
+  "frames": 120,
+  "dimensions": [
+    1920,
+    1080
+  ],
+  "elapsed_seconds": 0.5002812906168401,
+  "throughput_fps": 239.8650564206421,
+  "cpu_percent_one_core": 250.7761180621231,
+  "rss_samples": [
+    {
+      "elapsed_seconds": 0.007422790862619877,
+      "rss_bytes": 105709568
+    }
+  ],
+  "stages": {
+    "read": {
+      "samples": 120,
+      "total_seconds": 5.7540833950042725e-05,
+      "max_seconds": 2.3329630494117737e-06,
+      "mean_ms": 0.0004795069495836894
+    },
+    "detect": {
+      "samples": 120,
+      "total_seconds": 0.49610192235559225,
+      "max_seconds": 0.007412666920572519,
+      "mean_ms": 4.134182686296602
+    }
+  },
+  "decode_state": "unknown",
+  "limitations": [
+    "Headless: no Qt display/upload timing",
+    "CPU 100% equals one core",
+    "Read includes source pacing; not isolated decode time",
+    "RSS sampling and finalization included in wall time",
+    "No proof of active hardware decode"
+  ],
+  "backend": "synthetic",
+  "source_kind": "synthetic",
+  "reported_source_fps": 30.0
+}

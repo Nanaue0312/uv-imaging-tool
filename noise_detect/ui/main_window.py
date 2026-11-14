@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (  # type: ignore[import-not-found]
     QPushButton,
     QProgressBar,
     QSpinBox,
+    QTabWidget,
     QScrollArea,
     QSizePolicy,
     QVBoxLayout,
@@ -48,6 +49,8 @@ from noise_detect.recording.result_loader import (  # type: ignore[import-not-fo
     load_recording,
 )
 from noise_detect.recording.session import RecordingSession
+from noise_detect.recording.background import BackgroundRecorder
+from noise_detect.ui.marker_panel import MarkerPanel
 from noise_detect.ui.results_dialog import ResultsDialog  # type: ignore[import-not-found]
 
 
@@ -67,7 +70,8 @@ USB_PU_CONTROL_UI_SPECS = (
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("灰度画面白色光斑统计")
+        self.setWindowTitle("相机工具集 · 光斑监测与缺陷标记")
+        self._active_tab = 0
         self.resize(1180, 650)
 
         self.config = AppConfig.load()
@@ -75,11 +79,14 @@ class MainWindow(QMainWindow):
         self.analysis_worker: VideoAnalysisWorker | None = None
         self.active_source: VideoSource | None = None
         self.session: RecordingSession | None = None
+        self.recorder: BackgroundRecorder | None = None
+        self._recording_stopping = False
+        self._closing_window = False
+        self._display_detection = None
+        self._display_arrays = None
         self.resolution: tuple[int, int] | None = None
         self.source_fps = 0.0
         self._fps_samples: list[float] = []
-        self.latest_plain_pixmap: QPixmap | None = None
-        self.latest_annotated_pixmap: QPixmap | None = None
         self.last_results_path: Path | None = None
         self.usb_pu_control_checks: dict[str, QCheckBox] = {}
         self.usb_pu_control_spins: dict[str, QDoubleSpinBox] = {}
@@ -104,6 +111,10 @@ class MainWindow(QMainWindow):
         self.usb_pu_apply_timer.setSingleShot(True)
         self.usb_pu_apply_timer.setInterval(200)
         self.usb_pu_apply_timer.timeout.connect(self._send_usb_pu_controls)
+        self.preview_timer = QTimer(self)
+        self.preview_timer.setInterval(33)
+        self.preview_timer.timeout.connect(self._poll_preview)
+        self.preview_timer.start()
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -163,7 +174,9 @@ class MainWindow(QMainWindow):
         analysis_layout.addWidget(self.cancel_analysis_button)
         analysis_layout.addWidget(self.analysis_file_label, 1)
         analysis_layout.addWidget(self.analysis_progress, 1)
-        root.addWidget(analysis_group)
+        monitor = QWidget()
+        monitor_layout = QVBoxLayout(monitor)
+        monitor_layout.addWidget(analysis_group)
 
         content_layout = QHBoxLayout()
         self.video_label = QLabel("请打开 USB 相机或采集卡")
@@ -246,7 +259,6 @@ class MainWindow(QMainWindow):
         self.usb_pu_status_label = QLabel()
         self.usb_pu_status_label.setWordWrap(True)
         usb_pu_form.addRow(self.usb_pu_status_label)
-        side_layout.addWidget(self.usb_pu_controls_group)
         side_layout.addStretch(1)
         side_panel = QWidget()
         side_panel.setLayout(side_layout)
@@ -256,7 +268,21 @@ class MainWindow(QMainWindow):
         side_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         side_scroll.setMinimumWidth(300)
         content_layout.addWidget(side_scroll, 2)
-        root.addLayout(content_layout, 1)
+        monitor_layout.addLayout(content_layout, 1)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(monitor, "光斑监测")
+        self.marker_panel = MarkerPanel()
+        self.tabs.addTab(self.marker_panel, "相机缺陷标记")
+        shared = QHBoxLayout()
+        shared.addWidget(self.tabs, 1)
+        usb_scroll = QScrollArea()
+        usb_scroll.setWidgetResizable(True)
+        usb_scroll.setWidget(self.usb_pu_controls_group)
+        usb_scroll.setMaximumWidth(300)
+        shared.addWidget(usb_scroll)
+        root.addLayout(shared, 1)
+        self.decode_status_label = QLabel("解码状态：未知（OpenCV 后端不提供活动硬解证据）")
+        root.addWidget(self.decode_status_label)
         self.setMinimumSize(760, 0)
 
         self.setCentralWidget(central)
@@ -284,6 +310,9 @@ class MainWindow(QMainWindow):
         return spin
 
     def _connect_signals(self) -> None:
+        self.tabs.currentChanged.connect(self._tab_changed)
+        self.marker_panel.frozen.connect(self._close_camera)
+        self.marker_panel.recapture_requested.connect(self._open_camera)
         self.source_combo.currentIndexChanged.connect(self._source_changed)
         self.rtsp_url_edit.textChanged.connect(self._update_controls)
         self.refresh_button.clicked.connect(self._refresh_devices)
@@ -361,8 +390,12 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _open_camera(self) -> None:
+        if self.worker is not None or self.analysis_worker is not None or self.session is not None:
+            return
+        if self._active_tab == 1 and not self.marker_panel.begin_preview():
+            return
         try:
-            settings = self._current_settings()
+            settings = self._current_settings() if self._active_tab == 0 else DetectionSettings()
             source = self._selected_source()
             usb_pu_controls = self._current_usb_pu_controls()
         except (TypeError, ValueError) as error:
@@ -370,8 +403,9 @@ class MainWindow(QMainWindow):
             return
 
         self._reset_usb_pu_capabilities()
-        worker = CaptureWorker(source, settings, usb_pu_controls)
-        worker.frame_ready.connect(self._handle_frame)
+        worker = CaptureWorker(source, settings, usb_pu_controls, preview_only=self._active_tab == 1)
+        self.marker_panel.source_kind = source.kind
+        self.marker_panel.source_identity = (source.device_unique_id if source.kind == 'usb' else source.label)
         worker.camera_opened.connect(self._handle_camera_opened)
         worker.usb_pu_controls_ready.connect(self._handle_usb_pu_controls_ready)
         worker.usb_pu_control_error.connect(self._handle_usb_pu_control_error)
@@ -418,6 +452,8 @@ class MainWindow(QMainWindow):
         height: int,
         source_fps: float,
     ) -> None:
+        if self.sender() is not None and self.sender() is not self.worker:
+            return
         self.resolution = (width, height)
         self.source_fps = max(0.0, source_fps)
         fps_text = f"，{self.source_fps:.2f} FPS" if self.source_fps > 0 else ""
@@ -619,8 +655,8 @@ class MainWindow(QMainWindow):
         if plain_array.shape != annotated_array.shape:
             return
 
-        self.latest_plain_pixmap = self._pixmap_from_rgb_frame(plain_array)
-        self.latest_annotated_pixmap = self._pixmap_from_rgb_frame(annotated_array)
+        self._display_detection = None
+        self._display_arrays = (plain_array, annotated_array)
         self._render_latest_frame()
         self.spot_count_label.setText(str(spot_count))
         self.fps_label.setText(f"{fps:.1f} FPS")
@@ -628,29 +664,10 @@ class MainWindow(QMainWindow):
             self._fps_samples.append(fps)
             del self._fps_samples[:-30]
 
-        if self.session is not None:
-            try:
-                frame_to_save = (
-                    annotated_array
-                    if self.show_marker_boxes_check.isChecked()
-                    else plain_array
-                )
-                record = self.session.append(
-                    spot_count,
-                    frame_to_save,
-                    spot_coordinates=(
-                        spot_coordinates
-                        if self.export_spot_coordinates_check.isChecked()
-                        else ()
-                    ),
-                )
-            except (OSError, RuntimeError, ValueError) as error:
-                self._recording_error(str(error))
-                return
-            self.frame_label.setText(str(record.frame_index))
-
     @Slot(str)
     def _handle_camera_error(self, message: str) -> None:
+        if self.sender() is not None and self.sender() is not self.worker:
+            return
         QMessageBox.critical(self, "视频源错误", message)
         if self.session is not None:
             self._stop_recording()
@@ -658,6 +675,8 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _handle_worker_finished(self) -> None:
+        if self.sender() is not None and self.sender() is not self.worker:
+            return
         if self.session is not None:
             self._stop_recording()
         self._reset_camera_state()
@@ -675,8 +694,9 @@ class MainWindow(QMainWindow):
         self.fps_label.setText("0.0")
         self.video_label.setPixmap(QPixmap())
         self.video_label.setText(self._video_prompt())
-        self.latest_plain_pixmap = None
-        self.latest_annotated_pixmap = None
+        self._display_detection = None
+        self._display_arrays = None
+        self.marker_panel.clear_preview()
         self.statusBar().showMessage("视频源已关闭")
         self._update_controls()
 
@@ -709,6 +729,14 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "无法开始记录", str(error))
             return
         self.session = session
+        self._recording_stopping = False
+        self.recorder = BackgroundRecorder(
+            session, device=self.active_source.label if self.active_source else '相机',
+            resolution=self.resolution,
+        )
+        self.recorder.finished.connect(self._recording_finished)
+        self.recorder.start()
+        self.worker.set_recorder(self.recorder, annotated=self.show_marker_boxes_check.isChecked())
 
         self.last_results_path = None
         self.record_status_label.setText("正在记录")
@@ -720,36 +748,43 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _stop_recording(self) -> None:
-        session = self.session
-        if session is None:
+        if self.recorder is None:
             return
-        self.session = None
-        self.elapsed_timer.stop()
-        device_name = (
-            self.active_source.label
-            if self.active_source is not None
-            else self.device_combo.currentText()
-        )
-        try:
-            summary = session.stop(device=device_name, resolution=self.resolution)
-        except (OSError, RuntimeError, ValueError) as error:
-            session.abort()
-            QMessageBox.critical(self, "导出失败", str(error))
-            self.record_status_label.setText("导出失败")
-        else:
-            self.last_results_path = summary.csv_path
-            self.record_status_label.setText("已停止")
-            self.elapsed_label.setText(self._format_duration(summary.duration_seconds))
-            results_dialog = ResultsDialog(
-                session.records,
-                summary.output_directory,
-                self,
-                duration_seconds=summary.duration_seconds,
-                source_fps=session.source_fps,
-            )
-            results_dialog.exec()
-            self.statusBar().showMessage(f"记录已保存到 {summary.output_directory}")
+        if self.worker is not None:
+            self.worker.set_recorder(None)
+        self._recording_stopping = True
+        self.recorder.finish()
+        self.record_status_label.setText('正在排空记录队列……')
         self._update_controls()
+
+    @Slot()
+    def _recording_finished(self) -> None:
+        recorder = self.recorder
+        if recorder is None or recorder.isRunning():
+            return
+        if self.sender() is not None and self.sender() is not recorder:
+            return
+        if self.worker is not None:
+            self.worker.set_recorder(None)
+        self.recorder = None
+        self.session = None
+        self._recording_stopping = False
+        self.elapsed_timer.stop()
+        summary = recorder.summary
+        self.record_status_label.setText('记录不完整' if recorder.error else '已停止')
+        self.frame_label.setText(str(recorder.written_count))
+        if summary is not None:
+            self.last_results_path = summary.csv_path
+            self.elapsed_label.setText(self._format_duration(summary.duration_seconds))
+            self.statusBar().showMessage(f'记录已保存到 {summary.output_directory}')
+        self._update_controls()
+        if recorder.error and not self._closing_window:
+            QMessageBox.warning(self, '记录错误', recorder.error)
+        if summary is not None and recorder.session.records and not self._closing_window:
+            ResultsDialog(recorder.session.records, summary.output_directory, self,
+                          duration_seconds=summary.duration_seconds,
+                          source_fps=recorder.session.source_fps).exec()
+        recorder.deleteLater()
 
     @Slot()
     def _analyze_video(self) -> None:
@@ -775,7 +810,6 @@ class MainWindow(QMainWindow):
             show_marker_boxes=self.show_marker_boxes_check.isChecked(),
             export_spot_coordinates=self.export_spot_coordinates_check.isChecked(),
         )
-        worker.progress.connect(self._handle_analysis_progress)
         worker.finished.connect(self._handle_analysis_finished)
         self.analysis_worker = worker
         self.analysis_file_label.setText(Path(selected).name)
@@ -828,6 +862,9 @@ class MainWindow(QMainWindow):
         worker = self.analysis_worker
         if worker is None:
             return
+        latest = worker.take_latest()
+        if latest is not None:
+            self._handle_analysis_progress(latest)
         self.analysis_worker = None
         result, error = worker.result, worker.error
         worker.deleteLater()
@@ -917,6 +954,8 @@ class MainWindow(QMainWindow):
             self.elapsed_label.setText(
                 self._format_duration(self.session.elapsed_seconds)
             )
+        if self.recorder is not None:
+            self.frame_label.setText(str(self.recorder.written_count))
 
     @staticmethod
     def _format_duration(seconds: float) -> str:
@@ -998,7 +1037,7 @@ class MainWindow(QMainWindow):
         camera_running = self.worker is not None and self.worker.isRunning()
         analyzing = self.analysis_worker is not None
         recording = self.session is not None or analyzing
-        source_busy = camera_running or analyzing
+        source_busy = self.worker is not None or analyzing or self.recorder is not None
         is_rtsp = self._is_rtsp_source()
         has_source = (
             bool(self.rtsp_url_edit.text().strip())
@@ -1014,8 +1053,13 @@ class MainWindow(QMainWindow):
         self.open_button.setEnabled(not source_busy and has_source)
         self.close_button.setEnabled(camera_running)
         self.output_button.setEnabled(not recording)
-        self.start_button.setEnabled(camera_running and not recording)
-        self.stop_button.setEnabled(self.session is not None)
+        self.start_button.setEnabled(camera_running and not recording and self._active_tab == 0)
+        self.analyze_video_button.setEnabled(not source_busy and self._active_tab == 0)
+        self.marker_panel.recapture_button.setEnabled(not source_busy)
+        for button in (self.output_button, self.start_button, self.stop_button, self.view_results_button, self.output_path_label):
+            button.setVisible(self._active_tab == 0)
+        self.stop_button.setEnabled(self.session is not None and not self._recording_stopping)
+        self.show_marker_boxes_check.setEnabled(not recording)
         self.view_results_button.setEnabled(not recording)
         self.save_settings_button.setEnabled(not recording)
         self.reset_settings_button.setEnabled(not recording)
@@ -1031,24 +1075,57 @@ class MainWindow(QMainWindow):
             spin.setEnabled(not recording)
         self.export_spot_coordinates_check.setEnabled(not recording)
 
+    def _tab_changed(self, index: int) -> None:
+        if index == self._active_tab:
+            return
+        previous = self._active_tab
+        if self.session is not None or self.analysis_worker is not None:
+            QMessageBox.information(self, "任务进行中", "请先停止记录或视频分析，再切换功能。")
+        elif previous == 1 and not self.marker_panel.confirm_discard():
+            pass
+        else:
+            self._close_camera()
+            if self.worker is None:
+                self._active_tab = index
+                self._update_controls()
+                return
+        self.tabs.blockSignals(True)
+        self.tabs.setCurrentIndex(previous)
+        self.tabs.blockSignals(False)
+
+    def _poll_preview(self) -> None:
+        if self.analysis_worker is not None:
+            progress = self.analysis_worker.take_latest()
+            if progress is not None:
+                self._handle_analysis_progress(progress)
+        if self.worker is None:
+            return
+        packet = self.worker.take_latest()
+        if packet is None:
+            return
+        self.resolution = (packet.plain_frame.shape[1], packet.plain_frame.shape[0])
+        if self._active_tab == 1:
+            self.marker_panel.set_preview(packet.plain_frame)
+        elif packet.detection is not None:
+            self._display_detection = packet.detection
+            self._display_arrays = None
+            self._render_latest_frame()
+            self.spot_count_label.setText(str(packet.detection.spot_count))
+            self.fps_label.setText(f'{packet.fps:.1f} FPS')
+            if math.isfinite(packet.fps) and packet.fps > 0:
+                self._fps_samples.append(packet.fps)
+                del self._fps_samples[:-30]
+
     def _render_latest_frame(self) -> None:
-        if self.latest_annotated_pixmap is None and self.latest_plain_pixmap is None:
+        show_markers = self.show_marker_boxes_check.isChecked()
+        if self._display_detection is not None:
+            frame = (self._display_detection.annotated_frame if show_markers
+                     else self._display_detection.plain_frame)
+        elif self._display_arrays is not None:
+            frame = self._display_arrays[1 if show_markers else 0]
+        else:
             return
-        show_marker_boxes_check = getattr(self, "show_marker_boxes_check", None)
-        show_marker_boxes = (
-            True
-            if show_marker_boxes_check is None
-            else show_marker_boxes_check.isChecked()
-        )
-        pixmap = (
-            self.latest_annotated_pixmap
-            if show_marker_boxes
-            else self.latest_plain_pixmap
-        )
-        if pixmap is None:
-            pixmap = self.latest_annotated_pixmap or self.latest_plain_pixmap
-        if pixmap is None:
-            return
+        pixmap = self._pixmap_from_rgb_frame(frame)
         scaled = pixmap.scaled(
             self.video_label.size(),
             Qt.AspectRatioMode.KeepAspectRatio,
@@ -1061,6 +1138,9 @@ class MainWindow(QMainWindow):
         self._render_latest_frame()
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if not self.marker_panel.confirm_discard():
+            event.ignore()
+            return
         if self.analysis_worker is not None:
             self.analysis_worker.stop()
             if not self.analysis_worker.wait(3000):
@@ -1073,11 +1153,20 @@ class MainWindow(QMainWindow):
                 return
             self.analysis_worker.deleteLater()
             self.analysis_worker = None
+        self._closing_window = True
         if self.session is not None:
             self._stop_recording()
+        if self.recorder is not None:
+            if not self.recorder.wait(3000):
+                self._closing_window = False
+                event.ignore()
+                self.record_status_label.setText('记录仍在保存，请稍后关闭窗口')
+                return
+            self._recording_finished()
         if self.worker is not None:
             self.worker.stop()
             if not self.worker.wait(3000):
+                self._closing_window = False
                 event.ignore()
                 QMessageBox.warning(self, "无法退出", "相机仍在关闭，请稍后重试。")
                 return

@@ -14,8 +14,14 @@ from .document import DefectDocument, HEIGHT, WIDTH
 from .storage import atomic_write
 
 
+def _validate_identity(identity: str | None) -> None:
+    if identity is not None and (not isinstance(identity, str) or len(identity) > 256
+                                 or any(part in identity for part in ('://', '@', '\n', '\r'))):
+        raise ValueError('来源标识必须是非敏感设备标识或主机名，不允许 URL 或凭证。')
+
+
 class MarkerProject:
-    def __init__(self, frame: np.ndarray, *, source_kind: str = 'usb'):
+    def __init__(self, frame: np.ndarray, *, source_kind: str = 'usb', source_identity: str | None = None):
         if frame.dtype != np.uint8 or frame.shape != (HEIGHT, WIDTH, 3):
             raise ValueError('标记快照必须是 1920×1080 的 8-bit RGB 图像。')
         if source_kind not in ('usb', 'rtsp'):
@@ -23,6 +29,8 @@ class MarkerProject:
         # bytes-backed array cannot be made writable by a consumer.
         self.frame = np.frombuffer(frame.tobytes(), dtype=np.uint8).reshape(frame.shape)
         self.source_kind = source_kind
+        _validate_identity(source_identity)
+        self.source_identity = source_identity
         self.captured_at = datetime.now(timezone.utc).isoformat()
         self.document = DefectDocument()
         self._saved_marks: dict | None = None
@@ -36,6 +44,7 @@ class MarkerProject:
 
 
 def save_project(directory: Path, project: MarkerProject) -> None:
+    _validate_identity(project.source_identity)
     directory.mkdir(parents=True, exist_ok=True)
     ok, image = cv2.imencode('.png', cv2.cvtColor(project.frame, cv2.COLOR_RGB2BGR))
     if not ok:
@@ -48,7 +57,8 @@ def save_project(directory: Path, project: MarkerProject) -> None:
     payload = {
         'version': 1, 'width': WIDTH, 'height': HEIGHT,
         'frame': image_name, 'sha256': digest,
-        'source_kind': project.source_kind, 'captured_at': project.captured_at,
+        'source_kind': project.source_kind, 'source_identity': project.source_identity,
+        'captured_at': project.captured_at,
         'marks': [[x, y, kind] for (x, y), kind in sorted(project.document.marks.items())],
     }
     atomic_write(directory / 'project.json', json.dumps(payload, ensure_ascii=False, indent=2).encode('utf-8'))
@@ -74,7 +84,8 @@ def load_project(directory: Path) -> MarkerProject:
         frame = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
         if frame is None or frame.dtype != np.uint8 or frame.shape != (HEIGHT, WIDTH, 3):
             raise ValueError('工程快照必须是 1080p 8-bit 三通道图像。')
-        project = MarkerProject(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), source_kind=payload['source_kind'])
+        project = MarkerProject(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), source_kind=payload['source_kind'],
+                                source_identity=payload.get('source_identity'))
         captured_at = payload['captured_at']
         if not isinstance(captured_at, str):
             raise ValueError('快照时间无效。')

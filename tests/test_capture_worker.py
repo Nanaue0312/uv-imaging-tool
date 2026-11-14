@@ -174,19 +174,22 @@ def test_rtsp_source_rejects_invalid_urls() -> None:
 
 def test_open_rtsp_capture_uses_fixed_low_latency_configuration() -> None:
     capture = Mock()
+    observed_options = []
+    def open_with_options(*args):
+        observed_options.append(os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS"))
+        return capture
     with (
         patch.dict(os.environ, {}, clear=True),
-        patch("noise_detect.camera.capture_worker.cv2.VideoCapture", return_value=capture) as open_video,
+        patch("noise_detect.camera.capture_worker.cv2.VideoCapture", side_effect=open_with_options) as open_video,
     ):
         assert open_rtsp_capture("rtsp://camera.example.test/live") is capture
-        assert os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] == (
+        assert observed_options[0] == (
             "rtsp_transport;udp|max_delay;0|reorder_queue_size;0|"
             "fflags;nobuffer|flags;low_delay|avioflags;direct|"
             "probesize;32|analyzeduration;0"
         )
-        assert RTSP_FFMPEG_CAPTURE_OPTIONS == os.environ[
-            "OPENCV_FFMPEG_CAPTURE_OPTIONS"
-        ]
+        assert RTSP_FFMPEG_CAPTURE_OPTIONS == observed_options[0]
+        assert "OPENCV_FFMPEG_CAPTURE_OPTIONS" not in os.environ
 
     assert open_video.call_args.args == (
         "rtsp://camera.example.test/live",

@@ -10,7 +10,7 @@ from noise_detect.defects.project import MarkerProject, load_project, save_proje
 def test_project_roundtrip_preserves_independent_snapshot_and_marks(tmp_path):
     frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
     frame[10, 20] = [1, 2, 3]
-    project = MarkerProject(frame, source_kind='rtsp')
+    project = MarkerProject(frame, source_kind='rtsp', source_identity='RTSP camera.example.test:8554')
     project.document.mark([(20, 10)], 0)
     frame[:] = 255
     save_project(tmp_path, project)
@@ -19,6 +19,7 @@ def test_project_roundtrip_preserves_independent_snapshot_and_marks(tmp_path):
     assert restored.frame[0, 0].tolist() == [0, 0, 0]
     assert restored.document.marks == {(20, 10): 0}
     assert restored.source_kind == 'rtsp'
+    assert restored.source_identity == 'RTSP camera.example.test:8554'
     assert restored.dirty is False
     assert project.dirty is False
 

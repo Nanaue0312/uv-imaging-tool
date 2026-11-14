@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Tuple, TypeAlias
 
 import cv2  # type: ignore[import-not-found]
@@ -14,23 +15,30 @@ GrayFrame: TypeAlias = NDArray[np.uint8]
 ColorFrame: TypeAlias = NDArray[np.uint8]
 BoundingBox: TypeAlias = Tuple[int, int, int, int]
 
-@dataclass(frozen=True, slots=True)
+# Temporal denoising can attenuate short asynchronous flashes far below the
+# configured absolute white level.  Only on an almost completely dark frame do
+# we cap the threshold, preserving the configured value for normal pictures.
+DARK_FRAME_QUANTILE = 0.999
+DARK_FRAME_BACKGROUND_MAX = 8
+DARK_FRAME_WHITE_THRESHOLD = 10
+
+
+@dataclass(frozen=True)
 class DetectionResult:
     spot_count: int
     bounding_boxes: tuple[BoundingBox, ...]
     plain_frame: ColorFrame
-    annotated_frame: ColorFrame
 
-    @property
-    def spot_coordinates(self) -> tuple[tuple[float, float], ...]:
-        """Return each detected spot's pixel-center coordinate as ``(x, y)``."""
-        return tuple(
-            (
-                x + (width - 1) / 2.0,
-                y + (height - 1) / 2.0,
-            )
-            for x, y, width, height in self.bounding_boxes
-        )
+    @cached_property
+    def annotated_frame(self) -> ColorFrame:
+        """Render only when a preview/recorder actually needs annotations."""
+        annotated = self.plain_frame.copy()
+        for index, (x, y, width, height) in enumerate(self.bounding_boxes, 1):
+            cv2.rectangle(annotated, (x, y), (x + width - 1, y + height - 1), (255, 0, 0), 2)
+            cv2.putText(annotated, str(index), (x, max(14, y - 4)), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.45, (255, 0, 0), 1, cv2.LINE_AA)
+        annotated.setflags(write=False)
+        return annotated
 
 
 class SpotDetector:
@@ -94,33 +102,27 @@ class SpotDetector:
                     )
                 )
 
-        plain = self._normalize_color_frame(frame)
-        annotated: ColorFrame = plain.copy()
-        for index, (x, y, width, height) in enumerate(boxes, start=1):
-            cv2.rectangle(
-                annotated,
-                (x, y),
-                (x + width - 1, y + height - 1),
-                (255, 0, 0),
-                2,
-            )
-            cv2.putText(
-                annotated,
-                str(index),
-                (x, max(14, y - 4)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.45,
-                (255, 0, 0),
-                1,
-                cv2.LINE_AA,
-            )
+        plain = self.color_frame(frame)
+        plain.setflags(write=False)
 
         return DetectionResult(
             spot_count=len(boxes),
             bounding_boxes=tuple(boxes),
             plain_frame=plain,
-            annotated_frame=annotated,
         )
+
+    @staticmethod
+    def _effective_white_threshold(gray: GrayFrame, configured_threshold: int) -> int:
+        if configured_threshold <= DARK_FRAME_WHITE_THRESHOLD:
+            return configured_threshold
+
+        histogram = cv2.calcHist([gray], [0], None, [256], [0, 256]).ravel()
+        cumulative = np.cumsum(histogram)
+        quantile_count = gray.size * DARK_FRAME_QUANTILE
+        background_level = int(np.searchsorted(cumulative, quantile_count))
+        if background_level <= DARK_FRAME_BACKGROUND_MAX:
+            return DARK_FRAME_WHITE_THRESHOLD
+        return configured_threshold
 
     @classmethod
     def _normalize_grayscale(cls, frame: NDArray[np.generic]) -> GrayFrame:
@@ -143,7 +145,7 @@ class SpotDetector:
         return cls._normalize_uint8(gray)
 
     @classmethod
-    def _normalize_color_frame(cls, frame: NDArray[np.generic]) -> ColorFrame:
+    def color_frame(cls, frame: NDArray[np.generic]) -> ColorFrame:
         if frame.size == 0:
             raise ValueError("相机返回了空画面。")
         if frame.ndim == 2:

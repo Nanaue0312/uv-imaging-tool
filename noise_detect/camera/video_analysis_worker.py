@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QThread
 
 from noise_detect.detection.spot_detector import DetectionResult, SpotDetector
 from noise_detect.models import DetectionSettings, FrameRecord, SessionSummary
@@ -34,11 +34,9 @@ class VideoAnalysisResult:
 class VideoAnalysisWorker(QThread):
     """Decode every frame and write results off the UI thread, without playback pacing.
 
-    Progress previews are throttled; recording is not. Read ``result`` and ``error``
+    Preview uses a single latest-result slot; recording is not throttled. Read ``result`` and ``error``
     only after QThread.finished so the UI never owns a running recording session.
     """
-
-    progress = Signal(object)
 
     def __init__(
         self,
@@ -58,6 +56,13 @@ class VideoAnalysisWorker(QThread):
         self.result: VideoAnalysisResult | None = None
         self.error: str | None = None
         self._stop_event = threading.Event()
+        self._preview_lock = threading.Lock()
+        self._latest: VideoAnalysisProgress | None = None
+
+    def take_latest(self) -> VideoAnalysisProgress | None:
+        with self._preview_lock:
+            progress, self._latest = self._latest, None
+            return progress
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -93,7 +98,6 @@ class VideoAnalysisWorker(QThread):
             )
             detector = SpotDetector()
             started = time.monotonic()
-            last_preview_at = -math.inf
             while not self._stop_event.is_set():
                 ok, frame = capture.read()
                 if not ok or frame is None:
@@ -133,9 +137,8 @@ class VideoAnalysisWorker(QThread):
                     processing_fps=record.frame_index / max(now - started, 1e-9),
                     detection=detection,
                 )
-                if now - last_preview_at >= 0.1:
-                    self.progress.emit(last_progress)
-                    last_preview_at = now
+                with self._preview_lock:
+                    self._latest = last_progress
             if self._stop_event.is_set():
                 status = "cancelled"
         except (OSError, ValueError, RuntimeError, cv2.error) as error:
@@ -144,8 +147,6 @@ class VideoAnalysisWorker(QThread):
         finally:
             if capture is not None:
                 capture.release()
-            if last_progress is not None:
-                self.progress.emit(last_progress)
             if session is not None:
                 try:
                     summary = session.stop(

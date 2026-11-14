@@ -1,0 +1,102 @@
+{
+  "baseline": "acc4c1ea5cd5d1d2199065d4615a9d05ebef2003",
+  "scope": "Synthetic static 1080p; detector only, no capture/UI/disk; NOT hardware or end-to-end evidence",
+  "runs": [
+    {
+      "implementation": "baseline",
+      "annotations_consumed": false,
+      "repeat": 0,
+      "frames": 300,
+      "wall_seconds": 1.3220397918485105,
+      "cpu_seconds": 3.4299969999999997
+    },
+    {
+      "implementation": "integration",
+      "annotations_consumed": false,
+      "repeat": 0,
+      "frames": 300,
+      "wall_seconds": 1.2525115418247879,
+      "cpu_seconds": 3.2707559999999996
+    },
+    {
+      "implementation": "baseline",
+      "annotations_consumed": false,
+      "repeat": 1,
+      "frames": 300,
+      "wall_seconds": 1.365240667015314,
+      "cpu_seconds": 3.4171379999999996
+    },
+    {
+      "implementation": "integration",
+      "annotations_consumed": false,
+      "repeat": 1,
+      "frames": 300,
+      "wall_seconds": 1.2537276670336723,
+      "cpu_seconds": 3.210184
+    },
+    {
+      "implementation": "baseline",
+      "annotations_consumed": false,
+      "repeat": 2,
+      "frames": 300,
+      "wall_seconds": 1.2811055001802742,
+      "cpu_seconds": 3.139235000000001
+    },
+    {
+      "implementation": "integration",
+      "annotations_consumed": false,
+      "repeat": 2,
+      "frames": 300,
+      "wall_seconds": 1.233913458418101,
+      "cpu_seconds": 3.0808609999999987
+    },
+    {
+      "implementation": "baseline",
+      "annotations_consumed": true,
+      "repeat": 0,
+      "frames": 300,
+      "wall_seconds": 1.2844638749957085,
+      "cpu_seconds": 3.1576939999999993
+    },
+    {
+      "implementation": "integration",
+      "annotations_consumed": true,
+      "repeat": 0,
+      "frames": 300,
+      "wall_seconds": 1.2771654999814928,
+      "cpu_seconds": 3.076068999999997
+    },
+    {
+      "implementation": "baseline",
+      "annotations_consumed": true,
+      "repeat": 1,
+      "frames": 300,
+      "wall_seconds": 1.2742857919074595,
+      "cpu_seconds": 3.1410529999999994
+    },
+    {
+      "implementation": "integration",
+      "annotations_consumed": true,
+      "repeat": 1,
+      "frames": 300,
+      "wall_seconds": 1.2698354157619178,
+      "cpu_seconds": 3.0844840000000033
+    },
+    {
+      "implementation": "baseline",
+      "annotations_consumed": true,
+      "repeat": 2,
+      "frames": 300,
+      "wall_seconds": 1.272523125167936,
+      "cpu_seconds": 3.152608999999998
+    },
+    {
+      "implementation": "integration",
+      "annotations_consumed": true,
+      "repeat": 2,
+      "frames": 300,
+      "wall_seconds": 1.2720949579961598,
+      "cpu_seconds": 3.0685529999999943
+    }
+  ]
+}

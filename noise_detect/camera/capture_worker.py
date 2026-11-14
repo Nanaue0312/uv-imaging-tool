@@ -9,11 +9,16 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from noise_detect.recording.background import BackgroundRecorder
 from urllib.parse import urlparse
 
 import cv2  # type: ignore[import-not-found]
 from PySide6.QtCore import QThread, Signal  # type: ignore[import-not-found]
 
+from noise_detect.camera.frames import FramePacket
 from noise_detect.camera.macos_uvc import MacOsUvcControls, UvcControlError
 from noise_detect.detection.spot_detector import SpotDetector
 from noise_detect.models import DetectionSettings, UsbPuControlSettings
@@ -117,7 +122,6 @@ class VideoSource:
 
 
 class CaptureWorker(QThread):
-    frame_ready = Signal(object, object, int, float, object)
     camera_opened = Signal(int, int, float)
     usb_pu_controls_ready = Signal(object)
     usb_pu_control_error = Signal(str)
@@ -129,9 +133,16 @@ class CaptureWorker(QThread):
         source: VideoSource,
         settings: DetectionSettings,
         usb_pu_controls: UsbPuControlSettings | None = None,
+        *, preview_only: bool = False,
     ) -> None:
         super().__init__()
         self.source = source
+        self.preview_only = preview_only
+        self._latest_lock = threading.Lock()
+        self._latest: FramePacket | None = None
+        self._recorder_lock = threading.Lock()
+        self._recorder: BackgroundRecorder | None = None
+        self._record_annotations = True
         self._settings = settings
         self._settings_lock = threading.Lock()
         self._usb_pu_controls_lock = threading.Lock()
@@ -159,6 +170,17 @@ class CaptureWorker(QThread):
     def stop(self) -> None:
         self._stop_event.set()
 
+    def set_recorder(self, recorder: BackgroundRecorder | None, *, annotated: bool = True) -> None:
+        with self._recorder_lock:
+            self._recorder = recorder
+            self._record_annotations = annotated
+
+    def take_latest(self) -> FramePacket | None:
+        """Consume a single bounded preview slot, never an unbounded Qt queue."""
+        with self._latest_lock:
+            packet, self._latest = self._latest, None
+            return packet
+
     def run(self) -> None:
         capture: cv2.VideoCapture | None = None
         try:
@@ -174,6 +196,10 @@ class CaptureWorker(QThread):
                 self.camera_error.emit(self._open_error_message())
                 return
 
+            if self.preview_only and self.source.kind == 'usb':
+                # Request, never rescale: the UI validates actual frame dimensions.
+                capture.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
+                capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
             width = round(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
             height = round(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
             source_fps = resolve_capture_fps(capture)
@@ -184,6 +210,7 @@ class CaptureWorker(QThread):
                 self._apply_pending_usb_pu_controls(capture)
 
             last_frame_at: float | None = None
+            sequence = 0
             failed_reads = 0
             while not self._stop_event.is_set():
                 if self.source.kind == "usb":
@@ -205,9 +232,14 @@ class CaptureWorker(QThread):
                 with self._settings_lock:
                     settings = self._settings
                 try:
-                    result = self._detector.detect(frame, settings)
-                except (ValueError, cv2.error) as error:
-                    self.camera_error.emit(f"处理视频画面失败：{error}")
+                    if self.preview_only:
+                        result = None
+                        plain = SpotDetector.color_frame(frame)
+                    else:
+                        result = self._detector.detect(frame, settings)
+                        plain = result.plain_frame
+                except (ValueError, cv2.error):
+                    self.camera_error.emit("处理视频画面失败；请检查输入格式。")
                     break
 
                 now = captured_at / 1_000_000_000
@@ -217,13 +249,16 @@ class CaptureWorker(QThread):
                     else 1.0 / max(now - last_frame_at, 1e-9)
                 )
                 last_frame_at = now
-                self.frame_ready.emit(
-                    result.plain_frame,
-                    result.annotated_frame,
-                    result.spot_count,
-                    fps,
-                    result.spot_coordinates,
-                )
+                sequence += 1
+                plain.setflags(write=False)
+                packet = FramePacket(sequence, now, plain, fps, result)
+                with self._recorder_lock:
+                    if self._recorder is not None:
+                        self._recorder.submit(packet, annotated=self._record_annotations)
+                with self._latest_lock:
+                    self._latest = packet
+        except (OSError, ValueError, cv2.error):
+            self.camera_error.emit('视频源读取失败；已停止采集。')
         finally:
             if capture is not None:
                 capture.release()
@@ -397,17 +432,27 @@ def read_usb_pu_controls(capture: cv2.VideoCapture) -> dict[str, float]:
 
 def open_rtsp_capture(url: str) -> cv2.VideoCapture:
     """Open one RTSP stream with the application's fixed low-latency policy."""
-    os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = RTSP_FFMPEG_CAPTURE_OPTIONS
-    return cv2.VideoCapture(
-        url,
-        cv2.CAP_FFMPEG,
-        [
-            cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,
-            RTSP_OPEN_TIMEOUT_MSEC,
-            cv2.CAP_PROP_READ_TIMEOUT_MSEC,
-            RTSP_READ_TIMEOUT_MSEC,
-        ],
-    )
+    key = "OPENCV_FFMPEG_CAPTURE_OPTIONS"
+    previous = os.environ.get(key)
+    try:
+        os.environ[key] = RTSP_FFMPEG_CAPTURE_OPTIONS
+        return cv2.VideoCapture(
+            url,
+            cv2.CAP_FFMPEG,
+            [
+                cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,
+                RTSP_OPEN_TIMEOUT_MSEC,
+                cv2.CAP_PROP_READ_TIMEOUT_MSEC,
+                RTSP_READ_TIMEOUT_MSEC,
+            ],
+        )
+    finally:
+        # Options are consumed at open. Never leak live-stream nobuffer policy
+        # into a later file analysis (it can drop the first decoded frame).
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
 
 
 def open_video_capture(device_index: int) -> cv2.VideoCapture:

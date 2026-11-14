@@ -16,4 +16,4 @@ Versioned marker project with unannotated 1080p 8-bit snapshot and mark data, sa
 - No RTSP credentials or complete URLs persisted.
 
 ## Evidence
-`tests/test_defect_project.py`: 11 passing cases, initial round-trip introduced red-first. Uses immutable bytes-backed RGB snapshot. Immutable content-addressed `frame-<sha256>.png` blobs replace the illustrative fixed `frame.png` name so publishing a new snapshot cannot corrupt the previous manifest on failure. Only source kind and capture time are persisted; device identity enrichment remains optional.
+`tests/test_defect_project.py`: 11 passing cases, initial round-trip introduced red-first. Uses immutable bytes-backed RGB snapshot. Immutable content-addressed `frame-<sha256>.png` blobs replace the illustrative fixed `frame.png` name so publishing a new snapshot cannot corrupt the previous manifest on failure. Source kind, capture time and available non-sensitive USB identity / RTSP host label are persisted; full URLs and credential-like identifiers are rejected.

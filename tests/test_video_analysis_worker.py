@@ -42,6 +42,9 @@ def test_video_analysis_writes_frame_time_axis_and_metadata(tmp_path: Path) -> N
     )
     assert '"kind": "video_file"' in metadata
     assert '"time_basis": "frame_index / source_fps (first frame at 0)"' in metadata
+    progress = worker.take_latest()
+    assert progress.processed_frames == 3
+    assert worker.take_latest() is None
 
 
 def test_video_analysis_hides_marker_boxes_in_saved_frames(tmp_path: Path) -> None:
