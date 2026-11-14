@@ -243,6 +243,9 @@ class MainWindow(QMainWindow):
         usb_pu_buttons.addWidget(self.refresh_usb_pu_button)
         usb_pu_buttons.addWidget(self.clear_usb_pu_button)
         usb_pu_form.addRow(usb_pu_buttons)
+        self.usb_pu_status_label = QLabel()
+        self.usb_pu_status_label.setWordWrap(True)
+        usb_pu_form.addRow(self.usb_pu_status_label)
         side_layout.addWidget(self.usb_pu_controls_group)
         side_layout.addStretch(1)
         side_panel = QWidget()
@@ -366,10 +369,13 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "参数错误", str(error))
             return
 
+        self._reset_usb_pu_capabilities()
         worker = CaptureWorker(source, settings, usb_pu_controls)
         worker.frame_ready.connect(self._handle_frame)
         worker.camera_opened.connect(self._handle_camera_opened)
         worker.usb_pu_controls_ready.connect(self._handle_usb_pu_controls_ready)
+        worker.usb_pu_control_error.connect(self._handle_usb_pu_control_error)
+        worker.usb_pu_capabilities_ready.connect(self._handle_usb_pu_capabilities)
         worker.camera_error.connect(self._handle_camera_error)
         worker.finished.connect(self._handle_worker_finished)
         self.worker = worker
@@ -390,7 +396,9 @@ class MainWindow(QMainWindow):
         device = self.device_combo.currentData()
         if not isinstance(device, VideoDevice):
             raise ValueError("请选择一个可用的 USB 相机或采集卡。")
-        return VideoSource.usb(device.index, device.name)
+        return VideoSource.usb(
+            device.index, device.name, device_unique_id=device.unique_id,
+        )
 
     @Slot()
     def _close_camera(self) -> None:
@@ -429,6 +437,51 @@ class MainWindow(QMainWindow):
         spin.setValue(value)
         spin.blockSignals(blocked)
 
+    def _reset_usb_pu_capabilities(self) -> None:
+        self.usb_pu_status_label.clear()
+        self._updating_usb_pu_controls = True
+        try:
+            for key, _, minimum, maximum, step, decimals in USB_PU_CONTROL_UI_SPECS:
+                spin = self.usb_pu_control_spins[key]
+                value = spin.value()
+                spin.setEnabled(True)
+                self.usb_pu_control_checks[key].setEnabled(True)
+                spin.setDecimals(decimals)
+                spin.setRange(min(minimum, value), max(maximum, value))
+                spin.setSingleStep(step)
+        finally:
+            self._updating_usb_pu_controls = False
+
+    @Slot(str)
+    def _handle_usb_pu_control_error(self, message: str) -> None:
+        self.usb_pu_status_label.setText(message)
+        self.statusBar().showMessage(message)
+
+    @Slot(object)
+    def _handle_usb_pu_capabilities(self, ranges: object) -> None:
+        if not isinstance(ranges, dict):
+            return
+        self._updating_usb_pu_controls = True
+        try:
+            for key, spin in self.usb_pu_control_spins.items():
+                control = ranges.get(key)
+                check = self.usb_pu_control_checks[key]
+                spin.setEnabled(control is not None)
+                check.setEnabled(control is not None)
+                if control is None:
+                    # A missing tool/device must not erase saved application flags.
+                    if ranges:
+                        check.setChecked(False)
+                    continue
+                spin.setDecimals(0)
+                spin.setRange(
+                    control.minimum if control.minimum is not None else -2147483648,
+                    control.maximum if control.maximum is not None else 2147483647,
+                )
+                spin.setSingleStep(max(1, control.step or 1))
+        finally:
+            self._updating_usb_pu_controls = False
+
     @Slot(object)
     def _handle_usb_pu_controls_ready(self, values: object) -> None:
         if not isinstance(values, dict):
@@ -445,7 +498,6 @@ class MainWindow(QMainWindow):
                 self._set_usb_pu_spin_value(key, value)
         finally:
             self._updating_usb_pu_controls = False
-        self.statusBar().showMessage("已读取 USB 相机 PU 参数")
 
     @Slot()
     def _refresh_usb_pu_controls(self) -> None:

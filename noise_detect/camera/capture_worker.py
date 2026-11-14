@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 import cv2  # type: ignore[import-not-found]
 from PySide6.QtCore import QThread, Signal  # type: ignore[import-not-found]
 
+from noise_detect.camera.macos_uvc import MacOsUvcControls, UvcControlError
 from noise_detect.detection.spot_detector import SpotDetector
 from noise_detect.models import DetectionSettings, UsbPuControlSettings
 
@@ -54,6 +55,7 @@ class VideoDevice:
 
     index: int
     name: str
+    unique_id: str | None = None
 
     @property
     def label(self) -> str:
@@ -72,14 +74,19 @@ class VideoSource:
     device_index: int | None = None
     device_name: str | None = None
     rtsp_url: str | None = None
+    device_unique_id: str | None = None
 
     @classmethod
-    def usb(cls, device_index: int, device_name: str | None = None) -> VideoSource:
+    def usb(
+        cls, device_index: int, device_name: str | None = None,
+        *, device_unique_id: str | None = None,
+    ) -> VideoSource:
         normalized_name = device_name.strip() if device_name is not None else None
         return cls(
             kind="usb",
             device_index=device_index,
             device_name=normalized_name or None,
+            device_unique_id=device_unique_id,
         )
 
     @classmethod
@@ -113,6 +120,8 @@ class CaptureWorker(QThread):
     frame_ready = Signal(object, object, int, float, object)
     camera_opened = Signal(int, int, float)
     usb_pu_controls_ready = Signal(object)
+    usb_pu_control_error = Signal(str)
+    usb_pu_capabilities_ready = Signal(object)
     camera_error = Signal(str)
 
     def __init__(
@@ -130,6 +139,8 @@ class CaptureWorker(QThread):
         self._refresh_usb_pu_controls_requested = False
         self._stop_event = threading.Event()
         self._detector = SpotDetector()
+        self._macos_controls: MacOsUvcControls | None = None
+        self._usb_control_error: str | None = None
 
     def update_settings(self, settings: DetectionSettings) -> None:
         settings.validate()
@@ -165,12 +176,12 @@ class CaptureWorker(QThread):
 
             width = round(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
             height = round(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            if self.source.kind == "usb":
-                self._apply_pending_usb_pu_controls(capture)
             source_fps = resolve_capture_fps(capture)
             self.camera_opened.emit(width, height, source_fps)
             if self.source.kind == "usb":
-                self.usb_pu_controls_ready.emit(read_usb_pu_controls(capture))
+                self._initialize_usb_pu_controls()
+                self._read_usb_pu_controls(capture)
+                self._apply_pending_usb_pu_controls(capture)
 
             last_frame_at: float | None = None
             failed_reads = 0
@@ -178,7 +189,7 @@ class CaptureWorker(QThread):
                 if self.source.kind == "usb":
                     self._apply_pending_usb_pu_controls(capture)
                     if self._take_usb_pu_refresh_request():
-                        self.usb_pu_controls_ready.emit(read_usb_pu_controls(capture))
+                        self._read_usb_pu_controls(capture)
 
                 ok, frame = capture.read()
                 captured_at = time.monotonic_ns()
@@ -233,7 +244,45 @@ class CaptureWorker(QThread):
         settings = self._take_pending_usb_pu_controls()
         if settings is None:
             return
-        apply_usb_pu_controls(capture, settings)
+        if not settings.active_values():
+            return
+        try:
+            if sys.platform == "darwin":
+                if self._macos_controls is None:
+                    raise UvcControlError(self._usb_control_error or "macOS UVC 控制不可用。")
+                results = self._macos_controls.apply(settings)
+            else:
+                results = apply_usb_pu_controls(capture, settings)
+            failed = [key for key, success in results.items() if not success]
+            if failed:
+                raise UvcControlError("USB PU 参数写入失败或回读不一致：" + ", ".join(failed))
+            self._read_usb_pu_controls(capture)
+        except UvcControlError as error:
+            self.usb_pu_control_error.emit(str(error))
+
+    def _initialize_usb_pu_controls(self) -> None:
+        if sys.platform != "darwin":
+            return
+        try:
+            self._macos_controls = MacOsUvcControls(
+                self.source.device_name, device_unique_id=self.source.device_unique_id,
+            )
+            self.usb_pu_capabilities_ready.emit(self._macos_controls.ranges)
+        except UvcControlError as error:
+            self._usb_control_error = str(error)
+            self.usb_pu_capabilities_ready.emit({})
+
+    def _read_usb_pu_controls(self, capture: cv2.VideoCapture) -> None:
+        try:
+            if sys.platform == "darwin":
+                if self._macos_controls is None:
+                    raise UvcControlError(self._usb_control_error or "macOS UVC 控制不可用。")
+                values = self._macos_controls.read()
+            else:
+                values = read_usb_pu_controls(capture)
+            self.usb_pu_controls_ready.emit(values)
+        except UvcControlError as error:
+            self.usb_pu_control_error.emit(str(error))
 
     def _open_error_message(self) -> str:
         if self.source.kind == "rtsp":
@@ -369,8 +418,8 @@ def open_video_capture(device_index: int) -> cv2.VideoCapture:
     return cv2.VideoCapture(device_index)
 
 
-def _macos_video_device_names() -> list[str]:
-    """Read AVFoundation video input names in the order reported by macOS."""
+def _macos_video_devices() -> list[VideoDevice]:
+    """Preserve macOS names and identifiers together in reported order."""
     try:
         result = subprocess.run(
             ["system_profiler", "SPCameraDataType", "-json"],
@@ -391,13 +440,18 @@ def _macos_video_device_names() -> list[str]:
     devices = payload.get("SPCameraDataType")
     if not isinstance(devices, list):
         return []
-    return [
-        name.strip()
-        for device in devices
-        if isinstance(device, dict)
-        and isinstance((name := device.get("_name")), str)
-        and name.strip()
-    ]
+    result_devices: list[VideoDevice] = []
+    for index, device in enumerate(devices):
+        if not isinstance(device, dict):
+            continue
+        name = device.get("_name")
+        unique_id = device.get("spcamera_unique-id")
+        result_devices.append(VideoDevice(
+            index=index,
+            name=name.strip() if isinstance(name, str) and name.strip() else f"USB 视频设备 {index}",
+            unique_id=unique_id.strip() if isinstance(unique_id, str) and unique_id.strip() else None,
+        ))
+    return result_devices
 
 
 def probe_video_devices(max_devices: int = USB_PROBE_DEVICE_LIMIT) -> list[VideoDevice]:
@@ -412,15 +466,15 @@ def probe_video_devices(max_devices: int = USB_PROBE_DEVICE_LIMIT) -> list[Video
                 )
         return devices
 
-    names = _macos_video_device_names() if sys.platform == "darwin" else []
-    probe_count = len(names) if names else max_devices
+    candidates = _macos_video_devices() if sys.platform == "darwin" else []
+    if not candidates:
+        candidates = [VideoDevice(index, f"USB 视频设备 {index}") for index in range(max_devices)]
     devices = []
-    for index in range(probe_count):
-        capture = open_video_capture(index)
+    for device in candidates:
+        capture = open_video_capture(device.index)
         try:
             if capture.isOpened():
-                name = names[index] if index < len(names) else f"USB 视频设备 {index}"
-                devices.append(VideoDevice(index=index, name=name))
+                devices.append(device)
         finally:
             capture.release()
     return devices

@@ -49,7 +49,7 @@ def test_macos_probe_opens_camera_indices() -> None:
     with (
         patch("noise_detect.camera.capture_worker.sys.platform", "darwin"),
         patch(
-            "noise_detect.camera.capture_worker._macos_video_device_names",
+            "noise_detect.camera.capture_worker._macos_video_devices",
             return_value=[],
         ),
         patch(
@@ -128,8 +128,8 @@ def test_macos_probe_preserves_capture_card_name() -> None:
     with (
         patch("noise_detect.camera.capture_worker.sys.platform", "darwin"),
         patch(
-            "noise_detect.camera.capture_worker._macos_video_device_names",
-            return_value=["AFN_Cap video", "FaceTime HD Camera"],
+            "noise_detect.camera.capture_worker._macos_video_devices",
+            return_value=[VideoDevice(0, "AFN_Cap video"), VideoDevice(1, "FaceTime HD Camera")],
         ),
         patch(
             "noise_detect.camera.capture_worker.open_video_capture",

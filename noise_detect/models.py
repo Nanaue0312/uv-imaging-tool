@@ -61,8 +61,8 @@ class DetectionSettings:
 class UsbPuControlSettings:
     """Optional USB UVC Processing Unit control values.
 
-    OpenCV exposes these properties through backend-dependent numeric ranges, so
-    values are stored as floats and validated only for finiteness.
+    Values are stored as floats for OpenCV's platform-dependent ranges. On macOS,
+    the uvc-util transport additionally validates raw integers and device ranges.
     """
 
     brightness: float | None = None

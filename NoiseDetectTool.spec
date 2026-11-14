@@ -1,11 +1,18 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 
+import sys
+from pathlib import Path
+
+macos_tools = Path(SPECPATH) / 'tools' / 'macos'
+uvc_binaries = [(str(macos_tools / 'uvc-util'), 'tools/macos')] if sys.platform == 'darwin' else []
+uvc_datas = [(str(macos_tools / 'uvc-util.LICENSE'), 'tools/macos')] if sys.platform == 'darwin' else []
+
 a = Analysis(
     ['main.py'],
     pathex=[],
-    binaries=[],
-    datas=[],
+    binaries=uvc_binaries,
+    datas=uvc_datas,
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

@@ -47,6 +47,63 @@ uv run python main.py
 uv run pytest
 ```
 
+## USB 相机 PU 参数控制
+
+- **Windows / Linux**：保持使用 OpenCV 的设备后端，不需要安装 `uvc-util`。
+- **macOS**：视频仍由 OpenCV / AVFoundation 采集；亮度、对比度、饱和度、色调、锐度、Gamma、增益、背光补偿和白平衡色温通过外部 `uvc-util` 控制。只提供设备实际报告的控制项，界面使用设备范围和步长，写入后回读验证。
+- **RTSP / 视频文件**：不调用 UVC 控制。
+
+### macOS 内置 uvc-util
+
+项目在 `tools/macos/uvc-util` 附带工具，直接运行 `uv run python main.py` 即可，无需额外安装或设置 PATH。工具按应用目录定位，与启动时的工作目录无关。两个 PyInstaller spec 在 macOS 打包时也会带上工具和许可证；Windows/Linux 不会携带或使用它。
+
+**当前附带文件的兼容性：arm64，二进制声明最低 macOS 27.0。** 它复制自本机已编译文件，不适用于 Intel Mac 或更早的 macOS。发布到不同机器前，需要使用兼容目标系统和架构的构建替换此文件，并验证实际运行。保留可执行权限，第三方许可证位于 `tools/macos/uvc-util.LICENSE`。
+
+查找顺序为：`NOISE_DETECT_UVC_UTIL` 显式指定 → 应用内 `tools/macos/uvc-util` → `PATH` 中的 `uvc-util`。如果之前设置的环境变量已失效，执行 `unset NOISE_DETECT_UVC_UTIL` 后重新启动应用；显式指定错误时不会偷偷改用其他文件。
+
+### 手动编译或替换工具
+
+`uvc-util` 不是 pip 依赖。缺失或控制失败会在 PU 面板中提示，不会因此关闭视频源。需要重新编译时，可以使用下面已核对 CLI 格式的上游版本；首次编译需安装 Xcode Command Line Tools（`xcode-select --install`）。编译产物的架构及最低系统版本取决于编译选项和工具链。
+
+```bash
+# 在项目目录之外下载、编译；无需 sudo。
+mkdir -p "$HOME/.local/src" "$HOME/.local/bin"
+git clone https://github.com/jtfrey/uvc-util.git "$HOME/.local/src/uvc-util"
+git -C "$HOME/.local/src/uvc-util" checkout 8110da7025c95eea3096a7181af9a46c0cc7ac37
+(
+  cd "$HOME/.local/src/uvc-util/src"
+  clang -o "$HOME/.local/bin/uvc-util" -framework IOKit -framework Foundation \
+    uvc-util.m UVCController.m UVCType.m UVCValue.m
+)
+export NOISE_DETECT_UVC_UTIL="$HOME/.local/bin/uvc-util"
+"$NOISE_DETECT_UVC_UTIL" --list-devices
+
+# 回到本应用项目目录运行
+uv run python main.py
+```
+
+也可以将编译产物复制到本项目的 `tools/macos/uvc-util` 替换内置版本，保留执行权限；使用内置版本时不依赖 Finder/IDE 是否继承终端环境。Windows/Linux 会忽略这些 UVC 环境变量。
+
+### 设备匹配与限制
+
+macOS 设备扫描会保留 `system_profiler` 返回的 `spcamera_unique-id`，并随当前视频源传入 UVC 控制层。对于已识别的 USB 摄像头十六进制标识，按 `LocationID（32 位）+ VID（16 位）+ PID（16 位）` 解析，与 `uvc-util --list-devices` 三项联合匹配。例如 `0x113000022070016` 对应 LocationID `0x01130000`、VID `0x2207`、PID `0x0016`；视频名称 `UV CAM-EC50C064` 与 USB 名称 `UVC` 不同也能匹配，同型号设备则通过位置区分。
+
+后续命令使用 USB **LocationID**，不会把 OpenCV 的设备索引直接传给 `uvc-util`。标识存在但格式未知、设备已断开或匹配不唯一时拒绝自动控制，不退回名称猜测（例如 iPhone 连续互通相机的 UUID 不是 USB 标识）。只有系统未提供标识时，才尝试唯一同名匹配。此解析针对已识别的 USB 标识格式，不假定所有 macOS 摄像头都采用相同格式。
+
+一般不再需要手动指定 LocationID；如果之前设置过，可以执行 `unset NOISE_DETECT_UVC_LOCATION_ID` 后重启应用。换 USB 插口后点击“刷新设备”重新扫描，再打开设备即可。确实需要手动指定控制对象时，请核对列表后设置：
+
+```bash
+# 示例值，必须替换为你正在采集的那台设备的 LocationID。
+export NOISE_DETECT_UVC_LOCATION_ID=0x00100000
+uv run python main.py
+```
+
+该变量是显式覆盖：请确保与界面所选视频源一致；切换视频源、USB 插口或重新连接后应重新核对。如果所选源提供了可识别的 USB 标识，应用还会校验手动目标是否与标识一致，不一致时提示取消旧的环境变量。未找到设备或匹配有歧义时拒绝调参，不会猜测目标。
+
+macOS 参数使用设备的原始整数，不使用 0～1 归一化比例；不支持的参数会禁用，越界、非整数或不符合步长的设置会被拒绝。已有配置包含无效项时，本批次不写入，请调整或“清空应用”后重试。开启自动白平衡的设备可能拒绝或覆盖手动色温，本应用不会自动改变其自动模式。
+
+硬件未实现对应 UVC 控制时无法调节，也不会用软件滤镜伪装成硬件参数。系统版本、设备驱动及预览期间的 USB 访问兼容性仍需实机验证。可先用 `uvc-util -L <LocationID> -S saturation` 查看能力，用 `-g saturation` 读取当前值；测试写入时记录原值，使用范围内的整数，并在测试后恢复。
+
 ## 输出
 
 每次记录会创建独立目录：
