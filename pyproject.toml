@@ -5,6 +5,7 @@ description = "USB grayscale camera white-spot counting desktop application"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
 dependencies = [
+  "av>=18.1,<19 ; sys_platform == 'darwin'",
   "matplotlib>=3.8",
   "numpy>=1.26",
   "opencv-python>=4.9,<4.12",

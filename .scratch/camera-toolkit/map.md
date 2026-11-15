@@ -22,7 +22,7 @@ Use the five repository triage values in `Status`. `Resolution: resolved` closes
 - 06 verified hardware backend (blocked by 01, 05; real-source evidence required)
 - 07 review, regression, packaging and acceptance (blocked by 04, 05, 06)
 
-Initial frontier: 01, 02. Software resolutions: 01, 02, 03, 04, 05. Current frontier: 06, awaiting target USB authorization, RTSP source and real measurements. 07 remains open; automated review can proceed before its final hardware gate.
+Initial frontier: 01, 02. Software resolutions: 01, 02, 03, 04, 05. Current frontier: 06, isolated hardware adapter implemented and real USB/RTSP evidence captured; awaiting sustained RTSP and final-policy release acceptance. See evidence/live-results.md. 07 remains open; automated review can proceed before its final hardware gate.
 
 The 01 software instrumentation and feasibility milestone is distinct from the real-device benchmark gate in 06/07. Recorder tests were developed alongside the final instrumentation work; no hardware backend was selected ahead of evidence.
 

@@ -3,16 +3,18 @@
 
 import sys
 from pathlib import Path
+from PyInstaller.utils.hooks import copy_metadata
 
 macos_tools = Path(SPECPATH) / 'tools' / 'macos'
 uvc_binaries = [(str(macos_tools / 'uvc-util'), 'tools/macos')] if sys.platform == 'darwin' else []
 uvc_datas = [(str(macos_tools / 'uvc-util.LICENSE'), 'tools/macos')] if sys.platform == 'darwin' else []
+av_datas = (copy_metadata('av') + [(str(Path(SPECPATH) / 'docs' / 'third-party'), 'licenses')]) if sys.platform == 'darwin' else []
 
 a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=uvc_binaries,
-    datas=uvc_datas,
+    datas=uvc_datas + av_datas,
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

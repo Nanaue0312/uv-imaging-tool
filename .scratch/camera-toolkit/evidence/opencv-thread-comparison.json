@@ -1,0 +1,96 @@
+{
+  "scope": "Repeated single saved USB JPEG, detector + annotations only; not live throughput proof",
+  "default_threads": 10,
+  "runs": [
+    {
+      "threads": 10,
+      "repeat": 0,
+      "frames": 300,
+      "wall_seconds": 1.3106099581345916,
+      "cpu_seconds": 3.2365820000000003,
+      "spot_counts": [
+        0
+      ]
+    },
+    {
+      "threads": 1,
+      "repeat": 0,
+      "frames": 300,
+      "wall_seconds": 1.9278249167837203,
+      "cpu_seconds": 1.927372,
+      "spot_counts": [
+        0
+      ]
+    },
+    {
+      "threads": 2,
+      "repeat": 0,
+      "frames": 300,
+      "wall_seconds": 1.3034588750451803,
+      "cpu_seconds": 3.250151999999999,
+      "spot_counts": [
+        0
+      ]
+    },
+    {
+      "threads": 10,
+      "repeat": 1,
+      "frames": 300,
+      "wall_seconds": 1.294294291175902,
+      "cpu_seconds": 3.2328080000000003,
+      "spot_counts": [
+        0
+      ]
+    },
+    {
+      "threads": 1,
+      "repeat": 1,
+      "frames": 300,
+      "wall_seconds": 1.9426662921905518,
+      "cpu_seconds": 1.9418860000000002,
+      "spot_counts": [
+        0
+      ]
+    },
+    {
+      "threads": 2,
+      "repeat": 1,
+      "frames": 300,
+      "wall_seconds": 1.290554333012551,
+      "cpu_seconds": 3.1351059999999986,
+      "spot_counts": [
+        0
+      ]
+    },
+    {
+      "threads": 10,
+      "repeat": 2,
+      "frames": 300,
+      "wall_seconds": 1.2906577908433974,
+      "cpu_seconds": 3.1548890000000007,
+      "spot_counts": [
+        0
+      ]
+    },
+    {
+      "threads": 1,
+      "repeat": 2,
+      "frames": 300,
+      "wall_seconds": 1.9419980002567172,
+      "cpu_seconds": 1.9413490000000024,
+      "spot_counts": [
+        0
+      ]
+    },
+    {
+      "threads": 2,
+      "repeat": 2,
+      "frames": 300,
+      "wall_seconds": 1.2950161658227444,
+      "cpu_seconds": 3.1685419999999986,
+      "spot_counts": [
+        0
+      ]
+    }
+  ]
+}

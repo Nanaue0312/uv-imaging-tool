@@ -1,0 +1,58 @@
+{
+  "platform": "macOS-27.0.1-arm64-arm-64bit",
+  "machine": "arm64",
+  "python": "3.12.13",
+  "opencv": "4.14.0",
+  "mode": "monitor",
+  "frames": 120,
+  "dimensions": [
+    1920,
+    1080
+  ],
+  "elapsed_seconds": 4.0089661669917405,
+  "throughput_fps": 29.93290414572043,
+  "cpu_percent_one_core": 94.44287734763017,
+  "rss_samples": [
+    {
+      "elapsed_seconds": 0.0537605001591146,
+      "rss_bytes": 200769536
+    },
+    {
+      "elapsed_seconds": 1.0784431672655046,
+      "rss_bytes": 226279424
+    },
+    {
+      "elapsed_seconds": 2.0815321672707796,
+      "rss_bytes": 228048896
+    },
+    {
+      "elapsed_seconds": 3.139556084293872,
+      "rss_bytes": 228196352
+    }
+  ],
+  "stages": {
+    "read": {
+      "samples": 120,
+      "total_seconds": 2.774604704696685,
+      "max_seconds": 0.051945042330771685,
+      "mean_ms": 23.121705872472376
+    },
+    "detect": {
+      "samples": 120,
+      "total_seconds": 1.1744950860738754,
+      "max_seconds": 0.025526000186800957,
+      "mean_ms": 9.78745905061563
+    }
+  },
+  "decode_state": "unknown",
+  "limitations": [
+    "Headless: no Qt display/upload timing",
+    "CPU 100% equals one core",
+    "Read includes source pacing; not isolated decode time",
+    "RSS sampling and finalization included in wall time",
+    "No proof of active hardware decode"
+  ],
+  "backend": "FFMPEG",
+  "source_kind": "rtsp",
+  "reported_source_fps": 60.0
+}

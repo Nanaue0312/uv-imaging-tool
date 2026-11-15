@@ -1,6 +1,6 @@
 # 06 — Verified Apple Silicon acceleration
 
-Status: needs-info
+Status: ready-for-human
 Blocked by: 01, 05
 Spec: ../spec.md §7.3
 
@@ -14,4 +14,4 @@ Integrate only a backend validated against real source formats and total CPU-tra
 - Dependency packaging/licensing checked; benchmark with same source and recording semantics demonstrates benefit.
 
 ## Pending external evidence
-Actual USB format, RTSP source and device access; performance threshold after baseline. Do not mark resolved using simulated tests.
+Real USB and RTSP short tests now available; see `../evidence/live-results.md`. Isolated PyAV/VideoToolbox H.264 adapter, strict first-frame evidence, software/OpenCV fallback and safe process lifecycle implemented; remains opt-in because combined CPU benefit is small in the short live comparison. Persistent RTSP verification, final packaging/runtime and performance acceptance remain open. Do not mark resolved based on the short test alone.

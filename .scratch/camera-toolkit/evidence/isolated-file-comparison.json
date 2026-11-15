@@ -1,0 +1,22 @@
+[
+  {
+    "requested_hardware": false,
+    "state": "software",
+    "frames": 180,
+    "parent_cpu_seconds": 0.258005,
+    "decoder_cpu_seconds": 0.50137,
+    "total_cpu_seconds": 0.7593749999999999,
+    "wall_seconds": 0.6115041673183441,
+    "scope": "synthetic H.264 file, unpaced; not live RTSP acceptance"
+  },
+  {
+    "requested_hardware": true,
+    "state": "hardware",
+    "frames": 180,
+    "parent_cpu_seconds": 0.25998899999999997,
+    "decoder_cpu_seconds": 0.42792300000000005,
+    "total_cpu_seconds": 0.6879120000000001,
+    "wall_seconds": 0.9062106250785291,
+    "scope": "synthetic H.264 file, unpaced; not live RTSP acceptance"
+  }
+]

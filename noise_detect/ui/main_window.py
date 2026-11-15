@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (  # type: ignore[import-not-found]
     QWidget,
 )
 
+from noise_detect.camera.accelerated_capture import DecodeInfo
 from noise_detect.camera.capture_worker import (
     CaptureWorker,
     VideoDevice,
@@ -407,6 +408,7 @@ class MainWindow(QMainWindow):
         self.marker_panel.source_kind = source.kind
         self.marker_panel.source_identity = (source.device_unique_id if source.kind == 'usb' else source.label)
         worker.camera_opened.connect(self._handle_camera_opened)
+        worker.decode_info_ready.connect(self._handle_decode_info)
         worker.usb_pu_controls_ready.connect(self._handle_usb_pu_controls_ready)
         worker.usb_pu_control_error.connect(self._handle_usb_pu_control_error)
         worker.usb_pu_capabilities_ready.connect(self._handle_usb_pu_capabilities)
@@ -460,6 +462,13 @@ class MainWindow(QMainWindow):
         self.device_status_label.setText(f"已连接（{width} × {height}{fps_text}）")
         self.statusBar().showMessage("视频源已打开")
         self._update_controls()
+
+    @Slot(object)
+    def _handle_decode_info(self, info: object) -> None:
+        if self.sender() is not None and self.sender() is not self.worker:
+            return
+        if isinstance(info, DecodeInfo):
+            self.decode_status_label.setText(info.label)
 
     def _set_usb_pu_spin_value(self, key: str, value: float) -> None:
         spin = self.usb_pu_control_spins.get(key)
@@ -697,6 +706,7 @@ class MainWindow(QMainWindow):
         self._fps_samples.clear()
         self.active_source = None
         self.device_status_label.setText("未连接")
+        self.decode_status_label.setText('解码状态：未连接')
         self.fps_label.setText("0.0")
         self.video_label.setPixmap(QPixmap())
         self.video_label.setText(self._video_prompt())

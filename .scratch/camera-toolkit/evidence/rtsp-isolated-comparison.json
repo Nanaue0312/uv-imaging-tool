@@ -1,0 +1,22 @@
+[
+  {
+    "requested_hardware": false,
+    "state": "software",
+    "startup_errors": 0,
+    "frames": 180,
+    "wall_seconds_including_startup": 6.796738583128899,
+    "parent_cpu_seconds": 0.620088,
+    "decoder_cpu_seconds": 1.4927709999999998,
+    "total_cpu_seconds": 2.112859
+  },
+  {
+    "requested_hardware": true,
+    "state": "hardware",
+    "startup_errors": 20,
+    "frames": 180,
+    "wall_seconds_including_startup": 7.0078422501683235,
+    "parent_cpu_seconds": 0.654698,
+    "decoder_cpu_seconds": 1.400147,
+    "total_cpu_seconds": 2.0548450000000003
+  }
+]

@@ -1,0 +1,90 @@
+{
+  "state": "succeeded",
+  "revision": "dd4b6f5",
+  "source": "USB UV CAM-EC50C064 (index 0)",
+  "mode": "record",
+  "requested_seconds": 10.0,
+  "errors": [],
+  "samples": [
+    {
+      "elapsed_seconds": 0.09679950028657913,
+      "rss_bytes": 448856064,
+      "read_frames": 3,
+      "cpu_seconds": 0.13034299999999988
+    },
+    {
+      "elapsed_seconds": 1.0989769999869168,
+      "rss_bytes": 448266240,
+      "read_frames": 30,
+      "cpu_seconds": 1.3052570000000001
+    },
+    {
+      "elapsed_seconds": 2.198138500098139,
+      "rss_bytes": 458752000,
+      "read_frames": 60,
+      "cpu_seconds": 2.5301930000000006
+    },
+    {
+      "elapsed_seconds": 3.19820204237476,
+      "rss_bytes": 458866688,
+      "read_frames": 91,
+      "cpu_seconds": 3.715845999999999
+    },
+    {
+      "elapsed_seconds": 4.298050334211439,
+      "rss_bytes": 458915840,
+      "read_frames": 123,
+      "cpu_seconds": 5.0003709999999995
+    },
+    {
+      "elapsed_seconds": 5.398174042347819,
+      "rss_bytes": 458948608,
+      "read_frames": 154,
+      "cpu_seconds": 6.236839
+    },
+    {
+      "elapsed_seconds": 6.398340209387243,
+      "rss_bytes": 467288064,
+      "read_frames": 181,
+      "cpu_seconds": 7.332629000000001
+    },
+    {
+      "elapsed_seconds": 7.398628750350326,
+      "rss_bytes": 467337216,
+      "read_frames": 210,
+      "cpu_seconds": 8.487408
+    },
+    {
+      "elapsed_seconds": 8.49623183393851,
+      "rss_bytes": 467484672,
+      "read_frames": 242,
+      "cpu_seconds": 9.778775
+    },
+    {
+      "elapsed_seconds": 9.49886583397165,
+      "rss_bytes": 467517440,
+      "read_frames": 272,
+      "cpu_seconds": 10.928688000000001
+    }
+  ],
+  "result": {
+    "elapsed_seconds": 10.097450584173203,
+    "cpu_percent_one_core": 114.52340275005045,
+    "read_frames": 287,
+    "read_fps": 28.423016048213725,
+    "resolution": [
+      1920,
+      1080
+    ],
+    "source_fps": 30.00003,
+    "recorded_frames": 287,
+    "session_status": "completed",
+    "recording_directory": "/tmp/noise-toolkit-ui-smoke/20261114_202848_469603",
+    "peak_sampled_rss_bytes": 467517440
+  },
+  "limitations": [
+    "Qt offscreen, not native display/GPU validation",
+    "Read count excludes packets/frames lost inside device or driver",
+    "CPU 100 percent = one core; RSS sampled via ps"
+  ]
+}

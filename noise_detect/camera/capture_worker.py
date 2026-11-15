@@ -19,6 +19,7 @@ import cv2  # type: ignore[import-not-found]
 from PySide6.QtCore import QThread, Signal  # type: ignore[import-not-found]
 
 from noise_detect.camera.frames import FramePacket
+from noise_detect.camera.accelerated_capture import DecodeInfo
 from noise_detect.camera.macos_uvc import MacOsUvcControls, UvcControlError
 from noise_detect.detection.spot_detector import SpotDetector
 from noise_detect.models import DetectionSettings, UsbPuControlSettings
@@ -123,6 +124,7 @@ class VideoSource:
 
 class CaptureWorker(QThread):
     camera_opened = Signal(int, int, float)
+    decode_info_ready = Signal(object)
     usb_pu_controls_ready = Signal(object)
     usb_pu_control_error = Signal(str)
     usb_pu_capabilities_ready = Signal(object)
@@ -210,6 +212,8 @@ class CaptureWorker(QThread):
             height = round(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
             source_fps = resolve_capture_fps(capture)
             self.camera_opened.emit(width, height, source_fps)
+            decode_info = getattr(capture, 'decode_info', None)
+            self.decode_info_ready.emit(decode_info if isinstance(decode_info, DecodeInfo) else DecodeInfo())
             if self.source.kind == "usb":
                 self._initialize_usb_pu_controls()
                 self._read_usb_pu_controls(capture)
@@ -263,7 +267,7 @@ class CaptureWorker(QThread):
                         self._recorder.submit(packet, annotated=self._record_annotations)
                 with self._latest_lock:
                     self._latest = packet
-        except (OSError, ValueError, cv2.error):
+        except (OSError, ValueError, RuntimeError, cv2.error):
             self._report_error('视频源读取失败；已停止采集。')
         finally:
             if capture is not None:
@@ -436,8 +440,25 @@ def read_usb_pu_controls(capture: cv2.VideoCapture) -> dict[str, float]:
     return values
 
 
-def open_rtsp_capture(url: str) -> cv2.VideoCapture:
-    """Open one RTSP stream with the application's fixed low-latency policy."""
+def open_rtsp_capture(url: str):
+    """Compatibility default, with an explicit opt-in isolated decoder."""
+    backend = os.environ.get('NOISE_DETECT_RTSP_DECODER', 'opencv')
+    if backend not in ('opencv', 'videotoolbox', 'software'):
+        raise ValueError('NOISE_DETECT_RTSP_DECODER 必须是 opencv、videotoolbox 或 software。')
+    if backend != 'opencv':
+        from noise_detect.camera.accelerated_capture import IsolatedAvCapture, CaptureWithInfo
+        if sys.platform == 'darwin':
+            try:
+                return IsolatedAvCapture(url, hardware=backend == 'videotoolbox')
+            except RuntimeError:
+                pass
+        return CaptureWithInfo(_open_opencv_rtsp_capture(url), DecodeInfo(
+            reason='隔离解码不可用，已回退 OpenCV；活动硬解状态未知',
+        ))
+    return _open_opencv_rtsp_capture(url)
+
+
+def _open_opencv_rtsp_capture(url: str):
     key = "OPENCV_FFMPEG_CAPTURE_OPTIONS"
     previous = os.environ.get(key)
     try:

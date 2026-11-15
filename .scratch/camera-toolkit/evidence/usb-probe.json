@@ -1,0 +1,27 @@
+{
+  "device_index": 0,
+  "device_name": "UV CAM-EC50C064",
+  "backend": "AVFOUNDATION",
+  "before_request": {
+    "width": 1920.0,
+    "height": 1080.0,
+    "fps": 30.00003,
+    "fourcc": 0.0,
+    "pixel_format": 0.0
+  },
+  "after_1080p_request": {
+    "width": 1920.0,
+    "height": 1080.0,
+    "fps": 30.00003,
+    "fourcc": 0.0,
+    "pixel_format": 0.0
+  },
+  "frames": 60,
+  "elapsed_seconds": 1.9747737501747906,
+  "arrival_fps": 30.383227442986467,
+  "frame_shapes": [
+    "(1080, 1920, 3)"
+  ],
+  "decode_state": "unknown",
+  "note": "FOURCC returned by capture may describe delivered pixels, not USB wire encoding."
+}

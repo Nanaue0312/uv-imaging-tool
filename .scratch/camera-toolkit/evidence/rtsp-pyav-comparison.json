@@ -1,0 +1,26 @@
+[
+  {
+    "requested_hardware": false,
+    "active_hw_context": false,
+    "codec": "h264",
+    "valid_frames": 180,
+    "warmup_frames": 30,
+    "startup_decode_errors": 0,
+    "runtime_decode_errors": 0,
+    "downloaded_format": "yuvj420p",
+    "wall_seconds_after_warmup": 4.9632301246747375,
+    "cpu_seconds_after_warmup": 0.890449
+  },
+  {
+    "requested_hardware": true,
+    "active_hw_context": true,
+    "codec": "h264",
+    "valid_frames": 180,
+    "warmup_frames": 30,
+    "startup_decode_errors": 24,
+    "runtime_decode_errors": 0,
+    "downloaded_format": "nv12",
+    "wall_seconds_after_warmup": 4.857077667023987,
+    "cpu_seconds_after_warmup": 0.7129540000000001
+  }
+]
