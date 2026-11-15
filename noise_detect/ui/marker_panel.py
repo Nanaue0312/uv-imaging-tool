@@ -28,6 +28,8 @@ class MarkerPanel(QWidget):
         self._preview: np.ndarray | None = None
         self._previewing = True
         root = QVBoxLayout(self)
+        root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(6)
         capture = QHBoxLayout()
         self.freeze_button = QPushButton('抓取 1080p 单帧')
         self.freeze_button.setEnabled(False)

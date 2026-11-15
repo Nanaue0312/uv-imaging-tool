@@ -120,6 +120,8 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         central = QWidget()
         root = QVBoxLayout(central)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(6)
 
         device_group = QGroupBox("设备与记录")
         device_layout = QHBoxLayout(device_group)
@@ -177,6 +179,8 @@ class MainWindow(QMainWindow):
         analysis_layout.addWidget(self.analysis_progress, 1)
         monitor = QWidget()
         monitor_layout = QVBoxLayout(monitor)
+        monitor_layout.setContentsMargins(6, 6, 6, 6)
+        monitor_layout.setSpacing(6)
         monitor_layout.addWidget(analysis_group)
 
         content_layout = QHBoxLayout()
@@ -190,6 +194,8 @@ class MainWindow(QMainWindow):
         content_layout.addWidget(self.video_label, 8)
 
         side_layout = QVBoxLayout()
+        side_layout.setContentsMargins(0, 0, 0, 0)
+        side_layout.setSpacing(8)
         status_group = QGroupBox("运行状态")
         status_form = QFormLayout(status_group)
         self.device_status_label = QLabel("未连接")
@@ -278,13 +284,33 @@ class MainWindow(QMainWindow):
         shared.addWidget(self.tabs, 1)
         usb_scroll = QScrollArea()
         usb_scroll.setWidgetResizable(True)
-        usb_scroll.setWidget(self.usb_pu_controls_group)
+        usb_panel = QWidget()
+        usb_layout = QVBoxLayout(usb_panel)
+        usb_layout.setContentsMargins(0, 0, 0, 0)
+        usb_layout.setSpacing(0)
+        usb_layout.addWidget(self.usb_pu_controls_group)
+        usb_layout.addStretch(1)
+        usb_scroll.setWidget(usb_panel)
+        usb_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         usb_scroll.setMaximumWidth(300)
         shared.addWidget(usb_scroll)
         root.addLayout(shared, 1)
         self.decode_status_label = QLabel("解码状态：未知（OpenCV 后端不提供活动硬解证据）")
         root.addWidget(self.decode_status_label)
         self.setMinimumSize(760, 0)
+
+        # Controls keep their natural height. Extra vertical space belongs to
+        # the video/canvas or the bottom of a sidebar, not above form rows.
+        for group in (device_group, analysis_group, status_group, settings_group,
+                      self.usb_pu_controls_group):
+            group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+            group.layout().setContentsMargins(8, 6, 8, 8)
+            group.layout().setSpacing(6)
+        for form in (status_form, settings_form, usb_pu_form):
+            form.setFormAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+            form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            form.setVerticalSpacing(6)
+            form.setHorizontalSpacing(8)
 
         self.setCentralWidget(central)
         self.statusBar().showMessage("就绪")
