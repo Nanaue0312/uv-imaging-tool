@@ -43,7 +43,7 @@ ZIP 包含 `curve.bin`（4096个uint16小端值，8192字节）、`curve.csv` �
 ### 平台与运行约束
 
 - macOS：PyUSB/libusb只做枚举与描述符读取，控制走原生IOUSBLib helper，不抢占预览接口。首次使用需要 Xcode Command Line Tools（`clang`），helper编译到用户缓存目录，无需sudo。
-- Windows：KS/VideoProcAmp控制；Linux：V4L2/UVC控制，用户须有对应设备权限。两平台驱动和实机验证待完成。
+- Windows：KS/VideoProcAmp控制，已在Windows 11 x64上通过自动化测试、原生ABI校验、只读枚举和Release/Debug打包程序的DAC文件IPC测试；该测试机未连接DAC相机，实际标定仍待验证。Linux：V4L2/UVC控制，用户须有对应设备权限，原生运行与实机验证待完成。Windows证据见 `.scratch/dac-calibration/windows-checkpoint.md`。
 - 控制操作在后台串行执行，原生操作隔离在有超时的子进程；窗口版打包通过临时JSON文件通信，不依赖Windows窗口程序不存在的标准输入输出。
 - 双路预览使用Qt Multimedia，各自只有一个最新帧槽；切换功能前关闭预览，不与光斑监测重复打开同一设备。预览的活动硬解状态未验证，不受RTSP解码环境变量控制。
 - 强制终止进程、断电或系统故障不能保证恢复设备输入。工程会保留未知恢复状态，不伪报成功。

@@ -1,0 +1,7 @@
+....s................................................................... [ 42%]
+........................................................................ [ 84%]
+...........ssssss.........                                               [100%]
+=========================== short test summary info ===========================
+SKIPPED [1] tests\test_accelerated_capture.py:101: VideoToolbox adapter uses POSIX pipe select; Windows routes RTSP to OpenCV
+SKIPPED [6] tests\test_uvc_util_bundle.py:13: macOS helper filesystem tests require POSIX execute bits and extensionless executables
+163 passed, 7 skipped in 20.29s

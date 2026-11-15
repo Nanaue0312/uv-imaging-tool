@@ -1,0 +1,19 @@
+{
+  "python": "3.13.17 (main, Oct 21 2026, 17:48:10) [MSC v.1944 64 bit (AMD64)]",
+  "platform": "Windows-11-10.0.26200-SP0",
+  "scope": "read-only device and capability enumeration; no capture or setpoint writes",
+  "qt_cameras": [
+    {
+      "id": "\\\\?\\usb#vid_0c45&pid_6a14&mi_00#6&2a02ee64&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\\global",
+      "name": "Integrated Webcam",
+      "match_error": "无法唯一关联画面与DAC控制接口；禁止按名称猜测设备"
+    }
+  ],
+  "ks_interfaces": [
+    [
+      "\\\\?\\usb#vid_0c45&pid_6a14&mi_00#6&2a02ee64&0&0000#{6994ad05-93ef-11d0-a3cc-00a0c9223196}\\global",
+      "Integrated Webcam"
+    ]
+  ],
+  "dac_devices": []
+}

@@ -1,0 +1,26 @@
+[
+  {
+    "binary": "NoiseDetectTool.exe",
+    "bytes": 124954258,
+    "sha256": "d5986e4edc29b94cbded8a415a341cc3b1c25d01a2eddd52b9cfa9c7220aceda",
+    "returncode": 0,
+    "seconds": 8.194063000002643,
+    "reply": {
+      "ok": true,
+      "value": []
+    },
+    "stderr": ""
+  },
+  {
+    "binary": "NoiseDetectTool_Debug.exe",
+    "bytes": 124958134,
+    "sha256": "864f36a778f627b27853b6a0523ed2ada61012a01367871fa2d52fe1847c2ef8",
+    "returncode": 0,
+    "seconds": 4.478220599994529,
+    "reply": {
+      "ok": true,
+      "value": []
+    },
+    "stderr": ""
+  }
+]

@@ -15,7 +15,7 @@
 
 路由端点与持久身份分离。严格按视频系统ID绑定控制端点，不使用产品名兜底。无唯一序列号的设备只能保有本连接身份，重新检测/关闭后旧工程不能续标；两路重复身份或同一物理端点拒绝开始。
 
-macOS helper编译及Debug打包/worker入口离线验证已完成，Windows/Linux只有代码和模拟/打包配置分支验证，尚无原生运行或真实相机验收。整个开发过程没有执行真实DAC输入写入。
+macOS helper编译及Debug打包/worker入口离线验证已完成。Windows已在用户提供的x64机器上完成163通过/7平台跳过、原生KS ABI校验、只读设备枚举、Release/Debug打包与两种exe的DAC文件IPC验证，见[windows-checkpoint.md](windows-checkpoint.md)。该机器只有Integrated Webcam，没有DAC相机；Linux仍未实测。整个开发过程没有执行真实DAC输入写入。
 
 测试与构建证据见 [implementation-checkpoint.md](implementation-checkpoint.md)。
 

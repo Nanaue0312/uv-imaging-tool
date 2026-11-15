@@ -1,4 +1,6 @@
 from fractions import Fraction
+import os
+import pytest
 from types import SimpleNamespace
 
 import numpy as np
@@ -96,6 +98,7 @@ def test_runtime_decode_error_is_not_silently_skipped():
     capture.close()
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='VideoToolbox adapter uses POSIX pipe select; Windows routes RTSP to OpenCV')
 def test_isolated_capture_uses_stdin_secret_and_explicit_software_fallback(monkeypatch):
     import subprocess
     import sys

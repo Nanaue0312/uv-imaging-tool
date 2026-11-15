@@ -1,5 +1,6 @@
 from pathlib import Path
 import runpy
+import os
 from unittest.mock import Mock
 
 import pytest
@@ -8,6 +9,8 @@ from noise_detect.camera import macos_uvc
 
 
 def make_executable(path: Path) -> Path:
+    if os.name == 'nt':
+        pytest.skip('macOS helper filesystem tests require POSIX execute bits and extensionless executables')
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("#!/bin/sh\nexit 0\n")
     path.chmod(0o755)

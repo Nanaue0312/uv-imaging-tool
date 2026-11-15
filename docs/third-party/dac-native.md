@@ -10,4 +10,4 @@ Dependencies added: PyUSB and libusb-package, with their package metadata includ
 
 macOS currently bundles helper source and requires Xcode Command Line Tools to compile into `~/Library/Caches/noise-detect-tool/dac-helper/`. Compilation and packaged-worker entry have been checked locally, not actual dual-device control. A precompiled/signed helper and removal of the compiler prerequisite can be addressed separately before wider distribution.
 
-Windows/Linux native code is present, but has not been run on real devices in this macOS environment. Simulated protocol and packaging-branch tests are not driver acceptance.
+Windows native code has now been exercised on a Windows 11 x64 host: KS ABI checks, read-only interface enumeration and both packaged worker variants passed. The host had only an Integrated Webcam, not DAC devices; actual DAC control and calibration remain unverified. Linux native execution remains unverified. See `.scratch/dac-calibration/windows-checkpoint.md`; none of these software checks substitutes for dual-device acceptance or resolves distribution licensing.
