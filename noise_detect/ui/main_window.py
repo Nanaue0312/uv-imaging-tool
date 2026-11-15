@@ -123,7 +123,7 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(6)
 
-        device_group = QGroupBox("设备与记录")
+        device_group = QGroupBox("视频源连接")
         device_layout = QHBoxLayout(device_group)
         self.source_combo = QComboBox()
         self.source_combo.addItem("USB 视频设备", "usb")
@@ -150,17 +150,20 @@ class MainWindow(QMainWindow):
         device_layout.addWidget(QLabel("来源："))
         device_layout.addWidget(self.source_combo)
         device_layout.addWidget(self.usb_source_label)
-        device_layout.addWidget(self.device_combo)
+        device_layout.addWidget(self.device_combo, 1)
         device_layout.addWidget(self.refresh_button)
         device_layout.addWidget(self.rtsp_url_edit, 1)
         device_layout.addWidget(self.open_button)
         device_layout.addWidget(self.close_button)
-        device_layout.addWidget(self.output_button)
-        device_layout.addWidget(self.output_path_label, 1)
-        device_layout.addWidget(self.start_button)
-        device_layout.addWidget(self.stop_button)
-        device_layout.addWidget(self.view_results_button)
         root.addWidget(device_group)
+
+        recording_group = QGroupBox("监测记录")
+        recording_layout = QHBoxLayout(recording_group)
+        recording_layout.addWidget(self.output_button)
+        recording_layout.addWidget(self.output_path_label, 1)
+        recording_layout.addWidget(self.start_button)
+        recording_layout.addWidget(self.stop_button)
+        recording_layout.addWidget(self.view_results_button)
 
         analysis_group = QGroupBox("视频文件分析")
         analysis_layout = QHBoxLayout(analysis_group)
@@ -181,6 +184,7 @@ class MainWindow(QMainWindow):
         monitor_layout = QVBoxLayout(monitor)
         monitor_layout.setContentsMargins(6, 6, 6, 6)
         monitor_layout.setSpacing(6)
+        monitor_layout.addWidget(recording_group)
         monitor_layout.addWidget(analysis_group)
 
         content_layout = QHBoxLayout()
@@ -301,7 +305,7 @@ class MainWindow(QMainWindow):
 
         # Controls keep their natural height. Extra vertical space belongs to
         # the video/canvas or the bottom of a sidebar, not above form rows.
-        for group in (device_group, analysis_group, status_group, settings_group,
+        for group in (device_group, recording_group, analysis_group, status_group, settings_group,
                       self.usb_pu_controls_group):
             group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
             group.layout().setContentsMargins(8, 6, 8, 8)
@@ -1097,8 +1101,6 @@ class MainWindow(QMainWindow):
         self.start_button.setEnabled(camera_running and not recording and self._active_tab == 0)
         self.analyze_video_button.setEnabled(not source_busy and self._active_tab == 0)
         self.marker_panel.recapture_button.setEnabled(not source_busy)
-        for button in (self.output_button, self.start_button, self.stop_button, self.view_results_button, self.output_path_label):
-            button.setVisible(self._active_tab == 0)
         self.stop_button.setEnabled(self.session is not None and not self._recording_stopping)
         self.show_marker_boxes_check.setEnabled(not recording)
         self.view_results_button.setEnabled(not recording)
