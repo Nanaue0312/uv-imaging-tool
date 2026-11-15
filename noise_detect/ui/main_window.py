@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import hashlib
 from pathlib import Path
 
 import numpy as np  # type: ignore[import-not-found]
@@ -52,6 +53,8 @@ from noise_detect.recording.result_loader import (  # type: ignore[import-not-fo
 from noise_detect.recording.session import RecordingSession
 from noise_detect.recording.background import BackgroundRecorder
 from noise_detect.ui.marker_panel import MarkerPanel
+from noise_detect.ui.dac_panel import DacPanel
+from PySide6.QtMultimedia import QCameraDevice, QMediaDevices
 from noise_detect.ui.results_dialog import ResultsDialog  # type: ignore[import-not-found]
 
 
@@ -71,7 +74,7 @@ USB_PU_CONTROL_UI_SPECS = (
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("相机工具集 · 光斑监测与缺陷标记")
+        self.setWindowTitle("相机工具集 · 光斑监测 / 缺陷标记 / DAC 标定")
         self._active_tab = 0
         self.resize(1180, 650)
 
@@ -101,6 +104,7 @@ class MainWindow(QMainWindow):
         self._apply_usb_pu_controls(self.config.usb_pu_controls)
         self.output_path_label.setText(str(self.config.output_directory))
         self._connect_signals()
+        self.dac_panel.state_changed.connect(self._update_controls)
         self._refresh_devices()
         self._update_controls()
 
@@ -284,9 +288,12 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(monitor, "光斑监测")
         self.marker_panel = MarkerPanel()
         self.tabs.addTab(self.marker_panel, "相机缺陷标记")
+        self.dac_panel = DacPanel()
+        self.tabs.addTab(self.dac_panel, "DAC 人工标定")
         shared = QHBoxLayout()
         shared.addWidget(self.tabs, 1)
         usb_scroll = QScrollArea()
+        self.usb_scroll = usb_scroll
         usb_scroll.setWidgetResizable(True)
         usb_panel = QWidget()
         usb_layout = QVBoxLayout(usb_panel)
@@ -346,6 +353,7 @@ class MainWindow(QMainWindow):
         self.marker_panel.recapture_requested.connect(self._open_camera)
         self.source_combo.currentIndexChanged.connect(self._source_changed)
         self.rtsp_url_edit.textChanged.connect(self._update_controls)
+        self.device_combo.currentIndexChanged.connect(self._update_controls)
         self.refresh_button.clicked.connect(self._refresh_devices)
         self.open_button.clicked.connect(self._open_camera)
         self.close_button.clicked.connect(self._close_camera)
@@ -405,6 +413,24 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _refresh_devices(self) -> None:
+        if self._active_tab == 2:
+            if self.dac_panel.active or self.dac_panel.busy or self.dac_panel.connected:
+                return
+            current = self.device_combo.currentData()
+            selected_id = (bytes(current.id()).decode() if isinstance(current, QCameraDevice)
+                           else getattr(current, 'unique_id', None))
+            cameras = list(QMediaDevices.videoInputs())
+            self.device_combo.clear()
+            self.device_combo.addItem('请选择目标 USB 设备', None)
+            for camera in cameras:
+                identity = bytes(camera.id()).decode()
+                self.device_combo.addItem(f'{camera.description()} [{hashlib.sha256(identity.encode()).hexdigest()[:8]}]', camera)
+                self.device_combo.setItemData(self.device_combo.count() - 1, identity, Qt.ItemDataRole.ToolTipRole)
+                if selected_id == identity:
+                    self.device_combo.setCurrentIndex(self.device_combo.count() - 1)
+            self.dac_panel.set_cameras(cameras)
+            self._update_controls()
+            return
         if self._is_rtsp_source():
             return
         self.device_combo.clear()
@@ -421,6 +447,18 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _open_camera(self) -> None:
+        if self._active_tab == 2:
+            try:
+                if self._is_rtsp_source():
+                    raise ValueError('DAC标定仅支持双USB设备')
+                camera = self.device_combo.currentData()
+                if not isinstance(camera, QCameraDevice):
+                    raise ValueError('请选择目标USB设备')
+                self.dac_panel.open_target(camera)
+            except (ValueError, RuntimeError) as error:
+                QMessageBox.warning(self, '无法打开标定设备', str(error))
+            self._update_controls()
+            return
         if self.worker is not None or self.analysis_worker is not None or self.session is not None:
             return
         if self._active_tab == 1 and not self.marker_panel.begin_preview():
@@ -468,6 +506,10 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _close_camera(self) -> None:
+        if self._active_tab == 2:
+            self.dac_panel.close_connection()
+            self._update_controls()
+            return
         if self.session is not None:
             self._stop_recording()
         if self.worker is not None:
@@ -654,6 +696,8 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _send_usb_pu_controls(self) -> None:
+        if self._active_tab == 2:
+            return
         if not self._has_running_usb_camera() or self.worker is None:
             return
         try:
@@ -1080,6 +1124,24 @@ class MainWindow(QMainWindow):
             spin.blockSignals(blocked)
 
     def _update_controls(self) -> None:
+        dac = self._active_tab == 2
+        self.usb_scroll.setVisible(not dac)
+        if dac:
+            busy = self.dac_panel.busy or self.dac_panel.active
+            connected = self.dac_panel.connected
+            for widget in (self.source_combo, self.device_combo, self.refresh_button):
+                widget.setEnabled(not busy and not connected)
+            self.rtsp_url_edit.setEnabled(not busy and not connected)
+            self.open_button.setEnabled(not busy and not connected and not self._is_rtsp_source()
+                                        and isinstance(self.device_combo.currentData(), QCameraDevice))
+            self.close_button.setEnabled(connected and not busy)
+            self.usb_pu_controls_group.setEnabled(False)
+            self.decode_status_label.setText('DAC双路预览：Qt Multimedia；活动硬解状态未知')
+            for i in (0, 1):
+                self.tabs.setTabEnabled(i, not busy)
+            return
+        for i in (0, 1):
+            self.tabs.setTabEnabled(i, True)
         camera_running = self.worker is not None and self.worker.isRunning()
         analyzing = self.analysis_worker is not None
         recording = self.session is not None or analyzing
@@ -1122,7 +1184,11 @@ class MainWindow(QMainWindow):
         if index == self._active_tab:
             return
         previous = self._active_tab
-        if self.session is not None or self.analysis_worker is not None:
+        if previous == 2 and (self.dac_panel.active or self.dac_panel.busy):
+            QMessageBox.information(self, '标定进行中', '请先完成或取消标定，等待输入恢复后切换。')
+        elif previous == 2 and not self.dac_panel.confirm_discard():
+            pass
+        elif self.session is not None or self.analysis_worker is not None:
             QMessageBox.information(self, "任务进行中", "请先停止记录或视频分析，再切换功能。")
         elif previous == 1 and not self.marker_panel.confirm_discard():
             pass
@@ -1130,6 +1196,10 @@ class MainWindow(QMainWindow):
             self._close_camera()
             if self.worker is None:
                 self._active_tab = index
+                if previous == 2:
+                    self.decode_status_label.setText('解码状态：未知（未连接）')
+                if index == 2 or previous == 2:
+                    self._refresh_devices()
                 self._update_controls()
                 return
         self.tabs.blockSignals(True)
@@ -1181,6 +1251,10 @@ class MainWindow(QMainWindow):
         self._render_latest_frame()
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if not self.dac_panel.confirm_close():
+            event.ignore()
+            return
+        self.dac_panel.close_connection()
         if not self.marker_panel.confirm_discard():
             event.ignore()
             return

@@ -2,7 +2,7 @@
 
 Status: confirmed
 
-Implementation: in progress; data/session core implemented, hardware adapters and Qt integration pending.
+Implementation: data/session core, three-platform native adapters, third Tab and dual-preview workflow implemented. Hardware acceptance and platform-specific distribution checks remain open.
 
 Test seams confirmed by user: calibration/interpolation/export; project persistence; device writes/restoration; Tab/dual-preview lifecycle. Real-device validation remains separate.
 

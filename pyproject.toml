@@ -6,10 +6,12 @@ readme = "README.md"
 requires-python = ">=3.11,<3.14"
 dependencies = [
   "av>=18.1,<19 ; sys_platform == 'darwin'",
+  "libusb-package>=1.0,<2",
   "matplotlib>=3.8",
   "numpy>=1.26",
   "opencv-python>=4.9,<4.12",
   "PySide6>=6.7",
+  "pyusb>=1.3,<2",
 ]
 
 [dependency-groups]

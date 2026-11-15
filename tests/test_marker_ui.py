@@ -116,7 +116,7 @@ def test_main_window_tabs_are_exclusive_and_dirty_cancel_keeps_tab(app, tmp_path
     monkeypatch.setattr(AppConfig, 'load', lambda: AppConfig(output_directory=tmp_path))
     monkeypatch.setattr('noise_detect.ui.main_window.probe_video_devices', lambda: [])
     window = MainWindow()
-    assert window.tabs.count() == 2
+    assert window.tabs.count() == 3
     window.tabs.setCurrentIndex(1)
     assert not window.start_button.isEnabled()
     assert not window.analyze_video_button.isEnabled()

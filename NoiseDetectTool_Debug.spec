@@ -3,7 +3,7 @@
 
 import sys
 from pathlib import Path
-from PyInstaller.utils.hooks import copy_metadata
+from PyInstaller.utils.hooks import copy_metadata, collect_dynamic_libs
 
 macos_tools = Path(SPECPATH) / 'tools' / 'macos'
 uvc_binaries = [(str(macos_tools / 'uvc-util'), 'tools/macos')] if sys.platform == 'darwin' else []
@@ -13,9 +13,10 @@ av_datas = (copy_metadata('av') + [(str(Path(SPECPATH) / 'docs' / 'third-party')
 a = Analysis(
     ['main.py'],
     pathex=[],
-    binaries=uvc_binaries,
-    datas=uvc_datas + av_datas,
-    hiddenimports=[],
+    binaries=uvc_binaries + collect_dynamic_libs('libusb_package'),
+    datas=uvc_datas + av_datas + copy_metadata('pyusb') + copy_metadata('libusb-package')
+          + [(str(Path(SPECPATH) / 'noise_detect/dac/native/macos_iohost.m'), 'noise_detect/dac/native')],
+    hiddenimports=['usb.backend.libusb1', 'noise_detect.dac.worker'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

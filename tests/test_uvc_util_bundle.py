@@ -70,19 +70,24 @@ def test_non_executable_bundle_is_not_selected(tool_root):
 def test_specs_only_bundle_uvc_on_macos(platform, spec, monkeypatch):
     root = Path(__file__).resolve().parents[1]
     analysis = Mock()
-    monkeypatch.setattr('PyInstaller.utils.hooks.copy_metadata', lambda name: [('pyav-metadata', 'av.dist-info')])
+    monkeypatch.setattr('PyInstaller.utils.hooks.copy_metadata', lambda name: [(name + '-metadata', name + '.dist-info')])
+    monkeypatch.setattr('PyInstaller.utils.hooks.collect_dynamic_libs', lambda name: [('libusb-library', name)])
     monkeypatch.setattr(macos_uvc.sys, "platform", platform)
     runpy.run_path(str(root / spec), init_globals={
         "SPECPATH": str(root), "Analysis": analysis, "PYZ": Mock(), "EXE": Mock(),
     })
     args = analysis.call_args.kwargs
+    shared = [('pyusb-metadata', 'pyusb.dist-info'), ('libusb-package-metadata', 'libusb-package.dist-info'),
+              (str(root / 'noise_detect/dac/native/macos_iohost.m'), 'noise_detect/dac/native')]
+    assert 'noise_detect.dac.worker' in args['hiddenimports']
     if platform == "darwin":
-        assert args["binaries"] == [(str(root / "tools/macos/uvc-util"), "tools/macos")]
+        assert args["binaries"] == [(str(root / "tools/macos/uvc-util"), "tools/macos"),
+                                     ('libusb-library', 'libusb_package')]
         assert args["datas"] == [
             (str(root / "tools/macos/uvc-util.LICENSE"), "tools/macos"),
-            ('pyav-metadata', 'av.dist-info'),
+            ('av-metadata', 'av.dist-info'),
             (str(root / 'docs/third-party'), 'licenses'),
-        ]
+        ] + shared
     else:
-        assert args["binaries"] == []
-        assert args["datas"] == []
+        assert args["binaries"] == [('libusb-library', 'libusb_package')]
+        assert args["datas"] == shared
