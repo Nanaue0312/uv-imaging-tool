@@ -1,0 +1,8 @@
+{
+  "fixture_source": "RV06_03_Linux_SDK cc4559033: project/app/uvc_app_tiny/uvc_app/uvc/dac_curve.c dac_curve_apply()",
+  "fixture_sha256": "31bb8739e0c345d2f8722964adf9adf9ef95f8d50ecb2cf401bde6234470cb91",
+  "curves": 13,
+  "outputs_compared": 53248,
+  "result": "all equal",
+  "kind": "offline firmware golden comparison, not hardware acceptance"
+}
