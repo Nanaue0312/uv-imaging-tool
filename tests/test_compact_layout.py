@@ -2,6 +2,51 @@ from PySide6.QtWidgets import QApplication, QGroupBox
 
 from noise_detect.config import AppConfig
 from noise_detect.ui.main_window import MainWindow
+from noise_detect.camera.capture_worker import VideoDevice
+
+
+def test_tab_switching_uses_startup_inventory_until_manual_refresh(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    class Camera:
+        def __init__(self, name):
+            self.name = name
+        def id(self):
+            return self.name.encode()
+        def description(self):
+            return self.name
+    cameras = [Camera('target'), Camera('reference')]
+    calls = {'capture': 0, 'qt': 0}
+    def capture_devices():
+        calls['capture'] += 1
+        return [VideoDevice(0, 'target', 'target')]
+    def qt_devices():
+        calls['qt'] += 1
+        return cameras
+    monkeypatch.setattr(AppConfig, 'load', lambda: AppConfig(output_directory=tmp_path))
+    monkeypatch.setattr('noise_detect.ui.main_window.probe_video_devices', capture_devices)
+    monkeypatch.setattr('noise_detect.ui.main_window.QMediaDevices.videoInputs', qt_devices)
+    monkeypatch.setattr('noise_detect.ui.main_window.QCameraDevice', Camera)
+    window = MainWindow()
+    try:
+        assert calls == {'capture': 1, 'qt': 1}
+        window.tabs.setCurrentIndex(2)
+        window.dac_panel.reference_combo.setCurrentIndex(2)
+        window.device_combo.setCurrentIndex(1)
+        for index in (0, 2, 1, 2):
+            window.tabs.setCurrentIndex(index)
+            app.processEvents()
+        assert calls == {'capture': 1, 'qt': 1}
+        assert window.dac_panel.reference_combo.currentData().id() == b'reference'
+        assert window.device_combo.currentData().id() == b'target'
+        window.refresh_button.click()
+        assert calls == {'capture': 1, 'qt': 2}
+        assert window.dac_panel.reference_combo.currentData().id() == b'reference'
+        cameras.pop()  # A disconnected reference must not become the target.
+        window.refresh_button.click()
+        assert window.dac_panel.reference_combo.currentData() is None
+        assert window.device_combo.currentData().id() == b'target'
+    finally:
+        window.close()
 
 
 def test_control_groups_do_not_stretch_vertically_with_window(tmp_path, monkeypatch):

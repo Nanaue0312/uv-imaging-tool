@@ -182,12 +182,16 @@ class DacPanel(QWidget):
     def set_cameras(self, cameras):
         if self.connected or self.active or self.busy:
             return
+        selected = self.reference_combo.currentData()
+        selected_id = bytes(selected.id()) if selected is not None else None
         self.reference_combo.clear()
         self.reference_combo.addItem('请选择参考设备', None)
         for camera in cameras:
             identity = bytes(camera.id()).decode()
             self.reference_combo.addItem(f'{camera.description()} [{hashlib.sha256(identity.encode()).hexdigest()[:8]}]', camera)
             self.reference_combo.setItemData(self.reference_combo.count() - 1, identity, Qt.ItemDataRole.ToolTipRole)
+            if bytes(camera.id()) == selected_id:
+                self.reference_combo.setCurrentIndex(self.reference_combo.count() - 1)
 
     def _run(self, action, done=None):
         if self.busy:

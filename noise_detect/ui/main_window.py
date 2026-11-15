@@ -76,6 +76,9 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("相机工具集 · 光斑监测 / 缺陷标记 / DAC 标定")
         self._active_tab = 0
+        self._cached_video_devices = []
+        self._cached_dac_cameras = []
+        self._device_selections = {}
         self.resize(1180, 650)
 
         self.config = AppConfig.load()
@@ -413,36 +416,45 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _refresh_devices(self) -> None:
-        if self._active_tab == 2:
-            if self.dac_panel.active or self.dac_panel.busy or self.dac_panel.connected:
-                return
-            current = self.device_combo.currentData()
-            selected_id = (bytes(current.id()).decode() if isinstance(current, QCameraDevice)
-                           else getattr(current, 'unique_id', None))
-            cameras = list(QMediaDevices.videoInputs())
-            self.device_combo.clear()
+        # This is called only at startup or by the explicit refresh button.
+        if (self._is_rtsp_source() or self.worker is not None or self.analysis_worker is not None
+                or self.recorder is not None or self.dac_panel.active
+                or self.dac_panel.busy or self.dac_panel.connected):
+            return
+        self._device_selections[self._active_tab == 2] = self.device_combo.currentData()
+        self.statusBar().showMessage('正在刷新设备列表……')
+        if self._active_tab != 2:
+            self._cached_video_devices = probe_video_devices()
+        self._cached_dac_cameras = list(QMediaDevices.videoInputs())
+        self.dac_panel.set_cameras(self._cached_dac_cameras)
+        self._populate_cached_devices()
+        self.statusBar().showMessage('设备列表已刷新；新接入设备请手动刷新。')
+
+    def _populate_cached_devices(self) -> None:
+        dac = self._active_tab == 2
+        selected = self._device_selections.get(dac, self._device_selections.get(not dac))
+        selected_id = (bytes(selected.id()).decode() if isinstance(selected, QCameraDevice)
+                       else getattr(selected, 'unique_id', None))
+        self.device_combo.clear()
+        matched = False
+        if dac:
             self.device_combo.addItem('请选择目标 USB 设备', None)
-            for camera in cameras:
+            for camera in self._cached_dac_cameras:
                 identity = bytes(camera.id()).decode()
                 self.device_combo.addItem(f'{camera.description()} [{hashlib.sha256(identity.encode()).hexdigest()[:8]}]', camera)
                 self.device_combo.setItemData(self.device_combo.count() - 1, identity, Qt.ItemDataRole.ToolTipRole)
-                if selected_id == identity:
+                if identity == selected_id:
                     self.device_combo.setCurrentIndex(self.device_combo.count() - 1)
-            self.dac_panel.set_cameras(cameras)
-            self._update_controls()
-            return
-        if self._is_rtsp_source():
-            return
-        self.device_combo.clear()
-        self.statusBar().showMessage("正在扫描 USB 相机和采集卡……")
-        devices = probe_video_devices()
-        for device in devices:
-            self.device_combo.addItem(device.label, device)
-        if not devices:
-            self.device_combo.addItem("未发现 USB 视频设备", None)
-            self.statusBar().showMessage("未发现可用的 USB 相机或采集卡")
         else:
-            self.statusBar().showMessage(f"发现 {len(devices)} 个 USB 视频设备")
+            for device in self._cached_video_devices:
+                self.device_combo.addItem(device.label, device)
+                if device == selected or (selected_id is not None and device.unique_id == selected_id):
+                    self.device_combo.setCurrentIndex(self.device_combo.count() - 1)
+                    matched = True
+            if not self._cached_video_devices:
+                self.device_combo.addItem('未发现 USB 视频设备', None)
+            elif selected is not None and not matched:
+                self.device_combo.setCurrentIndex(-1)
         self._update_controls()
 
     @Slot()
@@ -1195,11 +1207,12 @@ class MainWindow(QMainWindow):
         else:
             self._close_camera()
             if self.worker is None:
+                self._device_selections[previous == 2] = self.device_combo.currentData()
                 self._active_tab = index
                 if previous == 2:
                     self.decode_status_label.setText('解码状态：未知（未连接）')
                 if index == 2 or previous == 2:
-                    self._refresh_devices()
+                    self._populate_cached_devices()
                 self._update_controls()
                 return
         self.tabs.blockSignals(True)
