@@ -6,6 +6,30 @@ import numpy as np
 from noise_detect.camera.av_decoder import AvStream
 
 
+def test_default_auto_on_mac_requests_hardware(monkeypatch):
+    from noise_detect.camera.capture_worker import open_rtsp_capture
+    monkeypatch.delenv('NOISE_DETECT_RTSP_DECODER', raising=False)
+    monkeypatch.setattr('noise_detect.camera.capture_worker.sys.platform', 'darwin')
+    calls = []
+    capture = object()
+    def create(url, *, hardware):
+        calls.append(hardware)
+        return capture
+    monkeypatch.setattr('noise_detect.camera.accelerated_capture.IsolatedAvCapture', create)
+    assert open_rtsp_capture('rtsp://example.test/live') is capture
+    assert calls == [True]
+
+
+def test_auto_on_other_platform_preserves_opencv(monkeypatch):
+    import cv2
+    from noise_detect.camera.capture_worker import open_rtsp_capture
+    monkeypatch.setenv('NOISE_DETECT_RTSP_DECODER', 'auto')
+    monkeypatch.setattr('noise_detect.camera.capture_worker.sys.platform', 'linux')
+    capture = object()
+    monkeypatch.setattr(cv2, 'VideoCapture', lambda *args: capture)
+    assert open_rtsp_capture('rtsp://example.test/live') is capture
+
+
 class DecodeError(Exception):
     pass
 

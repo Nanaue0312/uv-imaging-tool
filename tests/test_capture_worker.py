@@ -179,7 +179,7 @@ def test_open_rtsp_capture_uses_fixed_low_latency_configuration() -> None:
         observed_options.append(os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS"))
         return capture
     with (
-        patch.dict(os.environ, {}, clear=True),
+        patch.dict(os.environ, {'NOISE_DETECT_RTSP_DECODER': 'opencv'}, clear=True),
         patch("noise_detect.camera.capture_worker.cv2.VideoCapture", side_effect=open_with_options) as open_video,
     ):
         assert open_rtsp_capture("rtsp://camera.example.test/live") is capture

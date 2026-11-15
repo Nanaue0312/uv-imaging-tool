@@ -34,9 +34,9 @@ BAD_PIXELS_V1 1920 1080 2
 - 停止记录异步排空队列，完成后显示结果。记录期间固定是否保存标记框；开始前设置。
 - 未需要的标记图按需生成，不为每帧同时创建两个显示对象。
 
-**默认仍使用 OpenCV 兼容后端**，活动解码证据未知时如实显示“未知”。macOS 可显式设置 `NOISE_DETECT_RTSP_DECODER=videotoolbox` 启用独立进程的 PyAV H.264 硬解，或设置为 `software` 比较软件路径；`opencv` 为默认。硬解仅在禁用隐式软件回退且成功产出首帧后显示已启用，启动失败会显式回退软件解码，再失败则回退 OpenCV。运行中解码失败会停止记录并标记不完整，不静默跳帧或自动重连。
+**默认自动选择，硬解优先，无需设置环境变量。** macOS RTSP 会尝试独立进程的 PyAV H.264 VideoToolbox 硬解，启动失败则回退 PyAV 软件解码，再失败则回退 OpenCV；其他平台保持 OpenCV。USB 采集不受此策略影响。活动解码证据未知时如实显示“未知”。调试时可设置 `NOISE_DETECT_RTSP_DECODER` 为 `auto`（默认）、`videotoolbox`、`software` 或 `opencv`，覆盖自动策略。硬解仅在禁用隐式软件回退且成功产出首帧后显示已启用，启动失败会显式回退软件解码，再失败则回退 OpenCV。运行中解码失败会停止记录并标记不完整，不静默跳帧或自动重连。
 
-独立进程避免 PyAV/OpenCV 各自 FFmpeg 的 Objective-C 类冲突；URL 经 stdin 传递，不放入子进程命令行。实际 H.264 RTSP 已通过短测，但计入进程间像素传输后的 CPU 收益较小，因此暂不默认启用，持续验收见 `.scratch/camera-toolkit/issues/06-hardware-backend.md`。分发注意事项见 `docs/third-party/README.md`。
+独立进程避免 PyAV/OpenCV 各自 FFmpeg 的 Objective-C 类冲突；URL 经 stdin 传递，不放入子进程命令行。实际 H.264 RTSP 已通过短测，但计入进程间像素传输后的 CPU 收益较小；自动策略是用户选择的硬件优先策略，不是实时性能竞速，不保证最低总 CPU。持续验收见 `.scratch/camera-toolkit/issues/06-hardware-backend.md`。分发注意事项见 `docs/third-party/README.md`。
 
 应用启动时默认限制 OpenCV 为一个工作线程：本机 1080p USB 五分钟对比中，线程调整配合新版链路显著降低 CPU，吞吐接近原版。可设置 `NOISE_DETECT_OPENCV_THREADS` 为正整数覆盖。该结果不是所有设备/分辨率的保证，也不表示已实现满 30 FPS。
 

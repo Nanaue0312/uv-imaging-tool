@@ -1,5 +1,11 @@
 import cv2
 import numpy as np
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def opencv_external_device_boundary(monkeypatch):
+    monkeypatch.setenv('NOISE_DETECT_RTSP_DECODER', 'opencv')
 
 from noise_detect.camera.capture_worker import CaptureWorker, VideoSource
 from noise_detect.models import DetectionSettings

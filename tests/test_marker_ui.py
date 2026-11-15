@@ -9,6 +9,11 @@ from noise_detect.ui.marker_canvas import MarkerCanvas
 from noise_detect.ui.marker_panel import MarkerPanel
 
 
+@pytest.fixture(autouse=True)
+def opencv_external_device_boundary(monkeypatch):
+    monkeypatch.setenv('NOISE_DETECT_RTSP_DECODER', 'opencv')
+
+
 @pytest.fixture(scope='module')
 def app():
     return QApplication.instance() or QApplication([])

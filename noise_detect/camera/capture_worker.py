@@ -441,15 +441,17 @@ def read_usb_pu_controls(capture: cv2.VideoCapture) -> dict[str, float]:
 
 
 def open_rtsp_capture(url: str):
-    """Compatibility default, with an explicit opt-in isolated decoder."""
-    backend = os.environ.get('NOISE_DETECT_RTSP_DECODER', 'opencv')
-    if backend not in ('opencv', 'videotoolbox', 'software'):
-        raise ValueError('NOISE_DETECT_RTSP_DECODER 必须是 opencv、videotoolbox 或 software。')
+    """Automatically prefer verified hardware on macOS, with safe startup fallback."""
+    backend = os.environ.get('NOISE_DETECT_RTSP_DECODER', 'auto')
+    if backend not in ('auto', 'opencv', 'videotoolbox', 'software'):
+        raise ValueError('NOISE_DETECT_RTSP_DECODER 必须是 auto、opencv、videotoolbox 或 software。')
+    if backend == 'auto' and sys.platform != 'darwin':
+        return _open_opencv_rtsp_capture(url)
     if backend != 'opencv':
         from noise_detect.camera.accelerated_capture import IsolatedAvCapture, CaptureWithInfo
         if sys.platform == 'darwin':
             try:
-                return IsolatedAvCapture(url, hardware=backend == 'videotoolbox')
+                return IsolatedAvCapture(url, hardware=backend in ('auto', 'videotoolbox'))
             except RuntimeError:
                 pass
         return CaptureWithInfo(_open_opencv_rtsp_capture(url), DecodeInfo(
