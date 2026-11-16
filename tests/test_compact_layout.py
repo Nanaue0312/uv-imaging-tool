@@ -1,3 +1,4 @@
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QGroupBox
 
 from noise_detect.config import AppConfig
@@ -14,6 +15,8 @@ def test_tab_switching_uses_startup_inventory_until_manual_refresh(tmp_path, mon
             return self.name.encode()
         def description(self):
             return self.name
+        def videoFormats(self):
+            return []
     cameras = [Camera('target'), Camera('reference')]
     calls = {'capture': 0, 'qt': 0}
     def capture_devices():
@@ -149,5 +152,162 @@ def test_device_bar_stays_fixed_and_recording_controls_belong_to_monitor_tab(tmp
         window.tabs.setCurrentIndex(0)
         app.processEvents()
         assert window.start_button.isVisible()
+    finally:
+        window.close()
+
+
+def test_refresh_selects_replacement_usb_camera_instead_of_blank(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    camera_a = VideoDevice(0, 'UV CAM-A', 'device-path-a')
+    camera_b = VideoDevice(0, 'UV CAM-B', 'device-path-b')
+    inventory = [camera_a]
+    monkeypatch.setattr(AppConfig, 'load', lambda: AppConfig(output_directory=tmp_path))
+    monkeypatch.setattr('noise_detect.ui.main_window.probe_video_devices', lambda: list(inventory))
+    monkeypatch.setattr('noise_detect.ui.main_window.QMediaDevices.videoInputs', lambda: [])
+    window = MainWindow()
+    try:
+        assert window.device_combo.currentData() == camera_a
+        assert window.open_button.isEnabled()
+        inventory[:] = [camera_b]
+        window.refresh_button.click()
+        assert window.device_combo.currentData() == camera_b
+        assert 'UV CAM-B' in window.device_combo.currentText()
+        assert window.open_button.isEnabled()
+    finally:
+        window.close()
+
+
+def test_hotplug_notification_auto_refreshes_device_list(tmp_path, monkeypatch):
+    import ctypes
+    import sys
+    import time
+
+    app = QApplication.instance() or QApplication([])
+    camera = VideoDevice(0, 'UV CAM-NEW', 'device-path-new')
+    inventory = []
+    monkeypatch.setattr(AppConfig, 'load', lambda: AppConfig(output_directory=tmp_path))
+    monkeypatch.setattr('noise_detect.ui.main_window.probe_video_devices', lambda: list(inventory))
+    monkeypatch.setattr('noise_detect.ui.main_window.QMediaDevices.videoInputs', lambda: [])
+    window = MainWindow()
+    try:
+        assert window.device_combo.currentData() is None
+        assert not window.open_button.isEnabled()
+
+        inventory.append(camera)
+        window.media_devices.videoInputsChanged.emit()
+
+        deadline = time.monotonic() + 3
+        while window.device_combo.currentData() != camera and time.monotonic() < deadline:
+            QTest.qWait(20)
+        assert window.device_combo.currentData() == camera
+        assert window.open_button.isEnabled()
+
+        if sys.platform == 'win32':
+            from ctypes import wintypes
+            from shiboken6 import Shiboken
+
+            camera_2 = VideoDevice(0, 'UV CAM-2', 'device-path-2')
+            inventory[:] = [camera_2]
+            msg = wintypes.MSG()
+            msg.message = 0x0219
+            msg.wParam = 0x8000
+            window.nativeEvent(b'windows_generic_MSG', Shiboken.VoidPtr(ctypes.addressof(msg)))
+            deadline = time.monotonic() + 3
+            while window.device_combo.currentData() != camera_2 and time.monotonic() < deadline:
+                QTest.qWait(20)
+            assert window.device_combo.currentData() == camera_2
+            assert window.open_button.isEnabled()
+    finally:
+        window.close()
+
+
+def test_dac_refresh_syncs_video_devices_when_returning_to_monitor_tab(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    camera = VideoDevice(0, 'UV CAM-NEW', 'device-path-new')
+    inventory = []
+    probe_calls = 0
+
+    def probe():
+        nonlocal probe_calls
+        probe_calls += 1
+        return list(inventory)
+
+    monkeypatch.setattr(AppConfig, 'load', lambda: AppConfig(output_directory=tmp_path))
+    monkeypatch.setattr('noise_detect.ui.main_window.probe_video_devices', probe)
+    monkeypatch.setattr('noise_detect.ui.main_window.QMediaDevices.videoInputs', lambda: [])
+    window = MainWindow()
+    try:
+        assert probe_calls == 1
+        assert window.device_combo.currentData() is None
+        window.tabs.setCurrentIndex(2)
+        inventory.append(camera)
+        window.refresh_button.click()
+        assert probe_calls == 1
+        window.tabs.setCurrentIndex(0)
+        assert probe_calls == 2
+        assert window.device_combo.currentData() == camera
+        assert window.open_button.isEnabled()
+    finally:
+        window.close()
+
+
+def test_opening_device_combo_popup_refreshes_devices_immediately(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    camera_a = VideoDevice(0, 'UV CAM-A', 'device-path-a')
+    camera_b = VideoDevice(1, 'UV CAM-B', 'device-path-b')
+    inventory = [camera_a]
+    monkeypatch.setattr(AppConfig, 'load', lambda: AppConfig(output_directory=tmp_path))
+    monkeypatch.setattr('noise_detect.ui.main_window.probe_video_devices', lambda: list(inventory))
+    monkeypatch.setattr('noise_detect.ui.main_window.QMediaDevices.videoInputs', lambda: [])
+    window = MainWindow()
+    try:
+        assert window.device_combo.count() == 1
+        inventory.append(camera_b)
+        window.device_combo.showPopup()
+        app.processEvents()
+        window.device_combo.hidePopup()
+        assert window.device_combo.count() == 2
+        assert [window.device_combo.itemData(i) for i in range(window.device_combo.count())] == [camera_a, camera_b]
+    finally:
+        window.close()
+
+
+def test_hotplug_followup_catches_delayed_driver_registration(tmp_path, monkeypatch):
+    import time
+
+    app = QApplication.instance() or QApplication([])
+    camera = VideoDevice(0, 'UV CAM-LATE', 'device-path-late')
+    inventory = []
+    probe_calls = 0
+
+    def probe():
+        nonlocal probe_calls
+        probe_calls += 1
+        return list(inventory)
+
+    monkeypatch.setattr(AppConfig, 'load', lambda: AppConfig(output_directory=tmp_path))
+    monkeypatch.setattr('noise_detect.ui.main_window.probe_video_devices', probe)
+    monkeypatch.setattr('noise_detect.ui.main_window.QMediaDevices.videoInputs', lambda: [])
+    window = MainWindow()
+    try:
+        window.show()
+        app.processEvents()
+        assert probe_calls == 1
+        window.media_devices.videoInputsChanged.emit()
+
+        # First debounced refresh at 250ms fires before driver registers the camera.
+        deadline = time.monotonic() + 3
+        while probe_calls < 2 and time.monotonic() < deadline:
+            QTest.qWait(20)
+        assert probe_calls >= 2
+        assert window.device_combo.currentData() is None
+
+        # Driver finishes registration after the first refresh; 800ms follow-up catches it.
+        inventory.append(camera)
+        deadline = time.monotonic() + 3
+        while window.device_combo.currentData() != camera and time.monotonic() < deadline:
+            QTest.qWait(20)
+        assert window.device_combo.currentData() == camera
+        assert window.open_button.isEnabled()
     finally:
         window.close()

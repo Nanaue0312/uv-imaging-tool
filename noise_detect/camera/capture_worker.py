@@ -21,7 +21,7 @@ from PySide6.QtCore import QThread, Signal  # type: ignore[import-not-found]
 
 from noise_detect.camera.frames import FramePacket
 from noise_detect.camera.accelerated_capture import DecodeInfo
-from noise_detect.camera.macos_uvc import MacOsUvcControls, UvcControlError
+from noise_detect.camera.macos_uvc import ControlRange, MacOsUvcControls, UvcControlError
 from noise_detect.detection.spot_detector import SpotDetector
 from noise_detect.models import DetectionSettings, UsbPuControlSettings
 
@@ -124,7 +124,6 @@ class VideoSource:
 
 
 class CaptureWorker(QThread):
-    frame_ready = Signal(object, object, int, float, object)
     camera_opened = Signal(int, int, float)
     decode_info_ready = Signal(object)
     usb_pu_controls_ready = Signal(object)
@@ -136,12 +135,18 @@ class CaptureWorker(QThread):
         self,
         source: VideoSource,
         settings: DetectionSettings,
-        usb_pu_controls: UsbPuControlSettings | None = None,
         *, preview_only: bool = False,
+        usb_resolution: tuple[int, int] | None = None,
     ) -> None:
         super().__init__()
+        if usb_resolution is not None and (
+            len(usb_resolution) != 2
+            or any(type(value) is not int or value <= 0 for value in usb_resolution)
+        ):
+            raise ValueError('USB 分辨率必须包含两个正整数。')
         self.source = source
         self.preview_only = preview_only
+        self.usb_resolution = usb_resolution
         self._latest_lock = threading.Lock()
         self._latest: FramePacket | None = None
         self._recorder_lock = threading.Lock()
@@ -151,12 +156,15 @@ class CaptureWorker(QThread):
         self._settings = settings
         self._settings_lock = threading.Lock()
         self._usb_pu_controls_lock = threading.Lock()
-        self._pending_usb_pu_controls: UsbPuControlSettings | None = usb_pu_controls
+        # Opening a source is read-only for PU controls. Only an explicit
+        # update_usb_pu_controls request may schedule a hardware write.
+        self._pending_usb_pu_controls: UsbPuControlSettings | None = None
         self._refresh_usb_pu_controls_requested = False
         self._stop_event = threading.Event()
         self._detector = SpotDetector()
         self._macos_controls: MacOsUvcControls | None = None
         self._usb_control_error: str | None = None
+        self._usb_pu_ranges: dict[str, ControlRange] = {}
 
     def update_settings(self, settings: DetectionSettings) -> None:
         settings.validate()
@@ -213,10 +221,13 @@ class CaptureWorker(QThread):
                 self._report_error(self._open_error_message())
                 return
 
-            if self.preview_only and self.source.kind == 'usb':
-                # Request, never rescale: the UI validates actual frame dimensions.
-                capture.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
-                capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+            if self.source.kind == 'usb':
+                # Defect marking keeps its fixed coordinate system. Monitoring
+                # requests the chosen driver mode, never resizes to fake success.
+                requested_size = (1920, 1080) if self.preview_only else self.usb_resolution
+                if requested_size is not None:
+                    capture.set(cv2.CAP_PROP_FRAME_WIDTH, requested_size[0])
+                    capture.set(cv2.CAP_PROP_FRAME_HEIGHT, requested_size[1])
             width = round(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
             height = round(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
             source_fps = resolve_capture_fps(capture)
@@ -226,7 +237,6 @@ class CaptureWorker(QThread):
             if self.source.kind == "usb":
                 self._initialize_usb_pu_controls()
                 self._read_usb_pu_controls(capture)
-                self._apply_pending_usb_pu_controls(capture)
 
             last_frame_at: float | None = None
             sequence = 0
@@ -268,13 +278,18 @@ class CaptureWorker(QThread):
                     else 1.0 / max(now - last_frame_at, 1e-9)
                 )
                 last_frame_at = now
-                self.frame_ready.emit(
-                    result.plain_frame,
-                    result.annotated_frame,
-                    result.spot_count,
-                    fps,
-                    result.spot_coordinates,
-                )
+                sequence += 1
+                plain.setflags(write=False)
+                packet = FramePacket(sequence, now, plain, fps, result)
+                with self._recorder_lock:
+                    if self._frame_capture is not None:
+                        self._frame_capture.submit(packet)
+                    if self._recorder is not None:
+                        self._recorder.submit(packet, annotated=self._record_annotations)
+                with self._latest_lock:
+                    self._latest = packet
+        except (OSError, ValueError, RuntimeError, cv2.error):
+            self._report_error('视频源读取失败；已停止采集。')
         finally:
             with self._recorder_lock:
                 if self._frame_capture is not None:
@@ -301,6 +316,12 @@ class CaptureWorker(QThread):
         if not settings.active_values():
             return
         try:
+            if sys.platform != "darwin":
+                invalid = [key for key, value in settings.active_values().items()
+                           if key not in self._usb_pu_ranges
+                           or not self._usb_pu_ranges[key].accepts(value)]
+                if invalid:
+                    raise UvcControlError("参数范围未知、超出设备范围或步长：" + ", ".join(invalid))
             if sys.platform == "darwin":
                 if self._macos_controls is None:
                     raise UvcControlError(self._usb_control_error or "macOS UVC 控制不可用。")
@@ -315,16 +336,29 @@ class CaptureWorker(QThread):
             self.usb_pu_control_error.emit(str(error))
 
     def _initialize_usb_pu_controls(self) -> None:
-        if sys.platform != "darwin":
-            return
+        self._usb_pu_ranges = {}
+        self._usb_control_error = None
         try:
-            self._macos_controls = MacOsUvcControls(
-                self.source.device_name, device_unique_id=self.source.device_unique_id,
-            )
-            self.usb_pu_capabilities_ready.emit(self._macos_controls.ranges)
-        except UvcControlError as error:
+            if sys.platform == "darwin":
+                self._macos_controls = MacOsUvcControls(
+                    self.source.device_name, device_unique_id=self.source.device_unique_id,
+                )
+                self._usb_pu_ranges = self._macos_controls.ranges
+            elif sys.platform == "win32":
+                from noise_detect.camera.windows_devices import read_pu_control_ranges
+                self._usb_pu_ranges = read_pu_control_ranges(self.source.device_unique_id)
+            elif sys.platform.startswith("linux"):
+                from noise_detect.camera.linux_controls import read_pu_control_ranges
+                self._usb_pu_ranges = read_pu_control_ranges(self.source.device_unique_id)
+            else:
+                raise UvcControlError("当前平台尚不支持读取 USB PU 范围。")
+            if not self._usb_pu_ranges:
+                raise UvcControlError("相机未报告可用的 USB PU 范围，已禁用参数输入。")
+        except (OSError, UvcControlError) as error:
             self._usb_control_error = str(error)
-            self.usb_pu_capabilities_ready.emit({})
+        self.usb_pu_capabilities_ready.emit(self._usb_pu_ranges)
+        if self._usb_control_error and sys.platform != "darwin":
+            self.usb_pu_control_error.emit(self._usb_control_error)
 
     def _read_usb_pu_controls(self, capture: cv2.VideoCapture) -> None:
         try:
@@ -562,7 +596,7 @@ def probe_video_devices(max_devices: int = USB_PROBE_DEVICE_LIMIT) -> list[Video
             suffix = path.name.removeprefix("video")
             if suffix.isdigit():
                 devices.append(
-                    VideoDevice(index=int(suffix), name=f"USB 视频设备 {suffix}")
+                    VideoDevice(index=int(suffix), name=f"USB 视频设备 {suffix}", unique_id=str(path))
                 )
         return devices
 

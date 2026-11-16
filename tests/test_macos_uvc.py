@@ -125,6 +125,17 @@ def test_read_failures_are_nonfatal_control_errors(transport, response):
         backend.read()
 
 
+@pytest.mark.parametrize("description", [
+    "saturation {\n  step-size: 1\n}\n",
+    "saturation {\n  minimum: 0\n  maximum: 4095\n}\n",
+    "saturation {\n  minimum: 4095\n  maximum: 0\n  step-size: 1\n}\n",
+])
+def test_missing_or_invalid_range_is_not_replaced_by_wire_bounds(transport, description):
+    transport.side_effect = [result(LISTING), result(description)]
+    with pytest.raises(UvcControlError, match="未报告"):
+        MacOsUvcControls("Test Camera")
+
+
 def test_empty_capabilities_are_not_zero_values(transport):
     transport.side_effect = [result(LISTING), result("")]
     with pytest.raises(UvcControlError, match="未报告"):

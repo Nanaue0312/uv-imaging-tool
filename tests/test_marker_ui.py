@@ -144,7 +144,13 @@ def test_main_window_batch_completion_releases_camera(app, tmp_path, monkeypatch
         assert panel.capture_button.isEnabled()
         panel.start_capture(tmp_path / 'capture')
         capture = panel.frame_capture
-        capture.deadline = capture.started_at + 0.15
+        # Wait for actual arrivals rather than assuming a loaded runner can
+        # acquire two 1080p frames inside an arbitrary 150 ms window.
+        deadline = time.monotonic() + 3
+        while capture.stats()['accepted_frames'] < 2 and time.monotonic() < deadline:
+            QTest.qWait(10)
+        assert capture.stats()['accepted_frames'] >= 2
+        capture.deadline = time.monotonic()
         deadline = time.monotonic() + 3
         while panel.frame_capture is not None and time.monotonic() < deadline:
             QTest.qWait(10)
@@ -349,4 +355,63 @@ def test_main_window_background_recording_finishes_and_keeps_artifacts(app, tmp_
     assert window.last_results_path.exists()
     assert recorder.summary.total_frames > 0
     assert 'secret' not in recorder.session.session_path.read_text()
+    window.close()
+
+
+def test_close_event_checks_marker_discard_before_closing_dac_connection(app, tmp_path, monkeypatch):
+    from PySide6.QtGui import QCloseEvent
+    from noise_detect.config import AppConfig
+    from noise_detect.ui.main_window import MainWindow
+
+    monkeypatch.setattr(AppConfig, 'load', lambda: AppConfig(output_directory=tmp_path))
+    monkeypatch.setattr('noise_detect.ui.main_window.probe_video_devices', lambda: [])
+    monkeypatch.setattr('noise_detect.ui.main_window.QMediaDevices.videoInputs', lambda: [])
+    window = MainWindow()
+    close_calls = []
+    monkeypatch.setattr(window.dac_panel, 'confirm_close', lambda: True)
+    monkeypatch.setattr(window.dac_panel, 'close_connection', lambda: close_calls.append('closed'))
+    monkeypatch.setattr(window.marker_panel, 'confirm_discard', lambda: False)
+
+    event = QCloseEvent()
+    window.closeEvent(event)
+    assert not event.isAccepted()
+    assert close_calls == []
+
+    monkeypatch.setattr(window.marker_panel, 'confirm_discard', lambda: True)
+    event2 = QCloseEvent()
+    window.closeEvent(event2)
+    assert event2.isAccepted()
+    assert close_calls == ['closed']
+    window.close()
+
+
+def test_marker_capture_locks_source_controls_and_clears_before_signal(app, tmp_path, monkeypatch):
+    from noise_detect.camera.frames import FramePacket
+    from noise_detect.config import AppConfig
+    from noise_detect.ui.main_window import MainWindow
+
+    monkeypatch.setattr(AppConfig, 'load', lambda: AppConfig(output_directory=tmp_path))
+    monkeypatch.setattr('noise_detect.ui.main_window.probe_video_devices', lambda: [])
+    monkeypatch.setattr('noise_detect.ui.main_window.QMediaDevices.videoInputs', lambda: [])
+    window = MainWindow()
+    window.tabs.setCurrentIndex(1)
+    window.source_combo.setCurrentIndex(1)
+    window.rtsp_url_edit.setText('rtsp://example.test/live')
+    panel = window.marker_panel
+    panel.set_preview(np.zeros((1080, 1920, 3), np.uint8))
+
+    observed_during_signal = []
+    panel.capture_changed.connect(lambda value: observed_during_signal.append((value, panel.frame_capture)))
+
+    panel.start_capture(tmp_path / 'capture')
+    assert not window.open_button.isEnabled()
+    assert not window.source_combo.isEnabled()
+    capture = panel.frame_capture
+    capture.submit(FramePacket(1, capture.started_at, np.zeros((1080, 1920, 3), np.uint8), 30))
+    panel.stop_capture()
+    assert capture.wait(2000)
+    app.processEvents()
+    assert observed_during_signal[-1] == (None, None)
+    assert window.open_button.isEnabled()
+    assert window.source_combo.isEnabled()
     window.close()

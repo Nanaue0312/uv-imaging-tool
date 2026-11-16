@@ -1,8 +1,12 @@
 from __future__ import annotations
 
-import math
+import ctypes
 import hashlib
+import math
+import sys
 from pathlib import Path
+if sys.platform == "win32":
+    from ctypes import wintypes
 
 import numpy as np  # type: ignore[import-not-found]
 from PySide6.QtCore import QTimer, Qt, Slot  # type: ignore[import-not-found]
@@ -11,6 +15,7 @@ from PySide6.QtGui import (  # type: ignore[import-not-found]
     QImage,
     QPixmap,
     QResizeEvent,
+    QShowEvent,
 )
 from PySide6.QtWidgets import (  # type: ignore[import-not-found]
     QCheckBox,
@@ -41,6 +46,7 @@ from noise_detect.camera.capture_worker import (
     VideoSource,
     probe_video_devices,
 )
+from noise_detect.camera.resolutions import _identity, supported_resolutions
 from noise_detect.camera.video_analysis_worker import (
     VideoAnalysisProgress,
     VideoAnalysisWorker,
@@ -59,16 +65,34 @@ from noise_detect.ui.results_dialog import ResultsDialog  # type: ignore[import-
 
 
 USB_PU_CONTROL_UI_SPECS = (
-    ("brightness", "亮度", -1000.0, 1000.0, 1.0, 2),
-    ("contrast", "对比度", 0.0, 1000.0, 1.0, 2),
-    ("saturation", "饱和度", 0.0, 1000.0, 1.0, 2),
-    ("hue", "色调", -180.0, 180.0, 1.0, 2),
-    ("sharpness", "锐度", 0.0, 1000.0, 1.0, 2),
-    ("gamma", "Gamma", 0.0, 1000.0, 1.0, 2),
-    ("gain", "增益", 0.0, 1000.0, 1.0, 2),
-    ("backlight_compensation", "背光补偿", 0.0, 10.0, 1.0, 2),
-    ("white_balance_temperature", "白平衡色温", 1000.0, 12000.0, 100.0, 2),
+    ("brightness", "亮度"), ("contrast", "对比度"),
+    ("saturation", "饱和度"), ("hue", "色调"),
+    ("sharpness", "锐度"), ("gamma", "Gamma"), ("gain", "增益"),
+    ("backlight_compensation", "背光补偿"),
+    ("white_balance_temperature", "白平衡色温"),
 )
+
+
+if sys.platform == "win32":
+    class _DEV_BROADCAST_DEVICEINTERFACE_W(ctypes.Structure):
+        _fields_ = [
+            ("dbcc_size", wintypes.DWORD),
+            ("dbcc_devicetype", wintypes.DWORD),
+            ("dbcc_reserved", wintypes.DWORD),
+            ("dbcc_classguid", ctypes.c_byte * 16),
+            ("dbcc_name", wintypes.WCHAR * 1),
+        ]
+
+
+class _RefreshingComboBox(QComboBox):
+    def __init__(self, before_popup=None, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._before_popup = before_popup
+
+    def showPopup(self) -> None:
+        if self._before_popup is not None:
+            self._before_popup()
+        super().showPopup()
 
 
 class MainWindow(QMainWindow):
@@ -78,7 +102,10 @@ class MainWindow(QMainWindow):
         self._active_tab = 0
         self._cached_video_devices = []
         self._cached_dac_cameras = []
+        self._video_devices_stale = False
         self._device_selections = {}
+        self._usb_resolution_selections: dict[str, tuple[int, int] | None] = {}
+        self._usb_resolution_error = ''
         self.resize(1180, 650)
 
         self.config = AppConfig.load()
@@ -104,13 +131,21 @@ class MainWindow(QMainWindow):
         self.export_spot_coordinates_check.setChecked(
             self.config.export_spot_coordinates
         )
-        self.export_spot_coordinates_check.setChecked(
-            self.config.export_spot_coordinates
-        )
+        self._reset_usb_pu_capabilities()
         self._apply_usb_pu_controls(self.config.usb_pu_controls)
         self.output_path_label.setText(str(self.config.output_directory))
         self._connect_signals()
         self.dac_panel.state_changed.connect(self._update_controls)
+        self._hotplug_followups: list[int] = []
+        self._device_notification_handle: int | None = None
+        self.device_hotplug_timer = QTimer(self)
+        self.device_hotplug_timer.setSingleShot(True)
+        self.device_hotplug_timer.setInterval(250)
+        self.device_hotplug_timer.timeout.connect(self._run_hotplug_refresh)
+        self.media_devices = QMediaDevices(self)
+        self.media_devices.videoInputsChanged.connect(
+            self._schedule_device_hotplug_refresh
+        )
         self._refresh_devices()
         self._update_controls()
 
@@ -134,12 +169,14 @@ class MainWindow(QMainWindow):
         root.setSpacing(6)
 
         device_group = QGroupBox("视频源连接")
-        device_layout = QHBoxLayout(device_group)
+        device_rows = QVBoxLayout(device_group)
+        device_layout = QHBoxLayout()
+        device_rows.addLayout(device_layout)
         self.source_combo = QComboBox()
         self.source_combo.addItem("USB 视频设备", "usb")
         self.source_combo.addItem("RTSP 流", "rtsp")
         self.usb_source_label = QLabel("USB 设备：")
-        self.device_combo = QComboBox()
+        self.device_combo = _RefreshingComboBox(self._refresh_devices)
         self.refresh_button = QPushButton("刷新设备")
         self.rtsp_url_edit = QLineEdit()
         self.rtsp_url_edit.setPlaceholderText("rtsp://服务器地址/流路径")
@@ -165,6 +202,19 @@ class MainWindow(QMainWindow):
         device_layout.addWidget(self.rtsp_url_edit, 1)
         device_layout.addWidget(self.open_button)
         device_layout.addWidget(self.close_button)
+        self.usb_resolution_panel = QWidget()
+        resolution_layout = QHBoxLayout(self.usb_resolution_panel)
+        resolution_layout.setContentsMargins(0, 0, 0, 0)
+        self.usb_resolution_panel.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.usb_resolution_combo = QComboBox()
+        self.usb_resolution_combo.addItem('设备默认', None)
+        self.usb_resolution_combo.setToolTip('仅列出当前设备声明支持的尺寸；驱动实际返回的画面尺寸以状态为准。')
+        self.usb_resolution_status = QLabel()
+        self.usb_resolution_status.setWordWrap(True)
+        resolution_layout.addWidget(QLabel('USB 分辨率（监测）：'))
+        resolution_layout.addWidget(self.usb_resolution_combo)
+        resolution_layout.addWidget(self.usb_resolution_status, 1)
+        device_rows.addWidget(self.usb_resolution_panel)
         root.addWidget(device_group)
 
         recording_group = QGroupBox("监测记录")
@@ -249,11 +299,6 @@ class MainWindow(QMainWindow):
             "开启后在 CSV 的 spot_coordinates 字段写入每帧光斑中心坐标，格式为 JSON 数组 [[x, y], ...]"
         )
         settings_form.addRow("光斑坐标：", self.export_spot_coordinates_check)
-        self.export_spot_coordinates_check = QCheckBox("输出到 CSV")
-        self.export_spot_coordinates_check.setToolTip(
-            "开启后在 CSV 的 spot_coordinates 字段写入每帧光斑中心坐标，格式为 JSON 数组 [[x, y], ...]"
-        )
-        settings_form.addRow("光斑坐标：", self.export_spot_coordinates_check)
         settings_buttons = QHBoxLayout()
         self.save_settings_button = QPushButton("保存参数")
         self.reset_settings_button = QPushButton("恢复默认")
@@ -264,12 +309,13 @@ class MainWindow(QMainWindow):
 
         self.usb_pu_controls_group = QGroupBox("USB 相机 PU 控制")
         self.usb_pu_controls_group.setToolTip(
-            "仅 USB 相机可用；各参数是否生效取决于相机和驱动支持"
+            "仅 USB 相机可用；打开设备时只读取，不自动写入保存的 PU 参数。"
+            "手动调整后才应用，是否生效取决于相机和驱动支持。"
         )
         usb_pu_form = QFormLayout(self.usb_pu_controls_group)
-        for key, label, minimum, maximum, step, decimals in USB_PU_CONTROL_UI_SPECS:
+        for key, label in USB_PU_CONTROL_UI_SPECS:
             apply_check = QCheckBox("应用")
-            value_spin = self._make_control_spin(minimum, maximum, step, decimals)
+            value_spin = self._make_control_spin(0, 0, 1, 0)
             row = QHBoxLayout()
             row.addWidget(apply_check)
             row.addWidget(value_spin, 1)
@@ -365,7 +411,8 @@ class MainWindow(QMainWindow):
         self.marker_panel.capture_changed.connect(self._set_marker_capture)
         self.source_combo.currentIndexChanged.connect(self._source_changed)
         self.rtsp_url_edit.textChanged.connect(self._update_controls)
-        self.device_combo.currentIndexChanged.connect(self._update_controls)
+        self.device_combo.currentIndexChanged.connect(self._refresh_usb_resolutions)
+        self.usb_resolution_combo.currentIndexChanged.connect(self._usb_resolution_selected)
         self.refresh_button.clicked.connect(self._refresh_devices)
         self.open_button.clicked.connect(self._open_camera)
         self.close_button.clicked.connect(self._close_camera)
@@ -423,18 +470,49 @@ class MainWindow(QMainWindow):
             else "请打开 USB 相机或采集卡"
         )
 
+    def _can_refresh_devices(self) -> bool:
+        return not (
+            self._is_rtsp_source()
+            or self.worker is not None
+            or self.analysis_worker is not None
+            or self.recorder is not None
+            or self.marker_panel.frame_capture is not None
+            or self.dac_panel.active
+            or self.dac_panel.busy
+            or self.dac_panel.connected
+        )
+
+    @Slot()
+    def _schedule_device_hotplug_refresh(self) -> None:
+        if self._can_refresh_devices():
+            self._hotplug_followups = [800, 1800]
+            self.device_hotplug_timer.start(250)
+
+    @Slot()
+    def _run_hotplug_refresh(self) -> None:
+        followups = list(self._hotplug_followups)
+        self._refresh_devices()
+        if followups and self._can_refresh_devices():
+            next_delay = followups.pop(0)
+            self._hotplug_followups = followups
+            self.device_hotplug_timer.start(next_delay)
+
     @Slot()
     def _refresh_devices(self) -> None:
-        # This is called only at startup or by the explicit refresh button.
-        if (self._is_rtsp_source() or self.worker is not None or self.analysis_worker is not None
-                or self.recorder is not None or self.dac_panel.active
-                or self.dac_panel.busy or self.dac_panel.connected):
+        # This is called at startup, on hotplug notifications, or by the explicit refresh button.
+        if not self._can_refresh_devices():
             return
+        self.device_hotplug_timer.stop()
+        self._hotplug_followups.clear()
         self._device_selections[self._active_tab == 2] = self.device_combo.currentData()
         self.statusBar().showMessage('正在刷新设备列表……')
         try:
-            video_devices = (probe_video_devices() if self._active_tab != 2
-                             else self._cached_video_devices)
+            if self._active_tab != 2:
+                video_devices = probe_video_devices()
+                video_devices_stale = False
+            else:
+                video_devices = self._cached_video_devices
+                video_devices_stale = True
             dac_cameras = list(QMediaDevices.videoInputs())
         except OSError as error:
             self.statusBar().showMessage(
@@ -442,16 +520,21 @@ class MainWindow(QMainWindow):
             )
             return
         self._cached_video_devices = video_devices
+        self._video_devices_stale = video_devices_stale
         self._cached_dac_cameras = dac_cameras
         self.dac_panel.set_cameras(self._cached_dac_cameras)
         self._populate_cached_devices()
-        self.statusBar().showMessage('设备列表已刷新；新接入设备请手动刷新。')
+        count = len(self._cached_dac_cameras) if self._active_tab == 2 else len(self._cached_video_devices)
+        self.statusBar().showMessage(
+            f'设备列表已刷新（发现 {count} 个 USB 视频设备）；新接入设备将自动刷新或可手动刷新。'
+        )
 
     def _populate_cached_devices(self) -> None:
         dac = self._active_tab == 2
         selected = self._device_selections.get(dac, self._device_selections.get(not dac))
         selected_id = (bytes(selected.id()).decode() if isinstance(selected, QCameraDevice)
                        else getattr(selected, 'unique_id', None))
+        normalized_selected_id = _identity(selected_id) if selected_id is not None else None
         self.device_combo.clear()
         matched = False
         if dac:
@@ -460,19 +543,83 @@ class MainWindow(QMainWindow):
                 identity = bytes(camera.id()).decode()
                 self.device_combo.addItem(f'{camera.description()} [{hashlib.sha256(identity.encode()).hexdigest()[:8]}]', camera)
                 self.device_combo.setItemData(self.device_combo.count() - 1, identity, Qt.ItemDataRole.ToolTipRole)
-                if identity == selected_id:
+                if normalized_selected_id is not None and _identity(identity) == normalized_selected_id:
                     self.device_combo.setCurrentIndex(self.device_combo.count() - 1)
         else:
             for device in self._cached_video_devices:
                 self.device_combo.addItem(device.label, device)
-                if device == selected or (selected_id is not None and device.unique_id == selected_id):
+                if device == selected or (
+                    normalized_selected_id is not None
+                    and device.unique_id is not None
+                    and _identity(device.unique_id) == normalized_selected_id
+                ):
                     self.device_combo.setCurrentIndex(self.device_combo.count() - 1)
                     matched = True
             if not self._cached_video_devices:
                 self.device_combo.addItem('未发现 USB 视频设备', None)
-            elif selected is not None and not matched:
-                self.device_combo.setCurrentIndex(-1)
+            elif not matched:
+                self.device_combo.setCurrentIndex(0)
+        self._refresh_usb_resolutions()
+
+    def _refresh_usb_resolutions(self) -> None:
+        device = self.device_combo.currentData()
+        choice = self._usb_resolution_selections.get(device.unique_id) if isinstance(device, VideoDevice) else None
+        self.usb_resolution_combo.blockSignals(True)
+        self.usb_resolution_combo.clear()
+        self.usb_resolution_combo.addItem('设备默认', None)
+        self._usb_resolution_error = ''
+        if isinstance(device, VideoDevice):
+            try:
+                for size in supported_resolutions(device, self._cached_dac_cameras):
+                    self.usb_resolution_combo.addItem(f'{size[0]} × {size[1]}', size)
+            except ValueError as error:
+                self._usb_resolution_error = str(error)
+        else:
+            self._usb_resolution_error = '请选择 USB 相机。'
+        index = next((index for index in range(self.usb_resolution_combo.count())
+                      if self.usb_resolution_combo.itemData(index) == choice), 0)
+        self.usb_resolution_combo.setCurrentIndex(index)
+        self.usb_resolution_combo.blockSignals(False)
+        self._usb_resolution_selected()
+
+    def _usb_resolution_selected(self) -> None:
+        device = self.device_combo.currentData()
+        if isinstance(device, VideoDevice) and device.unique_id:
+            self._usb_resolution_selections[device.unique_id] = self.usb_resolution_combo.currentData()
         self._update_controls()
+
+    def _can_change_usb_resolution(self) -> bool:
+        return (
+            self._active_tab == 0 and not self._is_rtsp_source()
+            and isinstance(self.device_combo.currentData(), VideoDevice)
+            and self.session is None and self.recorder is None
+            and self.analysis_worker is None and self.marker_panel.frame_capture is None
+            and self.worker is None
+        )
+
+    def _update_usb_resolution_status(self) -> None:
+        if self._active_tab == 1:
+            self.usb_resolution_status.setText('缺陷标记仅支持实际 1920 × 1080；不使用此设置。')
+            return
+        if self._active_tab == 2:
+            self.usb_resolution_status.setText('DAC 使用独立的双路预览设置。')
+            return
+        if self._is_rtsp_source():
+            self.usb_resolution_status.setText('RTSP 分辨率由视频源决定。')
+            return
+        if (self.worker is not None and self.active_source is not None
+                and self.active_source.kind == 'usb' and self.resolution is not None):
+            width, height = self.resolution
+            requested = self.worker.usb_resolution
+            text = f'当前实际：{width} × {height}'
+            if requested is not None and requested != self.resolution:
+                text += f'；相机未采用所选 {requested[0]} × {requested[1]}，请改选或检查驱动。'
+            text += '；关闭设备后可更改。'
+            if self._usb_resolution_error:
+                text += f'；{self._usb_resolution_error}'
+            self.usb_resolution_status.setText(text)
+        else:
+            self.usb_resolution_status.setText(self._usb_resolution_error or '请在打开设备前选择分辨率。')
 
     @Slot()
     def _open_camera(self) -> None:
@@ -495,13 +642,17 @@ class MainWindow(QMainWindow):
         try:
             settings = self._current_settings() if self._active_tab == 0 else DetectionSettings()
             source = self._selected_source()
-            usb_pu_controls = self._current_usb_pu_controls()
         except (TypeError, ValueError) as error:
             QMessageBox.warning(self, "参数错误", str(error))
             return
 
+        self.usb_pu_apply_timer.stop()
         self._reset_usb_pu_capabilities()
-        worker = CaptureWorker(source, settings, usb_pu_controls, preview_only=self._active_tab == 1)
+        worker = CaptureWorker(
+            source, settings, preview_only=self._active_tab == 1,
+            usb_resolution=(self.usb_resolution_combo.currentData()
+                            if self._active_tab == 0 and source.kind == 'usb' else None),
+        )
         self.marker_panel.source_kind = source.kind
         self.marker_panel.source_identity = (source.device_unique_id if source.kind == 'usb' else source.label)
         worker.camera_opened.connect(self._handle_camera_opened)
@@ -528,6 +679,7 @@ class MainWindow(QMainWindow):
             self.worker.set_frame_capture(capture)
         elif capture is not None:
             capture.finish(error='视频源未连接；无法采集。')
+        self._update_controls()
 
     def _selected_source(self) -> VideoSource:
         if self._is_rtsp_source():
@@ -541,6 +693,7 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _close_camera(self) -> None:
+        self.usb_pu_apply_timer.stop()
         if self._active_tab == 2:
             self.dac_panel.close_connection()
             self._update_controls()
@@ -563,12 +716,16 @@ class MainWindow(QMainWindow):
     ) -> None:
         if self.sender() is not None and self.sender() is not self.worker:
             return
-        self.resolution = (width, height)
         self.source_fps = max(0.0, source_fps)
-        fps_text = f"，{self.source_fps:.2f} FPS" if self.source_fps > 0 else ""
-        self.device_status_label.setText(f"已连接（{width} × {height}{fps_text}）")
+        self._show_camera_resolution(width, height)
         self.statusBar().showMessage("视频源已打开")
         self._update_controls()
+
+    def _show_camera_resolution(self, width: int, height: int) -> None:
+        self.resolution = (width, height)
+        fps_text = f"，{self.source_fps:.2f} FPS" if self.source_fps > 0 else ""
+        self.device_status_label.setText(f"已连接（{width} × {height}{fps_text}）")
+        self._update_usb_resolution_status()
 
     @Slot(object)
     def _handle_decode_info(self, info: object) -> None:
@@ -579,28 +736,28 @@ class MainWindow(QMainWindow):
 
     def _set_usb_pu_spin_value(self, key: str, value: float) -> None:
         spin = self.usb_pu_control_spins.get(key)
-        if spin is None:
+        if spin is None or not spin.isEnabled():
             return
-        if value < spin.minimum():
-            spin.setMinimum(value)
-        if value > spin.maximum():
-            spin.setMaximum(value)
+        # Readback must not widen the range reported by the device.
+        if not spin.minimum() <= value <= spin.maximum():
+            self.usb_pu_status_label.setText(f"{key} 回读值超出设备报告范围，请重新打开设备。")
+            return
         blocked = spin.blockSignals(True)
         spin.setValue(value)
         spin.blockSignals(blocked)
 
     def _reset_usb_pu_capabilities(self) -> None:
-        self.usb_pu_status_label.clear()
+        self.usb_pu_status_label.setText("尚未读取设备 PU 范围，参数输入已禁用。")
         self._updating_usb_pu_controls = True
         try:
-            for key, _, minimum, maximum, step, decimals in USB_PU_CONTROL_UI_SPECS:
+            for key, _ in USB_PU_CONTROL_UI_SPECS:
                 spin = self.usb_pu_control_spins[key]
-                value = spin.value()
-                spin.setEnabled(True)
-                self.usb_pu_control_checks[key].setEnabled(True)
-                spin.setDecimals(decimals)
-                spin.setRange(min(minimum, value), max(maximum, value))
-                spin.setSingleStep(step)
+                spin.setEnabled(False)
+                self.usb_pu_control_checks[key].setEnabled(False)
+                spin.setDecimals(0)
+                spin.setRange(0, 0)
+                spin.setSingleStep(1)
+                spin.setToolTip("未获得设备范围")
         finally:
             self._updating_usb_pu_controls = False
 
@@ -622,19 +779,26 @@ class MainWindow(QMainWindow):
             for key, spin in self.usb_pu_control_spins.items():
                 control = ranges.get(key)
                 check = self.usb_pu_control_checks[key]
-                spin.setEnabled(control is not None)
-                check.setEnabled(control is not None)
-                if control is None:
+                available = (control is not None and control.minimum is not None
+                             and control.maximum is not None
+                             and control.minimum <= control.maximum
+                             and control.step is not None and control.step > 0)
+                spin.setEnabled(available)
+                check.setEnabled(available)
+                if not available:
                     # A missing tool/device must not erase saved application flags.
                     if ranges:
                         check.setChecked(False)
                     continue
                 spin.setDecimals(0)
-                spin.setRange(
-                    control.minimum if control.minimum is not None else -2147483648,
-                    control.maximum if control.maximum is not None else 2147483647,
-                )
-                spin.setSingleStep(max(1, control.step or 1))
+                spin.setRange(control.minimum, control.maximum)
+                spin.setSingleStep(control.step)
+                spin.setToolTip(f"设备范围：{control.minimum}–{control.maximum}；步长：{control.step}")
+            self.usb_pu_status_label.setText(
+                "已读取设备 PU 范围；未报告有效范围的项已禁用。"
+                if any(spin.isEnabled() for spin in self.usb_pu_control_spins.values())
+                else "未获得设备 PU 范围，参数输入已禁用。"
+            )
         finally:
             self._updating_usb_pu_controls = False
 
@@ -680,7 +844,7 @@ class MainWindow(QMainWindow):
     def _current_usb_pu_controls(self) -> UsbPuControlSettings:
         values: dict[str, float] = {}
         for key, check in self.usb_pu_control_checks.items():
-            if check.isChecked():
+            if check.isEnabled() and check.isChecked():
                 values[key] = self.usb_pu_control_spins[key].value()
         return UsbPuControlSettings.from_dict(values)
 
@@ -718,8 +882,13 @@ class MainWindow(QMainWindow):
             return
         self.config.usb_pu_controls = settings
         if self._has_running_usb_camera():
-            self.usb_pu_apply_timer.start()
-            self.statusBar().showMessage("USB PU 参数将在停止调整后应用")
+            if settings.active_values():
+                self.usb_pu_apply_timer.start()
+                self.statusBar().showMessage("USB PU 参数将在停止调整后应用")
+            else:
+                self.usb_pu_apply_timer.stop()
+                if self.worker is not None:
+                    self.worker.update_usb_pu_controls(settings)
 
     def _has_running_usb_camera(self) -> bool:
         return (
@@ -764,14 +933,12 @@ class MainWindow(QMainWindow):
         return QPixmap.fromImage(image)
 
     @Slot(object, object, int, float, object)
-    @Slot(object, object, int, float, object)
     def _handle_frame(
         self,
         plain_frame: object,
         annotated_frame: object,
         spot_count: int,
         fps: float,
-        spot_coordinates: tuple[tuple[float, float], ...] = (),
         spot_coordinates: tuple[tuple[float, float], ...] = (),
     ) -> None:
         plain_array = self._as_rgb_frame(plain_frame)
@@ -789,27 +956,6 @@ class MainWindow(QMainWindow):
         if math.isfinite(fps) and fps > 0:
             self._fps_samples.append(fps)
             del self._fps_samples[:-30]
-
-        if self.session is not None:
-            try:
-                frame_to_save = (
-                    annotated_array
-                    if self.show_marker_boxes_check.isChecked()
-                    else plain_array
-                )
-                record = self.session.append(
-                    spot_count,
-                    frame_to_save,
-                    spot_coordinates=(
-                        spot_coordinates
-                        if self.export_spot_coordinates_check.isChecked()
-                        else ()
-                    ),
-                )
-            except (OSError, RuntimeError, ValueError) as error:
-                self._recording_error(str(error))
-                return
-            self.frame_label.setText(str(record.frame_index))
 
     @Slot(str)
     def _handle_camera_error(self, message: str) -> None:
@@ -829,6 +975,8 @@ class MainWindow(QMainWindow):
         self._reset_camera_state()
 
     def _reset_camera_state(self) -> None:
+        self.usb_pu_apply_timer.stop()
+        self._reset_usb_pu_capabilities()
         worker = self.worker
         self.worker = None
         if worker is not None:
@@ -871,6 +1019,7 @@ class MainWindow(QMainWindow):
                 settings,
                 source_fps=source_fps,
                 export_spot_coordinates=self.export_spot_coordinates_check.isChecked(),
+                record_video=True,
             )
         except (OSError, ValueError) as error:
             QMessageBox.critical(self, "无法开始记录", str(error))
@@ -956,7 +1105,6 @@ class MainWindow(QMainWindow):
             settings,
             show_marker_boxes=self.show_marker_boxes_check.isChecked(),
             export_spot_coordinates=self.export_spot_coordinates_check.isChecked(),
-            export_spot_coordinates=self.export_spot_coordinates_check.isChecked(),
         )
         worker.finished.connect(self._handle_analysis_finished)
         self.analysis_worker = worker
@@ -1002,7 +1150,6 @@ class MainWindow(QMainWindow):
             progress.detection.annotated_frame,
             progress.detection.spot_count,
             progress.processing_fps,
-            progress.detection.spot_coordinates,
             progress.detection.spot_coordinates,
         )
 
@@ -1137,9 +1284,6 @@ class MainWindow(QMainWindow):
             self.config.export_spot_coordinates = (
                 self.export_spot_coordinates_check.isChecked()
             )
-            self.config.export_spot_coordinates = (
-                self.export_spot_coordinates_check.isChecked()
-            )
             self.config.save()
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "参数保存失败", str(error))
@@ -1186,6 +1330,9 @@ class MainWindow(QMainWindow):
             spin.blockSignals(blocked)
 
     def _update_controls(self) -> None:
+        editable_resolution = self._can_change_usb_resolution() and not self._usb_resolution_error
+        self.usb_resolution_combo.setEnabled(editable_resolution and self.usb_resolution_combo.count() > 1)
+        self._update_usb_resolution_status()
         dac = self._active_tab == 2
         self.usb_scroll.setVisible(not dac)
         if dac:
@@ -1207,7 +1354,12 @@ class MainWindow(QMainWindow):
         camera_running = self.worker is not None and self.worker.isRunning()
         analyzing = self.analysis_worker is not None
         recording = self.session is not None or analyzing
-        source_busy = self.worker is not None or analyzing or self.recorder is not None
+        source_busy = (
+            self.worker is not None
+            or analyzing
+            or self.recorder is not None
+            or self.marker_panel.frame_capture is not None
+        )
         is_rtsp = self._is_rtsp_source()
         has_source = (
             bool(self.rtsp_url_edit.text().strip())
@@ -1241,7 +1393,6 @@ class MainWindow(QMainWindow):
         for spin in self._setting_spins():
             spin.setEnabled(not recording)
         self.export_spot_coordinates_check.setEnabled(not recording)
-        self.export_spot_coordinates_check.setEnabled(not recording)
 
     def _tab_changed(self, index: int) -> None:
         if index == self._active_tab:
@@ -1251,7 +1402,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, '标定进行中', '请先完成或取消标定，等待输入恢复后切换。')
         elif previous == 2 and not self.dac_panel.confirm_discard():
             pass
-        elif self.session is not None or self.analysis_worker is not None:
+        elif self.session is not None or self.recorder is not None or self.analysis_worker is not None:
             QMessageBox.information(self, "任务进行中", "请先停止记录或视频分析，再切换功能。")
         elif previous == 1 and not self.marker_panel.confirm_discard():
             pass
@@ -1262,6 +1413,14 @@ class MainWindow(QMainWindow):
                 self._active_tab = index
                 if previous == 2:
                     self.decode_status_label.setText('解码状态：未知（未连接）')
+                if index != 2 and self._video_devices_stale:
+                    try:
+                        self._cached_video_devices = probe_video_devices()
+                        self._video_devices_stale = False
+                    except OSError as error:
+                        self.statusBar().showMessage(
+                            f'设备枚举失败，未更新列表；现有列表可能已过期，请重试。原因：{error}'
+                        )
                 if index == 2 or previous == 2:
                     self._populate_cached_devices()
                 self._update_controls()
@@ -1280,7 +1439,9 @@ class MainWindow(QMainWindow):
         packet = self.worker.take_latest()
         if packet is None:
             return
-        self.resolution = (packet.plain_frame.shape[1], packet.plain_frame.shape[0])
+        actual_resolution = (packet.plain_frame.shape[1], packet.plain_frame.shape[0])
+        if actual_resolution != self.resolution:
+            self._show_camera_resolution(*actual_resolution)
         if self._active_tab == 1:
             self.marker_panel.set_preview(packet.plain_frame)
         elif packet.detection is not None:
@@ -1310,18 +1471,71 @@ class MainWindow(QMainWindow):
         )
         self.video_label.setPixmap(scaled)
 
+    def _register_windows_device_notification(self) -> None:
+        if sys.platform != "win32" or self._device_notification_handle is not None:
+            return
+        hwnd = int(self.winId())
+        if not hwnd:
+            return
+        user32 = ctypes.WinDLL("user32")
+        user32.RegisterDeviceNotificationW.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        user32.RegisterDeviceNotificationW.restype = wintypes.HANDLE
+        flt = _DEV_BROADCAST_DEVICEINTERFACE_W(
+            dbcc_size=ctypes.sizeof(_DEV_BROADCAST_DEVICEINTERFACE_W),
+            dbcc_devicetype=5,  # DBT_DEVTYP_DEVICEINTERFACE
+        )
+        handle = user32.RegisterDeviceNotificationW(
+            wintypes.HANDLE(hwnd),
+            ctypes.byref(flt),
+            0x00000004,  # DEVICE_NOTIFY_ALL_INTERFACE_CLASSES
+        )
+        self._device_notification_handle = handle or None
+
+    def _unregister_windows_device_notification(self) -> None:
+        if sys.platform != "win32" or self._device_notification_handle is None:
+            return
+        user32 = ctypes.WinDLL("user32")
+        user32.UnregisterDeviceNotification.argtypes = [wintypes.HANDLE]
+        user32.UnregisterDeviceNotification.restype = wintypes.BOOL
+        user32.UnregisterDeviceNotification(wintypes.HANDLE(self._device_notification_handle))
+        self._device_notification_handle = None
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self._register_windows_device_notification()
+
+    def nativeEvent(self, event_type, message):
+        if sys.platform == "win32" and bytes(event_type) in (
+            b"windows_generic_MSG",
+            b"windows_dispatcher_MSG",
+        ):
+            try:
+                address = int(message)
+            except (TypeError, ValueError):
+                address = 0
+            if address:
+                msg = wintypes.MSG.from_address(address)
+                if msg.message == 0x0219 and msg.wParam in (0x0007, 0x8000, 0x8004):
+                    self._schedule_device_hotplug_refresh()
+        return super().nativeEvent(event_type, message)
+
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
         self._render_latest_frame()
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self.device_hotplug_timer.stop()
         if not self.dac_panel.confirm_close():
             event.ignore()
             return
-        self.dac_panel.close_connection()
         if not self.marker_panel.confirm_discard():
             event.ignore()
             return
+        self.dac_panel.close_connection()
         if self.analysis_worker is not None:
             self.analysis_worker.stop()
             if not self.analysis_worker.wait(3000):
@@ -1351,4 +1565,6 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 QMessageBox.warning(self, "无法退出", "相机仍在关闭，请稍后重试。")
                 return
+        self._unregister_windows_device_notification()
+        self._hotplug_followups.clear()
         event.accept()

@@ -146,15 +146,10 @@ class MacOsUvcControls:
             def field(label: str) -> int | None:
                 match = re.search(rf"^\s*{label}:\s*(-?\d+)\s*$", block[1], re.MULTILINE)
                 return int(match[1]) if match else None
-            # These PU selectors are 16-bit scalars. Retain safe wire bounds
-            # even when firmware omits GET_MIN/GET_MAX metadata.
-            signed = key in {"brightness", "hue"}
-            minimum, maximum = field("minimum"), field("maximum")
-            self.ranges[key] = ControlRange(
-                minimum if minimum is not None else (-32768 if signed else 0),
-                maximum if maximum is not None else (32767 if signed else 65535),
-                field("step-size"),
-            )
+            minimum, maximum, step = field("minimum"), field("maximum"), field("step-size")
+            if (minimum is not None and maximum is not None and minimum <= maximum
+                    and step is not None and step > 0):
+                self.ranges[key] = ControlRange(minimum, maximum, step)
         if not self.ranges:
             raise UvcControlError("该设备未报告应用支持的 UVC PU 控制项。")
 

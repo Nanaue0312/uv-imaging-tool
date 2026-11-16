@@ -8,6 +8,62 @@ from __future__ import annotations
 import ctypes
 import uuid
 
+from noise_detect.camera.macos_uvc import ControlRange
+
+
+# VideoProcAmpProperty values from strmif.h (not OpenCV property IDs).
+_PU_PROPERTIES = {
+    "brightness": 0, "contrast": 1, "hue": 2, "saturation": 3,
+    "sharpness": 4, "gamma": 5, "white_balance_temperature": 7,
+    "backlight_compensation": 8, "gain": 9,
+}
+_BASE_FILTER = "56a86895-0ad4-11ce-b03a-0020af0ba770"
+_VIDEO_PROC_AMP = "c6e13360-30ac-11d0-a18c-00a0c9118956"
+
+
+def read_pu_control_ranges(device_path: str | None) -> dict[str, ControlRange]:
+    """Read IAMVideoProcAmp.GetRange from the selected device, without writes."""
+    if not device_path:
+        raise OSError("设备缺少唯一标识，无法读取 USB PU 范围。")
+
+    def read(moniker, index, oleaut32):
+        _, path = _read_device(moniker, index, oleaut32)
+        if path is None or path.casefold() != device_path.casefold():
+            return None
+        return _read_pu_ranges(moniker)
+
+    matches = [ranges for ranges in _enumerate_video_devices(read) if ranges is not None]
+    if len(matches) != 1:
+        raise OSError("无法通过设备标识唯一匹配 USB PU 范围，请刷新设备。")
+    return matches[0]
+
+
+def _read_pu_ranges(moniker) -> dict[str, ControlRange]:
+    camera = ctypes.c_void_p()
+    controls = ctypes.c_void_p()
+    try:
+        _check(_method(moniker, 8, _HRESULT, ctypes.c_void_p, ctypes.c_void_p,
+                       ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p))(
+            moniker, None, None, ctypes.byref(_GUID(_BASE_FILTER)), ctypes.byref(camera)))
+        _check(_method(camera, 0, _HRESULT, ctypes.POINTER(_GUID),
+                       ctypes.POINTER(ctypes.c_void_p))(
+            camera, ctypes.byref(_GUID(_VIDEO_PROC_AMP)), ctypes.byref(controls)))
+        ranges = {}
+        get_range = _method(controls, 3, _HRESULT, ctypes.c_int32,
+                            *([ctypes.POINTER(ctypes.c_int32)] * 5))
+        for key, property_id in _PU_PROPERTIES.items():
+            minimum, maximum, step, default, flags = [ctypes.c_int32() for _ in range(5)]
+            result = get_range(controls, property_id, ctypes.byref(minimum),
+                               ctypes.byref(maximum), ctypes.byref(step),
+                               ctypes.byref(default), ctypes.byref(flags))
+            # Skip unsupported/invalid/auto-only controls, not invented bounds.
+            if result >= 0 and flags.value & 2 and minimum.value <= maximum.value and step.value > 0:
+                ranges[key] = ControlRange(minimum.value, maximum.value, step.value)
+        return ranges
+    finally:
+        _release(controls)
+        _release(camera)
+
 
 class _GUID(ctypes.Structure):
     _fields_ = [("data", ctypes.c_ubyte * 16)]
@@ -88,6 +144,11 @@ def enumerate_video_devices() -> list[tuple[str, str | None]]:
     Raise OSError if COM enumeration fails, distinct from an empty inventory.
     Duplicate names and unreadable metadata slots are kept.
     """
+    return _enumerate_video_devices(_read_device)
+
+
+def _enumerate_video_devices(reader):
+    """Visit monikers inside their owning COM apartment; never retain pointers."""
     oleaut32 = ctypes.WinDLL("oleaut32")
     oleaut32.VariantClear.argtypes = [ctypes.POINTER(_VARIANT)]
     oleaut32.VariantClear.restype = _HRESULT
@@ -103,6 +164,9 @@ def enumerate_video_devices() -> list[tuple[str, str | None]]:
                                       ctypes.c_uint32, ctypes.POINTER(_GUID),
                                       ctypes.POINTER(ctypes.c_void_p)]
     ole32.CoCreateInstance.restype = _HRESULT
+    if hasattr(ole32, "CoFreeUnusedLibrariesEx"):
+        ole32.CoFreeUnusedLibrariesEx.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        ole32.CoFreeUnusedLibrariesEx.restype = None
     initialized = ole32.CoInitializeEx(None, 0)
     if initialized != -2147417850:  # RPC_E_CHANGED_MODE: use the existing apartment.
         _check(initialized)
@@ -129,12 +193,14 @@ def enumerate_video_devices() -> list[tuple[str, str | None]]:
                 _check(result)
                 if result == 1:
                     break
-                devices.append(_read_device(moniker, len(devices), oleaut32))
+                devices.append(reader(moniker, len(devices), oleaut32))
             finally:
                 _release(moniker)
         return devices
     finally:
         _release(enumerator)
         _release(system)
+        if hasattr(ole32, "CoFreeUnusedLibrariesEx"):
+            ole32.CoFreeUnusedLibrariesEx(0, 0)
         if initialized >= 0:
             ole32.CoUninitialize()

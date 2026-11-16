@@ -100,6 +100,87 @@ def test_property_bstr_is_copied_before_variant_clear(monkeypatch):
     oleaut.VariantClear.assert_called_once()
 
 
+def test_pu_query_matches_identity_not_name_or_order(monkeypatch):
+    from noise_detect.camera.macos_uvc import ControlRange
+
+    ole32, release, _ = _fake_com(monkeypatch)
+    ranges = {"saturation": ControlRange(0, 4095, 1)}
+    read = Mock(return_value=ranges)
+    monkeypatch.setattr(devices, '_read_pu_ranges', read)
+    assert devices.read_pu_control_ranges('PATH-1') == ranges
+    assert read.call_args.args[0].value == 31
+    assert read.call_count == 1
+    ole32.CoUninitialize.assert_called_once()
+
+
+@pytest.mark.parametrize('path', [None, 'missing'])
+def test_pu_query_does_not_guess_device(monkeypatch, path):
+    _fake_com(monkeypatch)
+    read = Mock()
+    monkeypatch.setattr(devices, '_read_pu_ranges', read)
+    with pytest.raises(OSError):
+        devices.read_pu_control_ranges(path)
+    read.assert_not_called()
+
+
+def test_pu_query_rejects_duplicate_identity(monkeypatch):
+    _fake_com(monkeypatch)
+    monkeypatch.setattr(devices, '_read_device', lambda *_: ('Same', 'duplicate'))
+    monkeypatch.setattr(devices, '_read_pu_ranges', lambda *_: {})
+    with pytest.raises(OSError, match='唯一'):
+        devices.read_pu_control_ranges('duplicate')
+
+
+@pytest.mark.parametrize('query_failure', [False, True])
+def test_native_pu_getrange_reads_driver_values_and_releases(monkeypatch, query_failure):
+    from noise_detect.camera.macos_uvc import ControlRange
+
+    calls = []
+    release = Mock()
+    monkeypatch.setattr(devices, '_release', lambda pointer: release(pointer.value) if pointer else None)
+
+    def bind(_self, _context, _left, _iid, output):
+        _set_pointer(output, 40)
+        return 0
+
+    def query(_self, _iid, output):
+        if query_failure:
+            return -1
+        _set_pointer(output, 50)
+        return 0
+
+    def get_range(_self, property_id, *outputs):
+        calls.append(property_id)
+        values = {0: (-128, 127, 1, 0, 2), 3: (0, 4095, 1, 100, 3),
+                  4: (0, 10, 0, 0, 2), 5: (0, 10, 1, 0, 1)}.get(property_id)
+        if values is None:
+            return -1
+        for output, value in zip(outputs, values):
+            ctypes.cast(output, ctypes.POINTER(ctypes.c_int32))[0] = value
+        return 0
+
+    def method(pointer, slot, *_signature):
+        return {(30, 8): bind, (40, 0): query, (50, 3): get_range}[(pointer.value, slot)]
+
+    monkeypatch.setattr(devices, '_method', method)
+    if query_failure:
+        with pytest.raises(OSError):
+            devices._read_pu_ranges(ctypes.c_void_p(30))
+    else:
+        assert devices._read_pu_ranges(ctypes.c_void_p(30)) == {
+            'brightness': ControlRange(-128, 127, 1), 'saturation': ControlRange(0, 4095, 1),
+        }
+        assert calls == list(devices._PU_PROPERTIES.values())
+    assert [call.args[0] for call in release.call_args_list] == ([40] if query_failure else [50, 40])
+
+
 def test_variant_layout_matches_windows_abi():
     assert ctypes.sizeof(devices._GUID) == 16
     assert ctypes.sizeof(devices._VARIANT) == (24 if ctypes.sizeof(ctypes.c_void_p) == 8 else 16)
+
+
+def test_enumerator_frees_unused_com_libraries_in_existing_apartment(monkeypatch):
+    ole32, _, _ = _fake_com(monkeypatch, initialized=-2147417850)
+    assert len(devices.enumerate_video_devices()) == 2
+    ole32.CoFreeUnusedLibrariesEx.assert_called_once_with(0, 0)
+    ole32.CoUninitialize.assert_not_called()

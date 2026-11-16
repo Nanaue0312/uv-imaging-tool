@@ -204,8 +204,8 @@ class MarkerPanel(QWidget):
         if capture is None:
             return
         self.capture_timer.stop()
-        self.capture_changed.emit(None)
         self.frame_capture = None
+        self.capture_changed.emit(None)
         self.stop_capture_button.setEnabled(False)
         self.duration_spin.setEnabled(True)
         self.load_button.setEnabled(True)
