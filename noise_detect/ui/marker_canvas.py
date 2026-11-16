@@ -25,6 +25,8 @@ class MarkerCanvas(QGraphicsView):
         self.project: MarkerProject | None = None
         self.mark_type = 1
         self.mode = 'point'
+        self.brush_radius = 3
+        self._brush_pixels: set[tuple[int, int]] = set()
         self.marks_visible = True
         self._hover: tuple[int, int] | None = None
         self._stroke: list[tuple[int, int]] = []
@@ -33,6 +35,7 @@ class MarkerCanvas(QGraphicsView):
     def set_project(self, project: MarkerProject) -> None:
         self.project = project
         self._stroke.clear()
+        self._brush_pixels.clear()
         self._hover = None
         self.scene().clear()
         image = QImage(project.frame.data, WIDTH, HEIGHT, WIDTH * 3, QImage.Format.Format_RGB888)
@@ -56,6 +59,16 @@ class MarkerCanvas(QGraphicsView):
         self.viewport().update()
         self.changed.emit()
 
+    def _extend_stroke(self, point: tuple[int, int]) -> None:
+        points = line_pixels(self._stroke[-1], point)[1:] if self._stroke else [point]
+        self._stroke.extend(points)
+        if self.mode == 'brush':
+            radius = self.brush_radius
+            for cx, cy in points:
+                for y in range(max(0, cy - radius), min(HEIGHT, cy + radius + 1)):
+                    span = math.isqrt(radius * radius - (y - cy) ** 2)
+                    self._brush_pixels.update((x, y) for x in range(max(0, cx - span), min(WIDTH, cx + span + 1)))
+
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.MiddleButton or self.mode == 'pan':
             self._pan = event.position().toPoint()
@@ -68,8 +81,11 @@ class MarkerCanvas(QGraphicsView):
         if self.mode == 'delete' or event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
             self.project.document.delete(point)
             self.refresh_marks()
-        elif self.mode == 'line':
-            self._stroke = [point]
+        elif self.mode in ('line', 'brush'):
+            self._stroke.clear()
+            self._brush_pixels.clear()
+            self._extend_stroke(point)
+            self.viewport().update()
         else:
             self.project.document.mark([point], self.mark_type)
             self.refresh_marks()
@@ -90,7 +106,7 @@ class MarkerCanvas(QGraphicsView):
             value = self.project.frame[y, x].tolist()
             self.hovered.emit(f'x={x}  y={y}  RGB={value}')
             if self._stroke:
-                self._stroke.extend(line_pixels(self._stroke[-1], point)[1:])
+                self._extend_stroke(point)
         else:
             self.hovered.emit('图像范围外')
         self.viewport().update()
@@ -99,12 +115,13 @@ class MarkerCanvas(QGraphicsView):
     def mouseReleaseEvent(self, event):
         if self._pan is not None:
             self._pan = None
-        if self._stroke and self.project is not None:
+        if event.button() == Qt.MouseButton.LeftButton and self._stroke and self.project is not None:
             point = self.pixel_at(event.position().toPoint())
             if point is not None:
-                self._stroke.extend(line_pixels(self._stroke[-1], point)[1:])
-            self.project.document.mark(self._stroke, self.mark_type)
+                self._extend_stroke(point)
+            self.project.document.mark(self._brush_pixels if self.mode == 'brush' else self._stroke, self.mark_type)
             self._stroke.clear()
+            self._brush_pixels.clear()
             self.refresh_marks()
         super().mouseReleaseEvent(event)
 
@@ -132,7 +149,7 @@ class MarkerCanvas(QGraphicsView):
                 painter.drawLine(QPointF(visible.left(), y), QPointF(visible.right(), y))
         if self.marks_visible:
             marks = self.project.document.marks
-            marks.update(dict.fromkeys(self._stroke, self.mark_type))
+            marks.update(dict.fromkeys(self._brush_pixels if self.mode == 'brush' else self._stroke, self.mark_type))
             for (x, y), kind in marks.items():
                 if not visible.contains(QPointF(x + 0.5, y + 0.5)):
                     continue
@@ -145,6 +162,13 @@ class MarkerCanvas(QGraphicsView):
                     radius = 3 / max(scale, 0.05)
                     painter.drawLine(QPointF(x + 0.5 - radius, y + 0.5), QPointF(x + 0.5 + radius, y + 0.5))
                     painter.drawLine(QPointF(x + 0.5, y + 0.5 - radius), QPointF(x + 0.5, y + 0.5 + radius))
+        if self._hover is not None and self.mode == 'brush':
+            x, y = self._hover
+            pen = QPen(QColor('yellow'))
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            radius = self.brush_radius + 0.5
+            painter.drawEllipse(QPointF(x + 0.5, y + 0.5), radius, radius)
         if self._hover is not None and self.mode == 'delete':
             x, y = self._hover
             pen = QPen(QColor('yellow'), 2)

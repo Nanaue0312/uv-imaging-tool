@@ -354,6 +354,7 @@ class MainWindow(QMainWindow):
         self.tabs.currentChanged.connect(self._tab_changed)
         self.marker_panel.frozen.connect(self._close_camera)
         self.marker_panel.recapture_requested.connect(self._open_camera)
+        self.marker_panel.capture_changed.connect(self._set_marker_capture)
         self.source_combo.currentIndexChanged.connect(self._source_changed)
         self.rtsp_url_edit.textChanged.connect(self._update_controls)
         self.device_combo.currentIndexChanged.connect(self._update_controls)
@@ -513,6 +514,12 @@ class MainWindow(QMainWindow):
         )
         self.statusBar().showMessage(status_message)
         self._update_controls()
+
+    def _set_marker_capture(self, capture) -> None:
+        if self.worker is not None:
+            self.worker.set_frame_capture(capture)
+        elif capture is not None:
+            capture.finish(error='视频源未连接；无法采集。')
 
     def _selected_source(self) -> VideoSource:
         if self._is_rtsp_source():

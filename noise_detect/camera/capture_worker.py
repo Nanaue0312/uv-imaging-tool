@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from noise_detect.recording.background import BackgroundRecorder
+    from noise_detect.defects.frame_capture import FrameCapture
 from urllib.parse import urlparse
 
 import cv2  # type: ignore[import-not-found]
@@ -145,6 +146,7 @@ class CaptureWorker(QThread):
         self._recorder_lock = threading.Lock()
         self._recorder: BackgroundRecorder | None = None
         self._record_annotations = True
+        self._frame_capture: FrameCapture | None = None
         self._settings = settings
         self._settings_lock = threading.Lock()
         self._usb_pu_controls_lock = threading.Lock()
@@ -177,6 +179,10 @@ class CaptureWorker(QThread):
             self._recorder = recorder
             self._record_annotations = annotated
 
+    def set_frame_capture(self, capture: FrameCapture | None) -> None:
+        with self._recorder_lock:
+            self._frame_capture = capture
+
     def take_latest(self) -> FramePacket | None:
         """Consume a single bounded preview slot, never an unbounded Qt queue."""
         with self._latest_lock:
@@ -187,6 +193,8 @@ class CaptureWorker(QThread):
         with self._recorder_lock:
             if self._recorder is not None:
                 self._recorder.finish(error=message)
+            if self._frame_capture is not None:
+                self._frame_capture.finish(error=message)
         self.camera_error.emit(message)
 
     def run(self) -> None:
@@ -263,6 +271,8 @@ class CaptureWorker(QThread):
                 plain.setflags(write=False)
                 packet = FramePacket(sequence, now, plain, fps, result)
                 with self._recorder_lock:
+                    if self._frame_capture is not None:
+                        self._frame_capture.submit(packet)
                     if self._recorder is not None:
                         self._recorder.submit(packet, annotated=self._record_annotations)
                 with self._latest_lock:
@@ -270,6 +280,9 @@ class CaptureWorker(QThread):
         except (OSError, ValueError, RuntimeError, cv2.error):
             self._report_error('视频源读取失败；已停止采集。')
         finally:
+            with self._recorder_lock:
+                if self._frame_capture is not None:
+                    self._frame_capture.finish(error='视频源已关闭；采集可能不完整。')
             if capture is not None:
                 capture.release()
 
