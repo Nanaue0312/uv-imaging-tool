@@ -3,7 +3,6 @@ from __future__ import annotations
 import csv
 import json
 import math
-import math
 from pathlib import Path
 from typing import Any
 
@@ -20,23 +19,6 @@ def _find_recording_csv(output_directory: Path) -> Path:
     if not candidates:
         raise FileNotFoundError(f"记录目录中找不到带帧率的 CSV：{output_directory}")
     raise ValueError("记录目录中存在多个结果 CSV，请直接选择需要加载的 CSV 文件。")
-
-
-def _parse_spot_coordinates(raw_value: str | None) -> tuple[tuple[float, float], ...]:
-    if not raw_value:
-        return ()
-    value = json.loads(raw_value)
-    if not isinstance(value, list):
-        raise ValueError("光斑坐标必须是数组。")
-    coordinates: list[tuple[float, float]] = []
-    for coordinate in value:
-        if not isinstance(coordinate, list) or len(coordinate) != 2:
-            raise ValueError("每个光斑坐标必须是包含 x 和 y 的数组。")
-        x, y = float(coordinate[0]), float(coordinate[1])
-        if not math.isfinite(x) or not math.isfinite(y):
-            raise ValueError("光斑坐标必须是有限数字。")
-        coordinates.append((x, y))
-    return tuple(coordinates)
 
 
 def _parse_spot_coordinates(raw_value: str | None) -> tuple[tuple[float, float], ...]:
