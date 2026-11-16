@@ -7,7 +7,6 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Sequence, TextIO
-from typing import Sequence, TextIO
 
 import cv2  # type: ignore[import-not-found]
 import numpy as np  # type: ignore[import-not-found]
@@ -21,6 +20,7 @@ from noise_detect.models import (
 from noise_detect.recording.file_naming import (  # type: ignore[import-not-found]
     build_csv_filename,
 )
+from noise_detect.recording.performance import RecordingPerformance, recording_stage
 from noise_detect.recording.metrics import (  # type: ignore[import-not-found]
     calculate_metrics,
 )
@@ -41,6 +41,7 @@ class RecordingSession:
         *,
         source_fps: float = 0.0,
         export_spot_coordinates: bool = False,
+        record_video: bool = False,
     ) -> None:
         settings.validate()
         now = datetime.now()
@@ -53,7 +54,7 @@ class RecordingSession:
         self.frames_directory.mkdir()
         self.session_path = self.output_directory / "session.json"
         self.settings = settings
-        self.export_spot_coordinates = export_spot_coordinates
+        self.performance = RecordingPerformance()
         self.export_spot_coordinates = export_spot_coordinates
         self.started_at = now
         self.started_monotonic = time.monotonic()
@@ -83,6 +84,7 @@ class RecordingSession:
     def elapsed_seconds(self) -> float:
         return max(0.0, time.monotonic() - self.started_monotonic)
 
+    @recording_stage('append_total')
     def append(
         self,
         spot_count: int,
@@ -92,6 +94,7 @@ class RecordingSession:
         spot_coordinates: Sequence[Sequence[float]] | None = None,
         device_stream_id: int | None = None,
         device_frame_seq: int | None = None,
+        device_marker_checked: bool = False,
     ) -> FrameRecord:
         if self._closed:
             raise RuntimeError("记录会话已经结束。")
@@ -103,30 +106,28 @@ class RecordingSession:
         frame_index = len(self.records) + 1
         relative_image_path = Path("frames") / f"frame_{frame_index:06d}.jpg"
         image_path = self.output_directory / relative_image_path
-        frame_array = np.asarray(frame, dtype=np.uint8)
-        if frame_array.ndim != 3 or frame_array.shape[2] != 3:
-            raise ValueError("保存的检测帧必须是 RGB 三通道图像。")
-        marker = decode_frame_marker(frame_array)
-        if device_stream_id is None and marker is not None:
-            device_stream_id = marker.stream_id
-        if device_frame_seq is None and marker is not None:
-            device_frame_seq = marker.frame_seq
-        if device_stream_id is not None and not 1 <= device_stream_id <= 0xFFFFFFFFFFFFFFFF:
-            raise ValueError("设备流编号必须在 1 到 0xffffffffffffffff 之间。")
-        if device_frame_seq is not None and not 1 <= device_frame_seq <= 0xFFFFFFFF:
-            raise ValueError("设备帧编号必须在 1 到 0xffffffff 之间。")
-        # OpenCV writes BGR images; the detector/UI frame is RGB.
-        bgr_frame = cv2.cvtColor(frame_array, cv2.COLOR_RGB2BGR)
-        if not cv2.imwrite(str(image_path), bgr_frame):
-            raise OSError(f"无法保存检测帧：{image_path}")
+        with self.performance.measure('prepare'):
+            frame_array = np.asarray(frame, dtype=np.uint8)
+            if frame_array.ndim != 3 or frame_array.shape[2] != 3:
+                raise ValueError("保存的检测帧必须是 RGB 三通道图像。")
+            if not device_marker_checked and (device_stream_id is None or device_frame_seq is None):
+                marker = decode_frame_marker(frame_array)
+                if device_stream_id is None and marker is not None:
+                    device_stream_id = marker.stream_id
+                if device_frame_seq is None and marker is not None:
+                    device_frame_seq = marker.frame_seq
+            if device_stream_id is not None and not 1 <= device_stream_id <= 0xFFFFFFFFFFFFFFFF:
+                raise ValueError("设备流编号必须在 1 到 0xffffffffffffffff 之间。")
+            if device_frame_seq is not None and not 1 <= device_frame_seq <= 0xFFFFFFFF:
+                raise ValueError("设备帧编号必须在 1 到 0xffffffff 之间。")
+            # OpenCV writes BGR images; the detector/UI frame is RGB.
+            bgr_frame = cv2.cvtColor(frame_array, cv2.COLOR_RGB2BGR)
+        with self.performance.measure('jpeg_write'):
+            if not cv2.imwrite(str(image_path), bgr_frame):
+                raise OSError(f"无法保存检测帧：{image_path}")
         if self.record_video:
             self._write_video_frame(bgr_frame)
 
-        normalized_coordinates = (
-            self._normalize_spot_coordinates(spot_coordinates)
-            if self.export_spot_coordinates
-            else ()
-        )
         normalized_coordinates = (
             self._normalize_spot_coordinates(spot_coordinates)
             if self.export_spot_coordinates
@@ -142,32 +143,75 @@ class RecordingSession:
             device_stream_id=device_stream_id,
             device_frame_seq=device_frame_seq,
         )
-        self._writer.writerow(
-            [
-                record.frame_index,
-                record.timestamp,
-                f"{record.elapsed_seconds:.6f}",
-                record.spot_count,
-                record.image_path,
-                record.device_stream_id if record.device_stream_id is not None else "",
-                record.device_frame_seq if record.device_frame_seq is not None else "",
-                *(
-                    [
-                        json.dumps(
-                            record.spot_coordinates,
-                            ensure_ascii=False,
-                            separators=(",", ":"),
-                        )
-                    ]
-                    if self.export_spot_coordinates
-                    else []
-                ),
-            ]
-        )
-        self.records.append(record)
-        if record.frame_index % 30 == 0:
-            self._file.flush()
+        with self.performance.measure('csv_write'):
+            self._writer.writerow(
+                [
+                    record.frame_index,
+                    record.timestamp,
+                    f"{record.elapsed_seconds:.6f}",
+                    record.spot_count,
+                    record.image_path,
+                    record.device_stream_id if record.device_stream_id is not None else "",
+                    record.device_frame_seq if record.device_frame_seq is not None else "",
+                    *(
+                        [
+                            json.dumps(
+                                record.spot_coordinates,
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            )
+                        ]
+                        if self.export_spot_coordinates
+                        else []
+                    ),
+                ]
+            )
+            self.records.append(record)
+            if record.frame_index % 30 == 0:
+                self._file.flush()
         return record
+
+    @recording_stage('video_write')
+    def _write_video_frame(self, bgr_frame: np.ndarray) -> None:
+        height, width = bgr_frame.shape[:2]
+        if self._video_writer is None:
+            self._open_video_writer(width, height)
+        elif self._video_frame_size != (width, height):
+            # VideoWriter requires a fixed frame size; resize to keep the stream valid.
+            bgr_frame = cv2.resize(bgr_frame, self._video_frame_size)
+        assert self._video_writer is not None
+        self._video_writer.write(bgr_frame)
+
+    @recording_stage('video_open')
+    def _open_video_writer(self, width: int, height: int) -> None:
+        fps = self.source_fps if self.source_fps > 0 else 30.0
+        last_error: str | None = None
+        for codec, suffix in VIDEO_CODEC_CANDIDATES:
+            path = self.output_directory / f"{VIDEO_FILENAME_STEM}{suffix}"
+            writer = cv2.VideoWriter(
+                str(path),
+                cv2.VideoWriter_fourcc(*codec),
+                fps,
+                (width, height),
+            )
+            if writer.isOpened():
+                self._video_writer = writer
+                self._video_frame_size = (width, height)
+                self.video_path = path
+                return
+            writer.release()
+            if path.exists():
+                path.unlink()
+            last_error = f"编码器 {codec} 不可用"
+        raise OSError(f"无法创建录像文件：{last_error}")
+
+    @recording_stage('video_finalize')
+    def _release_video_writer(self) -> None:
+        if self._video_writer is not None:
+            # Releasing finalizes the container so the file is truncated to the
+            # frames written so far and is playable.
+            self._video_writer.release()
+            self._video_writer = None
 
     @staticmethod
     def _normalize_spot_coordinates(
@@ -230,8 +274,8 @@ class RecordingSession:
             "resolution": list(resolution) if resolution else None,
             "detection": self.settings.to_dict(),
             "export_spot_coordinates": self.export_spot_coordinates,
-            "export_spot_coordinates": self.export_spot_coordinates,
             "metrics": metrics.to_dict(),
+            "performance": self.performance.snapshot(),
             "files": {
                 "csv": self.csv_path.name,
                 "frames": self.frames_directory.name,

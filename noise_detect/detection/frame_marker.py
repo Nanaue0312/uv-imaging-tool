@@ -63,23 +63,31 @@ def _packet(camera_id: int, stream_id: int, frame_seq: int) -> bytes:
     return bytes(payload)
 
 
-def _as_gray(frame: NDArray[np.generic]) -> NDArray[np.float32]:
+def _validate_frame_shape(frame: NDArray[np.generic]) -> NDArray[np.generic]:
     array = np.asarray(frame)
+    if array.ndim == 2 or (array.ndim == 3 and array.shape[2] >= 3):
+        return array
+    raise ValueError(f"不支持的帧形状：{array.shape}")
+
+
+def _as_gray(frame: NDArray[np.generic]) -> NDArray[np.float32]:
+    array = _validate_frame_shape(frame)
     if array.ndim == 2:
         return array.astype(np.float32, copy=False)
-    if array.ndim == 3 and array.shape[2] >= 3:
-        # The marker is achromatic. Averaging avoids depending on BGR/RGB.
-        return array[:, :, :3].astype(np.float32, copy=False).mean(axis=2)
-    raise ValueError(f"不支持的帧形状：{array.shape}")
+    # The marker is achromatic. Averaging avoids depending on BGR/RGB.
+    return array[:, :, :3].astype(np.float32, copy=False).mean(axis=2)
 
 
 def decode_frame_marker(frame: NDArray[np.generic]) -> FrameMarker | None:
     """Decode a valid device marker, or None if identity is unavailable."""
-    gray = _as_gray(frame)
-    height, width = gray.shape
+    array = _validate_frame_shape(frame)
+    height, width = array.shape[:2]
     if width < 640 or height < 360:
         return None
     x0, y0, cell = marker_region(width, height)
+    inset = max(1, cell // 4)
+    if cell - 2 * inset <= 0:
+        return None
     marker_width = MARKER_COLS * cell
     marker_height = MARKER_ROWS * cell
     if x0 < 0 or y0 < 0 or x0 + marker_width > width or y0 + marker_height > height:
@@ -87,29 +95,18 @@ def decode_frame_marker(frame: NDArray[np.generic]) -> FrameMarker | None:
 
     # Read the central half of every module. This tolerates JPEG/H.264 edges
     # and the 1920->1280 resize while rejecting arbitrary bright corners.
-    samples = np.empty((MARKER_ROWS, MARKER_COLS), dtype=np.float32)
-    inset = max(1, cell // 4)
-    for row in range(MARKER_ROWS):
-        for col in range(MARKER_COLS):
-            top = y0 + row * cell + inset
-            bottom = y0 + (row + 1) * cell - inset
-            left = x0 + col * cell + inset
-            right = x0 + (col + 1) * cell - inset
-            if top >= bottom or left >= right:
-                return None
-            samples[row, col] = float(gray[top:bottom, left:right].mean())
+    patch = _as_gray(array[y0 : y0 + marker_height, x0 : x0 + marker_width])
+    samples = patch.reshape(MARKER_ROWS, cell, MARKER_COLS, cell)[
+        :, inset : cell - inset, :, inset : cell - inset
+    ].mean(axis=(1, 3))
 
     low = float(samples.min())
     high = float(samples.max())
     if high - low < 35.0:
         return None
     threshold = (low + high) * 0.5
-    payload = bytearray()
-    for row in range(MARKER_ROWS):
-        value = 0
-        for col in range(MARKER_COLS):
-            value = (value << 1) | int(samples[row, col] > threshold)
-        payload.extend((value >> 8, value & 0xFF))
+    bits = (samples > threshold).astype(np.uint8)
+    payload = np.packbits(bits, axis=1).tobytes()
 
     if tuple(payload[:2]) != MARKER_MAGIC or payload[2] != 1 or tuple(payload[18:20]) != MARKER_MAGIC_TAIL:
         return None
@@ -134,9 +131,8 @@ def encode_frame_marker(
     camera_id: int = 0,
 ) -> NDArray[np.generic]:
     """Draw a test marker using the device wire format."""
-    array = np.asarray(frame).copy()
-    gray = _as_gray(array)
-    height, width = gray.shape
+    array = _validate_frame_shape(frame).copy()
+    height, width = array.shape[:2]
     x0, y0, cell = marker_region(width, height)
     payload = _packet(camera_id, stream_id, frame_seq)
     for row in range(MARKER_ROWS):

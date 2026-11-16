@@ -31,6 +31,7 @@ class BackgroundRecorder(QThread):
         self._last_sequence: int | None = None
         self.written_count = 0
         self.max_queue_depth = 0
+        self._overflow: dict | None = None
 
     def submit(self, packet: FramePacket, *, annotated: bool) -> bool:
         with self._lock:
@@ -43,7 +44,16 @@ class BackgroundRecorder(QThread):
                 self.max_queue_depth = max(self.max_queue_depth, self._queue.qsize())
                 return True
             except queue.Full:
-                self.error = '记录队列已满，已停止接受新帧并保留已接受的记录；本次记录不完整。'
+                self._overflow = {
+                    'pending_frames': self._queue.qsize(),
+                    'queue_capacity': self._queue.maxsize,
+                    'written_frames': self.written_count,
+                    'rejected_sequence': packet.sequence,
+                    'capture_elapsed_seconds': packet.captured_at - self.session.started_monotonic,
+                    'writer': self.session.performance.snapshot(),
+                }
+                self.error = ('记录队列已满，已停止接受新帧并保留已接受的记录；本次记录不完整。'
+                              '请查看 session.json 的 performance 和 source.overflow 诊断。')
                 self._closing = True
                 self._ended_at = time.monotonic()
                 return False
@@ -67,9 +77,17 @@ class BackgroundRecorder(QThread):
                             break
                     continue
                 detection = packet.detection
-                frame = detection.annotated_frame if annotated else packet.plain_frame
-                self.session.append(detection.spot_count, frame,
-                                    elapsed_seconds=packet.captured_at - self.session.started_monotonic)
+                with self.session.performance.measure('annotation'):
+                    frame = detection.annotated_frame if annotated else packet.plain_frame
+                marker = detection.device_marker
+                self.session.append(
+                    detection.spot_count, frame,
+                    elapsed_seconds=packet.captured_at - self.session.started_monotonic,
+                    spot_coordinates=detection.spot_coordinates,
+                    device_stream_id=marker.stream_id if marker is not None else None,
+                    device_frame_seq=marker.frame_seq if marker is not None else None,
+                    device_marker_checked=detection.device_marker_checked,
+                )
                 if self._first_sequence is None:
                     self._first_sequence = packet.sequence
                     self.resolution = (packet.plain_frame.shape[1], packet.plain_frame.shape[0])
@@ -96,7 +114,8 @@ class BackgroundRecorder(QThread):
                     source_metadata={
                         'kind': 'live', 'first_capture_sequence': self._first_sequence,
                         'last_capture_sequence': self._last_sequence,
-                        'max_queue_depth': self.max_queue_depth, 'error': self.error,
+                        'max_queue_depth': self.max_queue_depth, 'queue_capacity': self._queue.maxsize,
+                        'overflow': self._overflow, 'error': self.error,
                         'time_basis': 'capture monotonic time - recording start',
                     },
                 )

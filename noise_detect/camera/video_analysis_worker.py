@@ -123,11 +123,15 @@ class VideoAnalysisWorker(QThread):
                     if self.show_marker_boxes
                     else detection.plain_frame
                 )
+                marker = detection.device_marker
                 record = session.append(
                     detection.spot_count,
                     frame_to_save,
                     elapsed_seconds=len(session.records) / source_fps,
                     spot_coordinates=detection.spot_coordinates,
+                    device_stream_id=marker.stream_id if marker is not None else None,
+                    device_frame_seq=marker.frame_seq if marker is not None else None,
+                    device_marker_checked=detection.device_marker_checked,
                 )
                 now = time.monotonic()
                 last_progress = VideoAnalysisProgress(

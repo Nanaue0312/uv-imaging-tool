@@ -8,22 +8,26 @@ import cv2  # type: ignore[import-not-found]
 import numpy as np  # type: ignore[import-not-found]
 from numpy.typing import NDArray  # type: ignore[import-not-found]
 
-from noise_detect.detection.frame_marker import decode_frame_marker
+from noise_detect.detection.frame_marker import FrameMarker, decode_frame_marker
 from noise_detect.models import DetectionSettings
 
 GrayFrame: TypeAlias = NDArray[np.uint8]
 ColorFrame: TypeAlias = NDArray[np.uint8]
 BoundingBox: TypeAlias = Tuple[int, int, int, int]
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class DetectionResult:
     spot_count: int
     bounding_boxes: tuple[BoundingBox, ...]
     plain_frame: ColorFrame
+    device_marker: FrameMarker | None = None
+    device_marker_checked: bool = False
 
     @cached_property
     def annotated_frame(self) -> ColorFrame:
         """Render only when a preview/recorder actually needs annotations."""
+        if not self.bounding_boxes:
+            return self.plain_frame
         annotated = self.plain_frame.copy()
         for index, (x, y, width, height) in enumerate(self.bounding_boxes, 1):
             cv2.rectangle(annotated, (x, y), (x + width - 1, y + height - 1), (255, 0, 0), 2)
@@ -112,6 +116,8 @@ class SpotDetector:
             spot_count=len(boxes),
             bounding_boxes=tuple(boxes),
             plain_frame=plain,
+            device_marker=device_marker,
+            device_marker_checked=True,
         )
 
     @classmethod
