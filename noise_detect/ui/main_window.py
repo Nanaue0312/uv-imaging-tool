@@ -74,7 +74,7 @@ USB_PU_CONTROL_UI_SPECS = (
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("相机工具集 · 光斑监测 / 缺陷标记 / DAC 标定")
+        self.setWindowTitle("UV Image工具集")
         self._active_tab = 0
         self._cached_video_devices = []
         self._cached_dac_cameras = []
@@ -288,11 +288,11 @@ class MainWindow(QMainWindow):
         content_layout.addWidget(side_scroll, 2)
         monitor_layout.addLayout(content_layout, 1)
         self.tabs = QTabWidget()
-        self.tabs.addTab(monitor, "光斑监测")
+        self.tabs.addTab(monitor, "噪声监测")
         self.marker_panel = MarkerPanel()
-        self.tabs.addTab(self.marker_panel, "相机缺陷标记")
+        self.tabs.addTab(self.marker_panel, "画面缺陷标记")
         self.dac_panel = DacPanel()
-        self.tabs.addTab(self.dac_panel, "DAC 人工标定")
+        self.tabs.addTab(self.dac_panel, "DAC 曲线标定")
         shared = QHBoxLayout()
         shared.addWidget(self.tabs, 1)
         usb_scroll = QScrollArea()

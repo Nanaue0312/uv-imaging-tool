@@ -1,4 +1,4 @@
-# DAC 人工标定实施进度
+# DAC 曲线标定实施进度
 
 ## Decisions-so-far
 

@@ -1,4 +1,4 @@
-# 双相机 DAC 人工标定集成规格
+# 双相机 DAC 曲线标定集成规格
 
 Status: confirmed
 
@@ -8,7 +8,7 @@ Test seams confirmed by user: calibration/interpolation/export; project persiste
 
 ## 已确认范围
 
-- 新增第三个独立Tab，与光斑监测、缺陷标记互斥运行。
+- 新增第三个独立Tab，与噪声监测、缺陷标记互斥运行。
 - 仅双USB：顶部目标设备连接栏保持稳定，参考设备选择位于标定页。两路画面与控制必须匹配同一设备身份，不能按易变索引猜测绑定。
 - 整合人工17点标定和4096项LUT导出；不迁入旧固件在线曲线编辑，不自动搜索、不上传、不重启相机。
 - Windows/Linux/macOS同时提供实现；实机验收分别记录，模拟测试不替代实机验证。

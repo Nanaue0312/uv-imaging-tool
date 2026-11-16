@@ -19,7 +19,7 @@ def main() -> int:
         threads = 1
     cv2.setNumThreads(max(1, threads))
     application = QApplication(sys.argv)
-    application.setApplicationName("相机工具集")
+    application.setApplicationName("UV Image工具集")
     window = MainWindow()
     window.show()
     return application.exec()
