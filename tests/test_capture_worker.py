@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 import cv2  # type: ignore[import-not-found]
+import pytest
 
 from noise_detect.camera.capture_worker import (
     RTSP_FFMPEG_CAPTURE_OPTIONS,
@@ -61,6 +62,59 @@ def test_macos_probe_opens_camera_indices() -> None:
 
     assert [call.args[0] for call in open_capture.call_args_list] == [0, 1, 2]
     assert all(capture.release.called for capture in captures)
+
+
+def test_windows_probe_preserves_directshow_names_indices_and_ids() -> None:
+    # Names must come from DirectShow order, not Qt/SetupAPI order. Two
+    # identical names remain distinct, including cameras not yet ready to open.
+    candidates = [
+        VideoDevice(0, "UV CAM", "usb-path-a"),
+        VideoDevice(1, "Unavailable camera", "usb-path-b"),
+        VideoDevice(2, "UV CAM", "usb-path-c"),
+    ]
+    captures = [Mock(), Mock(), Mock()]
+    for capture, opened in zip(captures, (True, False, True)):
+        capture.isOpened.return_value = opened
+    with (
+        patch("noise_detect.camera.capture_worker.sys.platform", "win32"),
+        patch("noise_detect.camera.capture_worker._windows_video_devices",
+              return_value=candidates),
+        patch("noise_detect.camera.capture_worker.open_video_capture",
+              side_effect=captures) as open_capture,
+    ):
+        assert probe_video_devices(max_devices=3) == candidates
+    open_capture.assert_not_called()
+
+
+def test_windows_empty_inventory_does_not_probe_indices() -> None:
+    capture = Mock()
+    capture.isOpened.return_value = True
+    with (
+        patch("noise_detect.camera.capture_worker.sys.platform", "win32"),
+        patch("noise_detect.camera.capture_worker._windows_video_devices",
+              return_value=[]),
+        patch("noise_detect.camera.capture_worker.open_video_capture", return_value=capture) as open_capture,
+    ):
+        assert probe_video_devices(max_devices=1) == []
+    open_capture.assert_not_called()
+
+
+def test_windows_name_lookup_converts_metadata_without_reordering() -> None:
+    with patch("noise_detect.camera.windows_devices.enumerate_video_devices",
+               return_value=[("UV CAM", "path-b"), ("UV CAM", "path-a")]):
+        from noise_detect.camera.capture_worker import _windows_video_devices
+
+        assert _windows_video_devices() == [
+            VideoDevice(0, "UV CAM", "path-b"), VideoDevice(1, "UV CAM", "path-a")]
+
+
+def test_windows_name_lookup_failure_is_not_an_empty_inventory() -> None:
+    with patch("noise_detect.camera.windows_devices.enumerate_video_devices",
+               side_effect=OSError("COM unavailable")):
+        from noise_detect.camera.capture_worker import _windows_video_devices
+
+        with pytest.raises(OSError, match="COM unavailable"):
+            _windows_video_devices()
 
 
 def test_windows_open_video_capture_uses_directshow_backend() -> None:

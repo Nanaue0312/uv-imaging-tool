@@ -332,7 +332,11 @@ class CaptureWorker(QThread):
     def _open_error_message(self) -> str:
         if self.source.kind == "rtsp":
             return "无法连接 RTSP 流，请检查地址、网络、认证信息和服务端状态。"
-        message = f"无法打开 USB 视频设备 {self.source.label}。"
+        message = (
+            f"无法打开 USB 相机 {self.source.label}。"
+            "设备可能尚未就绪、被其他程序占用、已断开或缺少相机访问权限；"
+            "请检查后重试，插拔设备后请先刷新列表。"
+        )
         if sys.platform == "darwin":
             message += (
                 " 请在“系统设置 → 隐私与安全性 → 相机”中允许当前终端或 "
@@ -528,8 +532,21 @@ def _macos_video_devices() -> list[VideoDevice]:
     return result_devices
 
 
+def _windows_video_devices() -> list[VideoDevice]:
+    """Use the same DirectShow enumeration order as OpenCV CAP_DSHOW."""
+    from noise_detect.camera.windows_devices import enumerate_video_devices
+
+    return [VideoDevice(index, name, device_path)
+            for index, (name, device_path) in enumerate(enumerate_video_devices())]
+
+
 def probe_video_devices(max_devices: int = USB_PROBE_DEVICE_LIMIT) -> list[VideoDevice]:
-    """Discover local UVC cameras and USB capture cards."""
+    """Discover local video inputs; Windows enumeration never opens streams.
+
+    OSError means enumeration failed, not that no devices were found.
+    """
+    if sys.platform == "win32":
+        return _windows_video_devices()[:max_devices]
     if sys.platform.startswith("linux"):
         devices: list[VideoDevice] = []
         for path in sorted(Path("/dev").glob("video*")):
@@ -540,7 +557,9 @@ def probe_video_devices(max_devices: int = USB_PROBE_DEVICE_LIMIT) -> list[Video
                 )
         return devices
 
-    candidates = _macos_video_devices() if sys.platform == "darwin" else []
+    candidates = []
+    if sys.platform == "darwin":
+        candidates = _macos_video_devices()
     if not candidates:
         candidates = [VideoDevice(index, f"USB 视频设备 {index}") for index in range(max_devices)]
     devices = []

@@ -49,6 +49,59 @@ def test_tab_switching_uses_startup_inventory_until_manual_refresh(tmp_path, mon
         window.close()
 
 
+def test_windows_refresh_lists_camera_before_stream_is_ready(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from noise_detect.camera import capture_worker
+
+    app = QApplication.instance() or QApplication([])
+    camera = VideoDevice(0, 'UV CAM', 'device-path')
+    inventory = []
+    monkeypatch.setattr(AppConfig, 'load', lambda: AppConfig(output_directory=tmp_path))
+    monkeypatch.setattr(capture_worker.sys, 'platform', 'win32')
+    monkeypatch.setattr(capture_worker, '_windows_video_devices', lambda: list(inventory))
+    monkeypatch.setattr('noise_detect.ui.main_window.QMediaDevices.videoInputs', lambda: [])
+    open_capture = Mock(side_effect=AssertionError('Refresh must not open a stream'))
+    monkeypatch.setattr(capture_worker, 'open_video_capture', open_capture)
+    window = MainWindow()
+    try:
+        assert window.device_combo.currentData() is None
+        inventory.append(camera)
+        window.refresh_button.click()
+        assert window.device_combo.currentData() == camera
+        assert 'UV CAM' in window.device_combo.currentText()
+        inventory.clear()
+        window.refresh_button.click()
+        assert window.device_combo.currentData() is None
+        open_capture.assert_not_called()
+    finally:
+        window.close()
+
+
+def test_refresh_enumeration_error_is_visible_and_retry_recovers(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    app = QApplication.instance() or QApplication([])
+    camera = VideoDevice(0, 'UV CAM', 'device-path')
+    probe = Mock(side_effect=[OSError('COM unavailable'), [camera],
+                              OSError('COM unavailable'), []])
+    monkeypatch.setattr(AppConfig, 'load', lambda: AppConfig(output_directory=tmp_path))
+    monkeypatch.setattr('noise_detect.ui.main_window.probe_video_devices', probe)
+    monkeypatch.setattr('noise_detect.ui.main_window.QMediaDevices.videoInputs', lambda: [])
+    window = MainWindow()
+    try:
+        assert '设备枚举失败' in window.statusBar().currentMessage()
+        window.refresh_button.click()
+        assert window.device_combo.currentData() == camera
+        window.refresh_button.click()
+        assert window.device_combo.currentData() == camera
+        assert '列表可能已过期' in window.statusBar().currentMessage()
+        window.refresh_button.click()
+        assert window.device_combo.currentData() is None
+        assert '设备枚举失败' not in window.statusBar().currentMessage()
+    finally:
+        window.close()
+
+
 def test_control_groups_do_not_stretch_vertically_with_window(tmp_path, monkeypatch):
     app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(AppConfig, 'load', lambda: AppConfig(output_directory=tmp_path))

@@ -423,9 +423,17 @@ class MainWindow(QMainWindow):
             return
         self._device_selections[self._active_tab == 2] = self.device_combo.currentData()
         self.statusBar().showMessage('正在刷新设备列表……')
-        if self._active_tab != 2:
-            self._cached_video_devices = probe_video_devices()
-        self._cached_dac_cameras = list(QMediaDevices.videoInputs())
+        try:
+            video_devices = (probe_video_devices() if self._active_tab != 2
+                             else self._cached_video_devices)
+            dac_cameras = list(QMediaDevices.videoInputs())
+        except OSError as error:
+            self.statusBar().showMessage(
+                f'设备枚举失败，未更新列表；现有列表可能已过期，请重试。原因：{error}'
+            )
+            return
+        self._cached_video_devices = video_devices
+        self._cached_dac_cameras = dac_cameras
         self.dac_panel.set_cameras(self._cached_dac_cameras)
         self._populate_cached_devices()
         self.statusBar().showMessage('设备列表已刷新；新接入设备请手动刷新。')
