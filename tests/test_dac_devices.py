@@ -1,12 +1,17 @@
 import json
 import subprocess
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
+from PySide6.QtCore import QSize
+from PySide6.QtGui import QImage
 
+from noise_detect.camera.resolutions import camera_device_resolutions
 from noise_detect.dac.devices import (
     DeviceDescriptor, SetpointConnection, discover_devices, match_device, request, video_key,
 )
+from noise_detect.dac.preview import CameraPreview
 
 
 def descriptor(**kwargs):
@@ -91,3 +96,161 @@ def test_worker_refuses_replaced_device_before_any_write(monkeypatch):
         execute({'operation': 'write', 'device': {'endpoint': 'old', 'video_id': 'v',
                  'serial_identity': 'original', 'attachment': '1'}, 'value': 300})
     assert writes == []
+
+
+@dataclass
+class _FakeCameraFormat:
+    width: int
+    height: int
+    fps: float = 30.0
+
+    def resolution(self) -> QSize:
+        return QSize(self.width, self.height)
+
+    def maxFrameRate(self) -> float:
+        return self.fps
+
+
+class _FakeCameraDevice:
+    def __init__(self, identity: str, formats: list[_FakeCameraFormat]) -> None:
+        self._identity = identity
+        self._formats = formats
+
+    def id(self) -> bytes:
+        return self._identity.encode("utf-8")
+
+    def videoFormats(self) -> list[_FakeCameraFormat]:
+        return list(self._formats)
+
+
+def test_camera_device_resolutions_deduplicates_filters_and_sorts():
+    device = _FakeCameraDevice("cam-1", [
+        _FakeCameraFormat(1280, 720, 60.0),
+        _FakeCameraFormat(640, 480, 30.0),
+        _FakeCameraFormat(640, 480, 60.0),
+        _FakeCameraFormat(0, 0, 30.0),
+        _FakeCameraFormat(1920, 1080, 30.0),
+    ])
+    assert camera_device_resolutions(device) == ((640, 480), (1280, 720), (1920, 1080))
+    with pytest.raises(ValueError):
+        camera_device_resolutions(_FakeCameraDevice("empty", []))
+    with pytest.raises(ValueError):
+        camera_device_resolutions(None)
+
+
+def _patch_preview_qt(monkeypatch):
+    created_cameras = []
+
+    class _FakeSignal:
+        def __init__(self) -> None:
+            self.slots = []
+
+        def connect(self, slot, *_args) -> None:
+            self.slots.append(slot)
+
+    class _FakeQCamera:
+        def __init__(self, device, parent=None) -> None:
+            self.device = device
+            self.parent = parent
+            self.selected_format = None
+            self.started = False
+            self.stopped = False
+            self.errorOccurred = _FakeSignal()
+            created_cameras.append(self)
+
+        def setCameraFormat(self, fmt) -> None:
+            self.selected_format = fmt
+
+        def start(self) -> None:
+            self.started = True
+
+        def stop(self) -> None:
+            self.stopped = True
+
+    class _FakeQVideoSink:
+        def __init__(self, parent=None) -> None:
+            self.videoFrameChanged = _FakeSignal()
+
+    class _FakeQMediaCaptureSession:
+        def __init__(self, parent=None) -> None:
+            self.camera = None
+            self.sink = None
+
+        def setCamera(self, camera) -> None:
+            self.camera = camera
+
+        def setVideoSink(self, sink) -> None:
+            self.sink = sink
+
+    monkeypatch.setattr("noise_detect.dac.preview.QCamera", _FakeQCamera)
+    monkeypatch.setattr("noise_detect.dac.preview.QVideoSink", _FakeQVideoSink)
+    monkeypatch.setattr("noise_detect.dac.preview.QMediaCaptureSession", _FakeQMediaCaptureSession)
+    return created_cameras
+
+
+def test_camera_preview_selects_requested_or_default_format(monkeypatch):
+    cameras = _patch_preview_qt(monkeypatch)
+    formats = [
+        _FakeCameraFormat(320, 240, 60.0),
+        _FakeCameraFormat(640, 480, 30.0),
+        _FakeCameraFormat(1280, 720, 30.0),
+        _FakeCameraFormat(1280, 720, 60.0),
+        _FakeCameraFormat(1920, 1080, 30.0),
+    ]
+    device = _FakeCameraDevice("dac-cam", formats)
+
+    default_preview = CameraPreview(device)
+    assert default_preview.requested_resolution is None
+    assert default_preview.selected_resolution == (640, 480)
+    assert default_preview.resolution_matched is True
+    assert cameras[-1].selected_format == formats[1]
+
+    matched_preview = CameraPreview(device, resolution=(1280, 720))
+    assert matched_preview.requested_resolution == (1280, 720)
+    assert matched_preview.selected_resolution == (1280, 720)
+    assert matched_preview.resolution_matched is True
+    assert cameras[-1].selected_format == formats[3]
+
+    fallback_preview = CameraPreview(device, resolution=(2560, 1440))
+    assert fallback_preview.requested_resolution == (2560, 1440)
+    assert fallback_preview.selected_resolution == (640, 480)
+    assert fallback_preview.resolution_matched is False
+    assert cameras[-1].selected_format == formats[1]
+
+
+def test_camera_preview_tracks_actual_resolution_and_validates_input(monkeypatch):
+    _patch_preview_qt(monkeypatch)
+    device = _FakeCameraDevice("dac-cam", [_FakeCameraFormat(640, 480, 30.0)])
+    preview = CameraPreview(device, resolution=(640, 480))
+    assert preview.actual_resolution is None
+
+    class _FakeFrame:
+        def __init__(self, width: int, height: int, valid: bool = True) -> None:
+            self._width = width
+            self._height = height
+            self._valid = valid
+
+        def isValid(self) -> bool:
+            return self._valid
+
+        def toImage(self) -> QImage:
+            img = QImage(self._width, self._height, QImage.Format.Format_RGB32)
+            img.fill(0xFF808080)
+            return img
+
+    preview._receive(_FakeFrame(640, 480, valid=False))
+    assert preview.actual_resolution is None
+
+    preview._receive(_FakeFrame(800, 600, valid=True))
+    assert preview.actual_resolution == (800, 600)
+    taken = preview.take_latest()
+    assert taken is not None
+    assert taken[1].mean == pytest.approx(128.0)
+
+    preview.close()
+    preview._receive(_FakeFrame(1280, 720, valid=True))
+    assert preview.actual_resolution == (800, 600)
+
+    for bad in [(0, 480), (640, -1), (640, True), (640,), (640.0, 480)]:
+        with pytest.raises(ValueError):
+            CameraPreview(device, resolution=bad)

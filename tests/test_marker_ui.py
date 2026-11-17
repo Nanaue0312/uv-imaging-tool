@@ -47,11 +47,17 @@ def test_canvas_maps_view_pixels_and_ignores_margins(app):
 
 def test_marker_panel_only_freezes_1080p_and_restores_project(app, tmp_path):
     panel = MarkerPanel()
+    assert panel.freeze_button.text() == '抓取单帧'
     panel.set_preview(np.zeros((720, 1280, 3), np.uint8))
     assert not panel.freeze_button.isEnabled()
+    assert not panel.capture_button.isEnabled()
+    assert '仅支持预览' in panel.status_label.text()
+    assert '1920 × 1080' in panel.status_label.text()
     frame = np.zeros((1080, 1920, 3), np.uint8)
     panel.set_preview(frame)
     assert panel.freeze_button.isEnabled()
+    assert panel.capture_button.isEnabled()
+    assert '1920 × 1080' in panel.status_label.text()
     panel.freeze_button.click()
     assert panel.project is not None
     assert panel.project.dirty

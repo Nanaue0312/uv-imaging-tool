@@ -52,39 +52,39 @@ class MarkerPanel(QWidget):
         root.setContentsMargins(0, 8, 0, 0)
         root.setSpacing(8)
 
-        source_group = QGroupBox("1080p 采集与工程")
+        source_group = QGroupBox("画面采集与标记工程")
         source_card_layout = QVBoxLayout(source_group)
 
         capture_row = QHBoxLayout()
         capture_row.setSpacing(6)
         capture_tag = QLabel("画面采集：")
         set_label_role(capture_tag, "statusNeutral")
-        self.freeze_button = QPushButton('抓取 1080p 单帧')
+        self.freeze_button = QPushButton('抓取单帧')
         set_button_role(self.freeze_button, "primary")
         self.freeze_button.setToolTip(
-            '抓取当前 1920×1080 实时帧作为参考画面并自动释放视频源，随后可开始人工缺陷标记'
+            '抓取当前 1920×1080 实时帧作为参考画面并自动释放视频源，随后可开展人工缺陷标记（非 1920×1080 分辨率仅支持预览）'
         )
         self.freeze_button.setEnabled(False)
         self.recapture_button = QPushButton('重新采集')
-        self.recapture_button.setToolTip('重新打开顶部选定的视频源以抓取新的 1080p 画面')
+        self.recapture_button.setToolTip('重新打开顶部选定的视频源以获取新的实时画面')
         self.duration_spin = QSpinBox()
         self.duration_spin.setRange(1, 600)
         self.duration_spin.setValue(10)
         self.duration_spin.setSuffix(' 秒')
         self.duration_spin.setMinimumWidth(84)
-        self.duration_spin.setToolTip('连续抓帧持续时间（1–600 秒）；按实际到达帧无损保存为 BMP')
+        self.duration_spin.setToolTip('连续抓帧持续时间（1–600 秒）；将按帧到达顺序无损保存为 BMP 图像')
         self.capture_button = QPushButton('连续抓帧')
         self.capture_button.setToolTip(
-            '在指定时长内无抽帧保存所有到达的 1920×1080 原始帧为无损 BMP 帧集'
+            '在指定时长内无抽帧保存所有到达的 1920×1080 原始帧，生成无损 BMP 帧集'
         )
         self.capture_button.setEnabled(False)
         self.stop_capture_button = QPushButton('停止抓帧')
         set_button_role(self.stop_capture_button, "danger")
-        self.stop_capture_button.setToolTip('提前结束连续抓帧并等待队列中的图片保存完成')
+        self.stop_capture_button.setToolTip('提前结束连续抓帧并等待队列中的图像写入完成')
         self.stop_capture_button.setEnabled(False)
         self.open_capture_button = QPushButton('打开帧集')
         self.open_capture_button.setToolTip(
-            '浏览已采集的帧集目录（含 capture.json），切换参考图时共用同一套缺陷标记'
+            '加载已采集的帧集目录（含 capture.json），切换参考图像时共用同一套缺陷标记'
         )
         for widget in (
             capture_tag,
@@ -102,24 +102,24 @@ class MarkerPanel(QWidget):
 
         project_row = QHBoxLayout()
         project_row.setSpacing(6)
-        project_tag = QLabel("工程与表：")
+        project_tag = QLabel("工程与校正表：")
         set_label_role(project_tag, "statusNeutral")
         self.save_button = QPushButton('保存工程')
         self.save_button.setToolTip(
-            '保存当前参考画面、人工缺陷标记及撤销历史到标记工程目录（供后续继续编辑）'
+            '将当前参考画面、人工缺陷标记及撤销历史保存至标记工程目录，以便后续继续编辑'
         )
         self.load_button = QPushButton('加载工程')
         self.load_button.setToolTip('从已保存的标记工程目录恢复参考画面与人工缺陷标记')
         self.import_button = QPushButton('导入 .cal')
         self.import_button.setToolTip(
-            '导入 1920×1080 缺陷校正表（BAD_PIXELS_V1），支持替换或合并当前标记'
+            '导入 1920×1080 缺陷校正表（BAD_PIXELS_V1），支持替换或合并当前缺陷标记'
         )
         self.export_button = QPushButton('导出 .cal')
         set_button_role(self.export_button, "primary")
         self.export_button.setToolTip(
-            '将当前非空缺陷标记导出为相机端兼容的 1920×1080 缺陷校正表（.cal）；注意导出不等于保存工程'
+            '将当前非空缺陷标记导出为相机端协议兼容的 1920×1080 缺陷校正表（.cal）；导出操作不会改变标记工程的保存状态'
         )
-        self.capture_status = QLabel('无损 BMP 连续抓帧；1080p 30 FPS 约 178 MiB/秒，请预留充足磁盘空间。')
+        self.capture_status = QLabel('连续抓帧仅支持 1920×1080 无损 BMP 帧集；30 FPS 约占 178 MiB/s，请预留充足磁盘空间。')
         set_label_role(self.capture_status, "muted")
         self.capture_status.setWordWrap(True)
         for widget in (
@@ -144,14 +144,14 @@ class MarkerPanel(QWidget):
         self.frame_combo = QComboBox()
         self.frame_combo.setMinimumContentsLength(20)
         self.frame_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.frame_combo.setToolTip('切换帧集中的参考图片；所有图片共用同一套缺陷标记和撤销历史')
+        self.frame_combo.setToolTip('切换帧集中的参考图像；所有图像共用同一套缺陷标记及撤销历史')
         self.previous_frame_button = QPushButton('上一张')
         self.previous_frame_button.setMinimumWidth(72)
-        self.previous_frame_button.setToolTip('切换到帧集中的上一张参考图片')
+        self.previous_frame_button.setToolTip('切换至帧集中的上一张参考图像')
         self.next_frame_button = QPushButton('下一张')
         self.next_frame_button.setMinimumWidth(72)
-        self.next_frame_button.setToolTip('切换到帧集中的下一张参考图片')
-        gallery_label = QLabel('参考图片（共用标记）：')
+        self.next_frame_button.setToolTip('切换至帧集中的下一张参考图像')
+        gallery_label = QLabel('参考图像（共用标记）：')
         set_label_role(gallery_label, "statusNeutral")
         gallery.addWidget(gallery_label)
         gallery.addWidget(self.frame_combo, 1)
@@ -166,14 +166,14 @@ class MarkerPanel(QWidget):
         self.type_combo.addItem('暗点 (0)', 0)
         self.type_combo.setMinimumWidth(92)
         self.type_combo.setToolTip(
-            '选择缺陷标记类型：亮点 (1) 在画布以红色显示，暗点 (0) 在画布以青色显示'
+            '选择缺陷标记类型：亮点 (1) 在画布中以红色标识，暗点 (0) 以青色标识'
         )
         self.mode_combo = QComboBox()
         for label, mode in [('点选', 'point'), ('涂抹', 'brush'), ('画线', 'line'), ('精确删除', 'delete'), ('平移视图', 'pan')]:
             self.mode_combo.addItem(label, mode)
         self.mode_combo.setMinimumWidth(96)
         self.mode_combo.setToolTip(
-            '选择画布交互模式：点选单像素 / 涂抹区域 / 两点画线 / 精确删除单点 / 平移视图（任意模式下均支持中键拖拽平移、滚轮缩放、Shift+左键精确删除）'
+            '选择画布交互模式：点选单像素 / 涂抹区域 / 两点画线 / 精确删除单点 / 平移视图（任意模式下均支持中键拖拽平移、滚轮缩放及 Shift+左键精确删除）'
         )
         self.brush_spin = QSpinBox()
         self.brush_spin.setRange(0, 30)
@@ -181,7 +181,7 @@ class MarkerPanel(QWidget):
         self.brush_spin.setPrefix('半径 ')
         self.brush_spin.setSuffix(' px')
         self.brush_spin.setMinimumWidth(104)
-        self.brush_spin.setToolTip('涂抹模式画笔半径（0–30 原图像素，0 表示仅单像素）；单次拖动可整体撤销')
+        self.brush_spin.setToolTip('涂抹模式画笔半径（0–30 原图像素，0 表示单像素）；单次拖拽可整体撤销')
         self.undo_button = QPushButton('撤销')
         self.undo_button.setMinimumWidth(64)
         self.undo_button.setToolTip('撤销上一步人工缺陷标记或导入操作')
@@ -190,13 +190,13 @@ class MarkerPanel(QWidget):
         self.redo_button.setToolTip('恢复已撤销的缺陷标记操作')
         fit_button = QPushButton('适应窗口')
         fit_button.setMinimumWidth(78)
-        fit_button.setToolTip('将 1920×1080 画面完整缩放适应当前视口')
+        fit_button.setToolTip('将参考画面完整缩放以适应当前视口')
         actual_button = QPushButton('1:1 原图')
         actual_button.setMinimumWidth(78)
-        actual_button.setToolTip('按 100% 原始像素比例显示画布')
+        actual_button.setToolTip('按 100% 原始像素比例显示参考画面')
         self.visible_check = QCheckBox('显示标记')
         self.visible_check.setChecked(True)
-        self.visible_check.setToolTip('控制画布上是否叠加显示已标记的亮点/暗点位置')
+        self.visible_check.setToolTip('控制画布中是否叠加显示已标记的亮点与暗点')
         tool_tag = QLabel('标记工具：')
         set_label_role(tool_tag, "statusNeutral")
         for widget in (
@@ -218,8 +218,9 @@ class MarkerPanel(QWidget):
 
         self.stack = QStackedWidget()
         self.preview_label = QLabel(
-            '请在顶部打开 USB / RTSP 视频源并输出 1920×1080 画面，\n'
-            '然后点击“抓取 1080p 单帧”或“连续抓帧”，也可直接“加载工程”或“打开帧集”。'
+            '请在顶部选择 USB / RTSP 视频源并点击“打开设备”以预览实时画面；\n'
+            '如需“抓取单帧”或“连续抓帧”，须输出 1920×1080 画面（选“设备默认”时将优先请求 1920×1080）。\n'
+            '亦可直接点击“加载工程”或“打开帧集”继续编辑。'
         )
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_label.setMinimumSize(480, 260)
@@ -232,7 +233,9 @@ class MarkerPanel(QWidget):
 
         footer = QHBoxLayout()
         footer.setSpacing(10)
-        self.status_label = QLabel('仅导出 1080p 输出画面坐标；不会缩放转换为其他分辨率。')
+        self.status_label = QLabel(
+            '支持任意所选分辨率预览；抓取单帧、连续抓帧及导出缺陷校正表（.cal）均要求实际 1920×1080 画面与原始像素坐标（不作缩放转换）。'
+        )
         set_label_role(self.status_label, "statusNeutral")
         self.pixel_label = QLabel('操作：滚轮缩放 · 中键平移 · Shift+左键精确删除')
         set_label_role(self.pixel_label, "metricValue")
@@ -273,13 +276,13 @@ class MarkerPanel(QWidget):
     def start_capture_interactive(self) -> None:
         if not self.capture_button.isEnabled() or not self.confirm_discard():
             return
-        selected = QFileDialog.getExistingDirectory(self, '选择帧集保存位置（会创建独立子目录）')
+        selected = QFileDialog.getExistingDirectory(self, '选择帧集保存目录（将自动新建子目录）')
         if not selected:
             return
         try:
             self.start_capture(Path(selected) / f'capture-{uuid4().hex[:12]}')
         except (OSError, ValueError) as error:
-            QMessageBox.warning(self, '无法采集', str(error))
+            QMessageBox.warning(self, '无法开始采集', str(error))
 
     def start_capture(self, directory: Path) -> None:
         if self.frame_capture is not None or not self.capture_button.isEnabled():
@@ -304,7 +307,7 @@ class MarkerPanel(QWidget):
         if self.frame_capture is not None:
             self.frame_capture.finish()
             self.stop_capture_button.setEnabled(False)
-            self.capture_status.setText('正在保存已接受的图片，请稍候……')
+            self.capture_status.setText('正在完成队列中图像的写入，请稍候……')
 
     @staticmethod
     def _capture_metrics(capture: FrameCapture) -> str:
@@ -407,7 +410,7 @@ class MarkerPanel(QWidget):
             self.frame_combo.blockSignals(True)
             self.frame_combo.setCurrentIndex(self._selected_frame)
             self.frame_combo.blockSignals(False)
-            QMessageBox.warning(self, '图片加载失败', str(error))
+            QMessageBox.warning(self, '图像加载失败', str(error))
             return
         # Keep the exact document (including undo/redo) when changing the reference image.
         replacement.document = self.project.document
@@ -452,7 +455,10 @@ class MarkerPanel(QWidget):
             Qt.TransformationMode.FastTransformation,
         ))
         self.status_label.setText(
-            f'当前 {width}×{height}' + ('（可抓取 1080p 画面）' if valid else '；仅允许抓取实际 1920×1080 帧。')
+            f'当前预览：{width} × {height}'
+            + ('（符合 1920 × 1080，可执行抓帧与缺陷标记）'
+               if valid
+               else '（仅支持预览；抓取单帧与连续抓帧须为实际 1920 × 1080 画面）')
         )
         set_label_role(self.status_label, "statusSuccess" if valid else "statusWarning")
 
@@ -461,9 +467,9 @@ class MarkerPanel(QWidget):
         self.freeze_button.setEnabled(False)
         self.capture_button.setEnabled(False)
         if self.frame_capture is not None:
-            self.frame_capture.finish(error='视频源已关闭；采集提前结束。')
+            self.frame_capture.finish(error='视频源已关闭，连续抓帧已提前终止。')
         if self._previewing:
-            self.preview_label.setText('视频源已关闭；请重新打开设备。')
+            self.preview_label.setText('视频源已关闭，请重新打开设备。')
 
     def freeze(self) -> None:
         if self._preview is None or not self.freeze_button.isEnabled():
@@ -492,8 +498,8 @@ class MarkerPanel(QWidget):
             marks = self.project.document.marks
             bright = sum(kind == 1 for kind in marks.values())
             self.status_label.setText(
-                f'1920×1080 · {len(marks)} 点（亮 {bright} / 暗 {len(marks) - bright}）'
-                + (' · 未保存工程' if self.project.dirty else ' · 工程已保存')
+                f'1920 × 1080 · 已标记 {len(marks)} 处（亮点 {bright} / 暗点 {len(marks) - bright}）'
+                + (' · 标记工程未保存' if self.project.dirty else ' · 标记工程已保存')
             )
             set_label_role(
                 self.status_label,
@@ -507,7 +513,7 @@ class MarkerPanel(QWidget):
 
     def save_to(self, path: Path) -> None:
         if self.project is None:
-            raise ValueError('请先抓取画面。')
+            raise ValueError('请先抓取参考画面或加载标记工程。')
         save_project(path, self.project)
         self.project_path = path
         self.update_status()
@@ -525,12 +531,12 @@ class MarkerPanel(QWidget):
             return False
         path = self.project_path
         if path is None:
-            selected = QFileDialog.getExistingDirectory(self, '选择工程保存目录（建议独立目录）')
+            selected = QFileDialog.getExistingDirectory(self, '选择标记工程保存目录（建议新建独立目录）')
             if not selected:
                 return False
             path = Path(selected)
             if (path / 'project.json').exists() and QMessageBox.question(
-                self, '覆盖工程', '该目录已有工程，确认替换？'
+                self, '覆盖标记工程', '目标目录已存在标记工程，是否确认覆盖？'
             ) != QMessageBox.StandardButton.Yes:
                 return False
         try:
@@ -542,12 +548,12 @@ class MarkerPanel(QWidget):
 
     def confirm_discard(self) -> bool:
         if self.frame_capture is not None:
-            QMessageBox.information(self, '采集进行中', '请先停止连续抓帧，并等待图片保存完成。')
+            QMessageBox.information(self, '采集进行中', '请先停止连续抓帧，并等待图像写入完成。')
             return False
         if self.project is None or not self.project.dirty:
             return True
         answer = QMessageBox.question(
-            self, '未保存工程', '当前标记工程尚未保存。是否保存后继续？',
+            self, '未保存标记工程', '当前标记工程尚未保存，是否先保存后再继续？',
             QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
         )
@@ -569,20 +575,20 @@ class MarkerPanel(QWidget):
     def import_interactive(self):
         if self.project is None:
             return
-        selected, _ = QFileDialog.getOpenFileName(self, '导入 1080p 校正表', '', '校正表 (*.cal)')
+        selected, _ = QFileDialog.getOpenFileName(self, '导入缺陷校正表（1920×1080）', '', '缺陷校正表 (*.cal)')
         if not selected:
             return
         try:
             parsed = parse_cal(Path(selected).read_text(encoding='utf-8'))
             if parsed.duplicates and QMessageBox.question(
-                self, '重复坐标', f'发现 {parsed.duplicates} 条完全重复记录，是否去重后继续？'
+                self, '重复坐标', f'检测到 {parsed.duplicates} 条完全重复的坐标记录，是否去重后继续导入？'
             ) != QMessageBox.StandardButton.Yes:
                 return
             box = QMessageBox(self)
             box.setWindowTitle('导入方式')
-            box.setText('替换当前标记，还是合并？合并遇到类型冲突会拒绝整批导入。')
-            replace = box.addButton('替换', QMessageBox.ButtonRole.AcceptRole)
-            merge = box.addButton('合并', QMessageBox.ButtonRole.ActionRole)
+            box.setText('请选择导入方式：替换当前全部缺陷标记，或与当前标记合并（若同一坐标存在类型冲突，将拒绝本次合并）。')
+            replace = box.addButton('替换全部', QMessageBox.ButtonRole.AcceptRole)
+            merge = box.addButton('合并导入', QMessageBox.ButtonRole.ActionRole)
             box.addButton(QMessageBox.StandardButton.Cancel)
             box.exec()
             if box.clickedButton() not in (replace, merge):
@@ -595,11 +601,11 @@ class MarkerPanel(QWidget):
     def export_interactive(self):
         if self.project is None:
             return
-        selected, _ = QFileDialog.getSaveFileName(self, '导出 1080p 校正表', 'bad_pixels_1920x1080.cal', '校正表 (*.cal)')
+        selected, _ = QFileDialog.getSaveFileName(self, '导出缺陷校正表（1920×1080）', 'bad_pixels_1920x1080.cal', '缺陷校正表 (*.cal)')
         if not selected:
             return
         try:
             save_cal(Path(selected), self.project.document.marks)
-            self.status_label.setText('校正表已导出；工程保存状态未改变。')
+            self.status_label.setText('缺陷校正表已导出；当前标记工程的保存状态未发生变化。')
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, '导出失败', str(error))

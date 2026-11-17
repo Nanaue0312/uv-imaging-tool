@@ -138,6 +138,16 @@ class CaptureWorker(QThread):
         *, preview_only: bool = False,
         usb_resolution: tuple[int, int] | None = None,
     ) -> None:
+        """Initialize the capture thread for a USB camera or RTSP stream.
+
+        For USB sources, an explicit ``usb_resolution`` ``(width, height)`` is
+        requested via ``CAP_PROP_FRAME_WIDTH`` / ``CAP_PROP_FRAME_HEIGHT`` before
+        reading frames or probing FPS in both monitoring (``preview_only=False``)
+        and defect-marking preview (``preview_only=True``) modes. When
+        ``usb_resolution is None`` ("设备默认"), ``preview_only=False`` leaves the
+        driver default untouched, whereas ``preview_only=True`` defaults to
+        requesting ``(1920, 1080)`` for the 1080p defect-marking pipeline.
+        """
         super().__init__()
         if usb_resolution is not None and (
             len(usb_resolution) != 2
@@ -222,9 +232,15 @@ class CaptureWorker(QThread):
                 return
 
             if self.source.kind == 'usb':
-                # Defect marking keeps its fixed coordinate system. Monitoring
-                # requests the chosen driver mode, never resizes to fake success.
-                requested_size = (1920, 1080) if self.preview_only else self.usb_resolution
+                # Explicit usb_resolution is requested before reading or FPS probing in
+                # both monitoring and defect-marking preview modes. When usb_resolution is
+                # None ('设备默认'), monitoring keeps the driver default while defect-marking
+                # preview defaults to 1920x1080; frames are never resized to fake success.
+                requested_size = (
+                    self.usb_resolution
+                    if self.usb_resolution is not None
+                    else ((1920, 1080) if self.preview_only else None)
+                )
                 if requested_size is not None:
                     capture.set(cv2.CAP_PROP_FRAME_WIDTH, requested_size[0])
                     capture.set(cv2.CAP_PROP_FRAME_HEIGHT, requested_size[1])

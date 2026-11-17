@@ -27,6 +27,20 @@ def _identity(value: str) -> str:
     return value
 
 
+def camera_device_resolutions(camera: QCameraDevice) -> tuple[tuple[int, int], ...]:
+    """Return distinct valid sizes declared by a QCameraDevice, sorted by area then width/height."""
+    if camera is None:
+        raise ValueError('未选择有效的相机设备，无法查询支持的分辨率。')
+    sizes: set[tuple[int, int]] = set()
+    for video_format in camera.videoFormats():
+        size = video_format.resolution()
+        if size.width() > 0 and size.height() > 0:
+            sizes.add((size.width(), size.height()))
+    if not sizes:
+        raise ValueError('相机未报告支持的分辨率，仅可使用设备默认设置。')
+    return tuple(sorted(sizes, key=lambda size: (size[0] * size[1], *size)))
+
+
 def supported_resolutions(
     device: VideoDevice, cameras: Sequence[QCameraDevice],
 ) -> tuple[tuple[int, int], ...]:
@@ -41,11 +55,4 @@ def supported_resolutions(
                if _identity(bytes(camera.id()).decode('utf-8')) == _identity(device.unique_id)]
     if len(matches) != 1:
         raise ValueError('无法通过设备标识唯一匹配分辨率列表，请刷新设备。')
-    sizes = set()
-    for video_format in matches[0].videoFormats():
-        size = video_format.resolution()
-        if size.width() > 0 and size.height() > 0:
-            sizes.add((size.width(), size.height()))
-    if not sizes:
-        raise ValueError('相机未报告支持的分辨率，仅可使用设备默认设置。')
-    return tuple(sorted(sizes, key=lambda size: (size[0] * size[1], *size)))
+    return camera_device_resolutions(matches[0])

@@ -15,19 +15,62 @@ from .session import BrightnessSample
 class CameraPreview(QObject):
     failed = Signal(str)
 
-    def __init__(self, device, parent=None):
+    def __init__(
+        self,
+        device,
+        parent=None,
+        *,
+        resolution: tuple[int, int] | None = None,
+    ):
+        """Initialize Qt Multimedia preview for a QCameraDevice.
+
+        When ``resolution`` is given as ``(width, height)``, selects the matching
+        ``QCameraFormat`` with the highest ``maxFrameRate()``. If no exact format
+        matches, ``resolution_matched`` is ``False`` and selection falls back to
+        the default preview format (``width >= 640``, smallest area, highest fps).
+        When ``resolution is None``, uses that default preview selection directly.
+        """
         super().__init__(parent)
+        if resolution is not None and (
+            len(resolution) != 2
+            or any(type(value) is not int or value <= 0 for value in resolution)
+        ):
+            raise ValueError('预览分辨率必须包含两个正整数。')
         self.device_id = bytes(device.id()).decode('utf-8', errors='strict')
+        self.requested_resolution: tuple[int, int] | None = resolution
+        self.selected_resolution: tuple[int, int] | None = None
+        self.resolution_matched: bool = True
+        self._actual_resolution: tuple[int, int] | None = None
         self._lock = threading.Lock()
         self._latest = None
         self._closed = False
         self.camera = QCamera(device, self)
-        # Prefer modest preview sizes; full-resolution capture is not needed
-        # for monochrome whole-frame mean brightness calibration.
-        formats = [f for f in device.videoFormats() if f.resolution().width() >= 640]
-        if formats:
-            self.camera.setCameraFormat(min(formats, key=lambda f: (
-                f.resolution().width() * f.resolution().height(), -f.maxFrameRate())))
+
+        all_formats = list(device.videoFormats())
+        chosen = None
+        if resolution is not None:
+            matching = [
+                fmt for fmt in all_formats
+                if (fmt.resolution().width(), fmt.resolution().height()) == resolution
+            ]
+            if matching:
+                chosen = max(matching, key=lambda fmt: fmt.maxFrameRate())
+            else:
+                self.resolution_matched = False
+
+        if chosen is None:
+            # Prefer modest preview sizes; full-resolution capture is not needed
+            # for monochrome whole-frame mean brightness calibration.
+            formats = [fmt for fmt in all_formats if fmt.resolution().width() >= 640]
+            if formats:
+                chosen = min(formats, key=lambda fmt: (
+                    fmt.resolution().width() * fmt.resolution().height(), -fmt.maxFrameRate()))
+
+        if chosen is not None:
+            self.camera.setCameraFormat(chosen)
+            size = chosen.resolution()
+            self.selected_resolution = (size.width(), size.height())
+
         self.sink = QVideoSink(self)
         self.capture = QMediaCaptureSession(self)
         self.capture.setCamera(self.camera)
@@ -35,6 +78,12 @@ class CameraPreview(QObject):
         # Timestamp on the delivery thread, not when the GUI eventually polls.
         self.sink.videoFrameChanged.connect(self._receive, Qt.ConnectionType.DirectConnection)
         self.camera.errorOccurred.connect(lambda error, text: self.failed.emit(text))
+
+    @property
+    def actual_resolution(self) -> tuple[int, int] | None:
+        """Actual delivered frame dimensions `(width, height)`, or None before first frame."""
+        with self._lock:
+            return self._actual_resolution
 
     def start(self):
         self.camera.start()
@@ -48,6 +97,7 @@ class CameraPreview(QObject):
             return
         with self._lock:
             if not self._closed:
+                self._actual_resolution = (image.width(), image.height())
                 self._latest = image, captured_at
 
     def take_latest(self):

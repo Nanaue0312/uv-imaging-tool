@@ -121,6 +121,10 @@ def test_control_groups_do_not_stretch_vertically_with_window(tmp_path, monkeypa
         app.processEvents()
         group = window.usb_pu_controls_group
         assert group.height() <= group.sizeHint().height() + 2
+        window.tabs.setCurrentIndex(2)
+        app.processEvents()
+        for group in window.dac_panel.findChildren(QGroupBox):
+            assert group.height() <= group.sizeHint().height() + 2, group.title()
     finally:
         window.close()
 

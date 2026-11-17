@@ -5,9 +5,11 @@ from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 import cv2  # type: ignore[import-not-found]
+import numpy as np
 import pytest
 
 from noise_detect.camera.capture_worker import (
+    CaptureWorker,
     RTSP_FFMPEG_CAPTURE_OPTIONS,
     RTSP_OPEN_TIMEOUT_MSEC,
     RTSP_READ_TIMEOUT_MSEC,
@@ -22,7 +24,7 @@ from noise_detect.camera.capture_worker import (
     read_usb_pu_controls,
     resolve_capture_fps,
 )
-from noise_detect.models import UsbPuControlSettings
+from noise_detect.models import DetectionSettings, UsbPuControlSettings
 
 
 def test_linux_probe_uses_video_device_paths() -> None:
@@ -308,3 +310,67 @@ def test_read_usb_pu_controls_returns_finite_values() -> None:
     assert controls["brightness"] == 12.0
     assert controls["contrast"] == 34.0
     assert "saturation" not in controls
+
+
+@pytest.mark.parametrize(
+    "kind,preview_only,requested,expected",
+    [
+        ("usb", False, (640, 480), [(cv2.CAP_PROP_FRAME_WIDTH, 640), (cv2.CAP_PROP_FRAME_HEIGHT, 480)]),
+        ("usb", False, None, []),
+        ("usb", True, (640, 480), [(cv2.CAP_PROP_FRAME_WIDTH, 640), (cv2.CAP_PROP_FRAME_HEIGHT, 480)]),
+        ("usb", True, (1920, 1080), [(cv2.CAP_PROP_FRAME_WIDTH, 1920), (cv2.CAP_PROP_FRAME_HEIGHT, 1080)]),
+        ("usb", True, None, [(cv2.CAP_PROP_FRAME_WIDTH, 1920), (cv2.CAP_PROP_FRAME_HEIGHT, 1080)]),
+        ("rtsp", False, (640, 480), []),
+        ("rtsp", True, (640, 480), []),
+    ],
+)
+def test_capture_worker_applies_usb_resolution_before_probing_in_both_modes(
+    monkeypatch, kind, preview_only, requested, expected,
+) -> None:
+    source = VideoSource.usb(0) if kind == "usb" else VideoSource.rtsp("rtsp://example.test/live")
+    worker = CaptureWorker(
+        source,
+        DetectionSettings(),
+        preview_only=preview_only,
+        usb_resolution=requested,
+    )
+
+    class FakeCapture:
+        def __init__(self) -> None:
+            self.set_calls: list[tuple[int, int]] = []
+            self.probed = False
+
+        def isOpened(self) -> bool:
+            return True
+
+        def set(self, prop: int, value: int) -> bool:
+            assert not self.probed
+            self.set_calls.append((prop, value))
+            return True
+
+        def get(self, prop: int) -> float:
+            self.probed = True
+            assert self.set_calls == expected
+            return 30.0 if prop == cv2.CAP_PROP_FPS else 8.0
+
+        def read(self):
+            assert self.set_calls == expected
+            worker.stop()
+            return True, np.zeros((8, 8, 3), np.uint8)
+
+        def release(self) -> None:
+            pass
+
+    capture = FakeCapture()
+    monkeypatch.setattr("noise_detect.camera.capture_worker.open_capture", lambda _src: capture)
+    worker.run()
+    assert capture.set_calls == expected
+    packet = worker.take_latest()
+    assert packet is not None
+    assert packet.plain_frame.shape == (8, 8, 3)
+
+
+@pytest.mark.parametrize("size", [(0, 480), (640, -1), (640, True), (640,), (640.0, 480)])
+def test_capture_worker_rejects_invalid_usb_resolution(size) -> None:
+    with pytest.raises(ValueError):
+        CaptureWorker(VideoSource.usb(0), DetectionSettings(), usb_resolution=size)

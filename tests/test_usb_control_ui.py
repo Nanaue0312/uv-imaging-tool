@@ -80,3 +80,15 @@ def test_range_minimum_and_step_come_from_device(window):
     window._handle_usb_pu_capabilities({"brightness": ControlRange(-128, 126, 2)})
     spin = window.usb_pu_control_spins["brightness"]
     assert (spin.minimum(), spin.maximum(), spin.singleStep()) == (-128, 126, 2)
+
+
+def test_polished_ui_titles_and_glossary_terminology(window):
+    assert window.windowTitle() == "UV Image 工具集"
+    assert [window.tabs.tabText(i) for i in range(window.tabs.count())] == [
+        "噪声监测",
+        "人工缺陷标记",
+        "DAC 曲线标定",
+    ]
+    assert "缺陷校正表" in window.tabs.tabToolTip(1)
+    assert "完整映射表（LUT）" in window.tabs.tabToolTip(2)
+    assert "仅用于“噪声监测”" not in window.usb_resolution_combo.toolTip()

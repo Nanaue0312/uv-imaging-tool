@@ -113,7 +113,8 @@ def test_camera_category_alias_is_windows_only(monkeypatch):
 @pytest.mark.parametrize('kind,preview_only,requested,expected', [
     ('usb', False, (640, 480), [(cv2.CAP_PROP_FRAME_WIDTH, 640), (cv2.CAP_PROP_FRAME_HEIGHT, 480)]),
     ('usb', False, None, []),
-    ('usb', True, (640, 480), [(cv2.CAP_PROP_FRAME_WIDTH, 1920), (cv2.CAP_PROP_FRAME_HEIGHT, 1080)]),
+    ('usb', True, (640, 480), [(cv2.CAP_PROP_FRAME_WIDTH, 640), (cv2.CAP_PROP_FRAME_HEIGHT, 480)]),
+    ('usb', True, None, [(cv2.CAP_PROP_FRAME_WIDTH, 1920), (cv2.CAP_PROP_FRAME_HEIGHT, 1080)]),
     ('rtsp', False, (640, 480), []),
 ])
 def test_worker_requests_usb_size_before_reading_without_affecting_other_modes(
@@ -267,22 +268,154 @@ def test_busy_task_locks_preopen_resolution(window, busy_attribute):
     finally:
         setattr(instance, busy_attribute, None)
 
-def test_resolution_controls_belong_to_connection_group_and_only_monitor_usb_is_editable(window):
-    instance, _ = window
+def test_resolution_controls_work_across_all_three_tabs_and_disable_for_rtsp(window, monkeypatch):
+    instance, cameras = window
+    monkeypatch.setattr('noise_detect.ui.main_window.QCameraDevice', CameraMetadata)
     instance.show()
     assert instance.usb_resolution_panel.parentWidget() is instance.open_button.parentWidget()
     assert instance.usb_resolution_panel.isVisible()
+    assert '仅用于“噪声监测”' not in instance.usb_resolution_combo.toolTip()
+
+    # Tab 0: 噪声监测
     assert instance.usb_resolution_combo.isEnabled()
     instance.source_combo.setCurrentIndex(1)
     assert not instance.usb_resolution_combo.isEnabled()
     assert 'RTSP' in instance.usb_resolution_status.text()
+
+    # Tab 1: 人工缺陷标记
     instance.source_combo.setCurrentIndex(0)
     instance.tabs.setCurrentIndex(1)
+    assert instance.usb_resolution_combo.isEnabled()
+    assert '不使用此设置' not in instance.usb_resolution_status.text()
+    instance.source_combo.setCurrentIndex(1)
     assert not instance.usb_resolution_combo.isEnabled()
-    assert '1080' in instance.usb_resolution_status.text()
+    assert 'RTSP' in instance.usb_resolution_status.text()
+
+    # Tab 2: DAC 曲线标定目标设备（自动同步先前选定的目标设备，选回占位项时禁用）
+    instance.source_combo.setCurrentIndex(0)
     instance.tabs.setCurrentIndex(2)
+    assert instance.usb_resolution_combo.isEnabled()
+    assert [instance.usb_resolution_combo.itemData(i) for i in range(instance.usb_resolution_combo.count())] == [
+        None, (640, 480), (1280, 720),
+    ]
+    assert '不使用此设置' not in instance.usb_resolution_status.text()
+    instance.device_combo.setCurrentIndex(0)
+    assert not instance.usb_resolution_combo.isEnabled()  # Placeholder disables resolution selection
+    instance.device_combo.setCurrentIndex(2)  # CameraMetadata('target', ((640, 480), (1280, 720)))
+    assert instance.usb_resolution_combo.isEnabled()
+    select_size(instance.usb_resolution_combo, (1280, 720))
+    instance.device_combo.setCurrentIndex(1)  # CameraMetadata('other', ((1920, 1080),))
+    assert [instance.usb_resolution_combo.itemData(i) for i in range(instance.usb_resolution_combo.count())] == [
+        None, (1920, 1080),
+    ]
+    instance.device_combo.setCurrentIndex(2)
+    assert instance.usb_resolution_combo.currentData() == (1280, 720)
+    instance.source_combo.setCurrentIndex(1)
     assert not instance.usb_resolution_combo.isEnabled()
-    assert 'DAC' in instance.usb_resolution_status.text()
+    assert 'RTSP' in instance.usb_resolution_status.text()
+
+
+def test_marker_tab_uses_selected_usb_resolution_and_gates_capture_on_1080p(window, monkeypatch):
+    instance, cameras = window
+    cameras[1].sizes = ((1280, 720), (1920, 1080))
+    instance.refresh_button.click()
+    captures = []
+
+    class Capture:
+        def __init__(self):
+            self.width, self.height = 1920, 1080
+            self.requests = []
+        def isOpened(self): return True
+        def set(self, prop, value):
+            self.requests.append((prop, value))
+            if prop == cv2.CAP_PROP_FRAME_WIDTH:
+                self.width = value
+            elif prop == cv2.CAP_PROP_FRAME_HEIGHT:
+                self.height = value
+            return True
+        def get(self, prop):
+            return {cv2.CAP_PROP_FPS: 30, cv2.CAP_PROP_FRAME_WIDTH: self.width,
+                    cv2.CAP_PROP_FRAME_HEIGHT: self.height}.get(prop, 0)
+        def read(self):
+            time.sleep(0.01)
+            return True, np.zeros((self.height, self.width, 3), np.uint8)
+        def release(self): pass
+
+    def open_capture(source):
+        capture = Capture()
+        captures.append(capture)
+        return capture
+
+    monkeypatch.setattr('noise_detect.camera.capture_worker.open_capture', open_capture)
+    instance.tabs.setCurrentIndex(1)
+    select_size(instance.usb_resolution_combo, (1280, 720))
+    instance.open_button.click()
+    wait_for(lambda: instance.source_fps > 0 and instance.resolution == (1280, 720))
+    assert captures[0].requests[:2] == [(cv2.CAP_PROP_FRAME_WIDTH, 1280), (cv2.CAP_PROP_FRAME_HEIGHT, 720)]
+    assert not instance.usb_resolution_combo.isEnabled()
+    assert not instance.marker_panel.freeze_button.isEnabled()
+    assert not instance.marker_panel.capture_button.isEnabled()
+    assert '1920 × 1080' in instance.usb_resolution_status.text()
+
+    instance.close_button.click()
+    assert instance.worker is None
+    assert instance.usb_resolution_combo.isEnabled()
+    select_size(instance.usb_resolution_combo, None)
+    instance.open_button.click()
+    wait_for(lambda: instance.marker_panel.freeze_button.isEnabled())
+    assert captures[1].requests[:2] == [(cv2.CAP_PROP_FRAME_WIDTH, 1920), (cv2.CAP_PROP_FRAME_HEIGHT, 1080)]
+    assert instance.resolution == (1920, 1080)
+    assert instance.marker_panel.capture_button.isEnabled()
+
+
+def test_dac_tab_passes_target_resolution_and_locks_while_connected_active_or_busy(window, monkeypatch):
+    from types import SimpleNamespace
+    instance, cameras = window
+    monkeypatch.setattr('noise_detect.ui.main_window.QCameraDevice', CameraMetadata)
+    opened = []
+
+    def fake_open_target(camera, target_resolution=None):
+        opened.append((camera, target_resolution))
+        target_preview = SimpleNamespace(
+            requested_resolution=target_resolution,
+            selected_resolution=(640, 480),
+            resolution_matched=False,
+            actual_resolution=(640, 480),
+        )
+        instance.dac_panel.previews = [SimpleNamespace(), target_preview]
+        instance.dac_panel.state_changed.emit()
+
+    monkeypatch.setattr(instance.dac_panel, 'open_target', fake_open_target)
+    monkeypatch.setattr(instance.dac_panel, 'close_connection', lambda: (
+        instance.dac_panel.previews.clear(),
+        instance.dac_panel.state_changed.emit(),
+        True,
+    )[-1])
+
+    instance.tabs.setCurrentIndex(2)
+    instance.device_combo.setCurrentIndex(2)
+    select_size(instance.usb_resolution_combo, (1280, 720))
+    instance.open_button.click()
+    assert opened == [(cameras[1], (1280, 720))]
+    assert not instance.usb_resolution_combo.isEnabled()
+    assert not instance._can_change_usb_resolution()
+    assert '640 × 480' in instance.usb_resolution_status.text()
+    assert '未采用' in instance.usb_resolution_status.text()
+
+    instance.close_button.click()
+    assert instance.usb_resolution_combo.isEnabled()
+    assert instance._can_change_usb_resolution()
+
+    for attr, value in (('session', SimpleNamespace(active=True)), ('job', object())):
+        setattr(instance.dac_panel, attr, value)
+        try:
+            instance.dac_panel.state_changed.emit()
+            assert not instance.usb_resolution_combo.isEnabled()
+            assert not instance._can_change_usb_resolution()
+        finally:
+            setattr(instance.dac_panel, attr, None)
+    instance.dac_panel.state_changed.emit()
+    assert instance.usb_resolution_combo.isEnabled()
 
 def test_resolution_stays_locked_until_worker_is_fully_closed(window):
     from unittest.mock import Mock
