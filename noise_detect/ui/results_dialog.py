@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import Literal
 
 import numpy as np  # type: ignore[import-not-found]
-from matplotlib import font_manager  # type: ignore[import-not-found]
 from matplotlib.backend_bases import MouseEvent  # type: ignore[import-not-found]
 from matplotlib.backends.backend_qt import (  # type: ignore[import-not-found]
     NavigationToolbar2QT,
@@ -14,13 +13,14 @@ from matplotlib.backends.backend_qtagg import (  # type: ignore[import-not-found
     FigureCanvasQTAgg,
 )
 from matplotlib.figure import Figure  # type: ignore[import-not-found]
-from matplotlib.font_manager import FontProperties  # type: ignore[import-not-found]
 from matplotlib.ticker import MaxNLocator  # type: ignore[import-not-found]
-from PySide6.QtCore import Qt, QUrl  # type: ignore[import-not-found]
+from PySide6.QtCore import QSize, Qt, QUrl  # type: ignore[import-not-found]
 from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
+    QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QMessageBox,
@@ -34,25 +34,14 @@ from noise_detect.recording.metrics import (  # type: ignore[import-not-found]
     RecordingMetrics,
     calculate_metrics,
 )
-
-
-def chinese_font_properties() -> FontProperties:
-    """Select an installed CJK font so Matplotlib can render Chinese text."""
-    preferred_families = (
-        "PingFang SC",
-        "Hiragino Sans GB",
-        "Heiti SC",
-        "Arial Unicode MS",
-        "Microsoft YaHei",
-        "SimHei",
-        "Noto Sans CJK SC",
-    )
-    installed = {font.name: font.fname for font in font_manager.fontManager.ttflist}
-    for family in preferred_families:
-        path = installed.get(family)
-        if path:
-            return FontProperties(fname=path)
-    return FontProperties(family="sans-serif")
+from noise_detect.ui.theme import (
+    CONTROL_HEIGHT,
+    apply_theme,
+    chinese_font_properties,
+    set_label_role,
+    set_widget_property,
+    style_video_placeholder,
+)
 
 
 class ResultsDialog(QDialog):
@@ -83,63 +72,98 @@ class ResultsDialog(QDialog):
             source_fps=source_fps,
         )
 
-        self.setWindowTitle("逐帧光斑统计折线图")
-        self.resize(1180, 760)
+        self.setWindowTitle("逐帧白色光斑统计折线图")
+        self.resize(1220, 780)
         self.setModal(True)
+        apply_theme(self)
         self._build_ui()
         self._render_chart()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(8)
 
-        toolbar_row = QHBoxLayout()
+        metrics_grid = QGridLayout()
+        metrics_grid.setSpacing(8)
         self.metric_labels: dict[str, QLabel] = {}
-        for key, text, tooltip in self._metric_presentations(self.metrics):
-            label = QLabel(text)
-            label.setStyleSheet(
-                "QLabel { font-weight: 600; padding: 4px 7px; "
-                "border-radius: 5px; } "
-                "QLabel:hover { background: rgba(37, 99, 235, 0.10); }"
-            )
-            label.setToolTip(tooltip)
-            label.setCursor(Qt.CursorShape.WhatsThisCursor)
-            toolbar_row.addWidget(label)
-            self.metric_labels[key] = label
-        toolbar_row.addStretch(1)
-        toolbar_row.addWidget(QLabel("每屏显示："))
+        for index, (key, title, value, tooltip) in enumerate(self._metric_presentations(self.metrics)):
+            card = QFrame()
+            set_widget_property(card, "role", "metricCard")
+            card.setToolTip(tooltip)
+            card.setCursor(Qt.CursorShape.WhatsThisCursor)
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(10, 6, 10, 6)
+            card_layout.setSpacing(2)
 
-        self.window_size_combo = QComboBox()
-        for size in self.WINDOW_SIZE_OPTIONS:
-            self.window_size_combo.addItem(f"{size} 帧", size)
-        self.window_size_combo.addItem("全部帧", 0)
-        self.window_size_combo.setCurrentText("250 帧")
-        self.window_size_combo.currentIndexChanged.connect(self._window_size_changed)
-        toolbar_row.addWidget(self.window_size_combo)
-        root.addLayout(toolbar_row)
+            title_label = QLabel(title)
+            set_label_role(title_label, "muted")
+            title_label.setToolTip(tooltip)
+
+            value_label = QLabel(value)
+            set_label_role(value_label, "metricHighlight" if key in ("total_spots", "active_rate") else "metricValue")
+            value_label.setToolTip(tooltip)
+            value_label.setCursor(Qt.CursorShape.WhatsThisCursor)
+
+            card_layout.addWidget(title_label)
+            card_layout.addWidget(value_label)
+            metrics_grid.addWidget(card, index // 4, index % 4)
+            self.metric_labels[key] = value_label
+        root.addLayout(metrics_grid)
 
         self.figure = Figure(figsize=(10, 6), dpi=100, layout="constrained")
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.axes = self.figure.subplots()
         self.navigation_toolbar = NavigationToolbar2QT(self.canvas, self)
+        self.navigation_toolbar.setIconSize(QSize(18, 18))
+        self.navigation_toolbar.setFixedHeight(CONTROL_HEIGHT + 2)
         self.navigation_toolbar.setToolTip(
-            "可使用缩放、平移和复位工具调整折线图显示范围"
+            "可使用缩放、平移、复位及导出图片工具调整和保存折线图"
         )
-        root.addWidget(self.navigation_toolbar)
-        root.addWidget(self.canvas, 1)
 
-        self.hover_label = QLabel("将鼠标移动到折线数据点，可查看帧序号和光斑数；双击数据点自动显示对应图片")
+        toolbar_row = QHBoxLayout()
+        toolbar_row.setSpacing(6)
+        toolbar_row.addWidget(self.navigation_toolbar, 1)
+        toolbar_row.addWidget(QLabel("每屏显示："))
+        self.window_size_combo = QComboBox()
+        for size in self.WINDOW_SIZE_OPTIONS:
+            self.window_size_combo.addItem(f"{size} 帧", size)
+        self.window_size_combo.addItem("全部帧", 0)
+        self.window_size_combo.setCurrentText("250 帧")
+        self.window_size_combo.setMinimumWidth(104)
+        self.window_size_combo.setToolTip("设置单屏折线图显示的帧数区间；帧数较多时建议分段查看")
+        self.window_size_combo.currentIndexChanged.connect(self._window_size_changed)
+        toolbar_row.addWidget(self.window_size_combo)
+        root.addLayout(toolbar_row)
+
+        chart_card = QFrame()
+        set_widget_property(chart_card, "role", "panelCard")
+        chart_layout = QVBoxLayout(chart_card)
+        chart_layout.setContentsMargins(6, 6, 6, 6)
+        chart_layout.addWidget(self.canvas, 1)
+        root.addWidget(chart_card, 1)
+
+        self.hover_label = QLabel("将鼠标移动到折线数据点，可查看帧序号、光斑数与经过时间；双击数据点打开对应帧图")
         self.hover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.hover_label.setMinimumHeight(30)
-        self.hover_label.setStyleSheet("font-weight: 600;")
+        self.hover_label.setMinimumHeight(32)
+        set_label_role(self.hover_label, "infoBanner")
         root.addWidget(self.hover_label)
 
         footer = QHBoxLayout()
+        footer.setSpacing(6)
         self.previous_button = QPushButton("上一段")
+        self.previous_button.setMinimumWidth(76)
+        self.previous_button.setToolTip("查看前一帧区间")
         self.next_button = QPushButton("下一段")
+        self.next_button.setMinimumWidth(76)
+        self.next_button.setToolTip("查看后一帧区间")
         self.range_label = QLabel()
+        set_label_role(self.range_label, "statusNeutral")
         self.window_jump_combo = QComboBox()
-        self.window_jump_combo.setToolTip("直接跳转到指定分段")
+        self.window_jump_combo.setMinimumWidth(160)
+        self.window_jump_combo.setToolTip("直接跳转到指定帧分段")
         close_button = QPushButton("关闭")
+        close_button.setMinimumWidth(76)
 
         self.previous_button.clicked.connect(self._previous_window)
         self.next_button.clicked.connect(self._next_window)
@@ -248,52 +272,60 @@ class ResultsDialog(QDialog):
         self._refresh_window_jump_options()
         self.previous_button.setEnabled(self.window_index > 0)
         self.next_button.setEnabled(self.window_index + 1 < self.window_count)
-        self.hover_label.setText("将鼠标移动到折线数据点，可查看帧序号和光斑数；双击数据点自动显示对应图片")
+        self.hover_label.setText("将鼠标移动到折线数据点，可查看帧序号、光斑数与经过时间；双击数据点打开对应帧图")
         self.canvas.draw_idle()
 
     @staticmethod
     def _metric_presentations(
         metrics: RecordingMetrics,
-    ) -> tuple[tuple[str, str, str], ...]:
+    ) -> tuple[tuple[str, str, str, str], ...]:
         return (
             (
                 "total_frames",
-                f"总帧 {metrics.total_frames}",
+                "统计总帧数",
+                f"{metrics.total_frames}",
                 "本次记录成功保存并参与统计的画面总帧数。",
             ),
             (
                 "active_rate",
-                f"活跃率 {metrics.active_rate:.2%}",
+                "光斑活跃率",
+                f"{metrics.active_rate:.2%}",
                 "至少检测到 1 个光斑的帧数 ÷ 总帧数，表示检测到光斑的时间占比。",
             ),
             (
                 "nonzero_median",
-                f"非零中位数 {metrics.nonzero_median:g}",
+                "非零帧中位数",
+                f"{metrics.nonzero_median:g}",
                 "只统计光斑数大于 0 的帧，其中位数表示活跃帧的典型光斑数量，不受大量 0 和极端尖峰明显影响。",
             ),
             (
                 "nonzero_p95",
-                f"非零 P95 {metrics.nonzero_p95:g}",
+                "非零帧 P95",
+                f"{metrics.nonzero_p95:g}",
                 "只统计非零帧；约 95% 的活跃帧光斑数不超过该值，用于描述活跃帧的高位水平。",
             ),
             (
                 "spike_rate",
-                f"尖峰率(≥{metrics.spike_threshold}) {metrics.spike_rate:.2%}",
+                f"尖峰率 (≥{metrics.spike_threshold})",
+                f"{metrics.spike_rate:.2%}",
                 f"光斑数达到或超过 {metrics.spike_threshold} 的帧数 ÷ 总帧数，表示高光斑尖峰出现的频率。",
             ),
             (
                 "total_spots",
-                f"总光斑 {metrics.total_spots}",
+                "累计光斑数",
+                f"{metrics.total_spots}",
                 "所有帧检测光斑数的累计总和；同一个持续光斑可能在连续多帧中被重复计数。",
             ),
             (
                 "spots_per_second",
-                f"每秒 {metrics.spots_per_second:.2f}",
+                "平均每秒光斑",
+                f"{metrics.spots_per_second:.2f}",
                 "按相机 FPS 将记录切分为每秒帧组，分别累加各组光斑数后取算术平均；末组不足一秒时直接使用实际光斑数，不按完整一秒折算。",
             ),
             (
                 "spots_per_minute",
-                f"每分钟 {metrics.spots_per_minute:.2f}",
+                "平均每分钟光斑",
+                f"{metrics.spots_per_minute:.2f}",
                 "按相机 FPS × 60 将记录切分为每分钟帧组，分别累加各组光斑数后取算术平均；末组不足一分钟时直接使用实际光斑数，不按完整一分钟折算。",
             ),
         )
@@ -397,7 +429,7 @@ class ResultsDialog(QDialog):
         if hasattr(self, "annotation"):
             self.annotation.set_visible(False)
         self.hovered_record = None
-        self.hover_label.setText("将鼠标移动到折线数据点，可查看帧序号和光斑数；双击数据点自动显示对应图片")
+        self.hover_label.setText("将鼠标移动到折线数据点，可查看帧序号、光斑数与经过时间；双击数据点打开对应帧图")
         self.canvas.draw_idle()
 
     def _refresh_window_jump_options(self) -> None:
@@ -470,17 +502,18 @@ class ImagePreviewDialog(QDialog):
         self.image_path = image_path
         self.setWindowTitle(f"第 {frame_index} 帧 · 光斑数 {spot_count}")
         self.resize(960, 700)
+        apply_theme(self)
 
         root = QVBoxLayout(self)
-        title = QLabel(f"帧序号：{frame_index}　检测光斑数：{spot_count}")
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(8)
+        title = QLabel(f"帧序号：{frame_index}　|　检测光斑数：{spot_count}")
         title.setStyleSheet("font-size: 16px; font-weight: 600;")
         root.addWidget(title)
 
         image_label = QLabel()
         image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        image_label.setStyleSheet(
-            "background: #111827; outline: 1px solid rgba(255,255,255,0.1);"
-        )
+        style_video_placeholder(image_label)
         pixmap = QPixmap(str(image_path))
         image_label.setPixmap(
             pixmap.scaled(
@@ -493,9 +526,12 @@ class ImagePreviewDialog(QDialog):
         root.addWidget(image_label, 1)
 
         buttons = QHBoxLayout()
+        buttons.setSpacing(6)
         buttons.addStretch(1)
         open_file_button = QPushButton("用系统应用打开")
+        open_file_button.setMinimumWidth(120)
         close_button = QPushButton("关闭")
+        close_button.setMinimumWidth(76)
         open_file_button.clicked.connect(self._open_file)
         close_button.clicked.connect(self.accept)
         buttons.addWidget(open_file_button)

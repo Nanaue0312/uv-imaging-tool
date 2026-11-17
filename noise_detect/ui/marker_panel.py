@@ -10,14 +10,21 @@ import numpy as np
 from PySide6.QtCore import Qt, Signal, QTimer
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QMessageBox,
-    QPushButton, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QFileDialog, QGroupBox, QHBoxLayout, QLabel, QMessageBox,
+    QPushButton, QSizePolicy, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from noise_detect.defects.cal import parse_cal, save_cal
 from noise_detect.defects.frame_capture import FrameCapture, read_frame
 from noise_detect.defects.project import MarkerProject, load_project, save_project
 from noise_detect.ui.marker_canvas import MarkerCanvas
+from noise_detect.ui.theme import (
+    apply_theme,
+    configure_group_box,
+    set_button_role,
+    set_label_role,
+    style_video_placeholder,
+)
 
 
 class MarkerPanel(QWidget):
@@ -39,82 +46,199 @@ class MarkerPanel(QWidget):
         self.capture_timer = QTimer(self)
         self.capture_timer.setInterval(100)
         self.capture_timer.timeout.connect(self._capture_progress)
+        if self.styleSheet() == "":
+            apply_theme(self)
         root = QVBoxLayout(self)
-        root.setContentsMargins(6, 6, 6, 6)
-        root.setSpacing(6)
-        capture = QHBoxLayout()
+        root.setContentsMargins(0, 8, 0, 0)
+        root.setSpacing(8)
+
+        source_group = QGroupBox("1080p 采集与工程")
+        source_card_layout = QVBoxLayout(source_group)
+
+        capture_row = QHBoxLayout()
+        capture_row.setSpacing(6)
+        capture_tag = QLabel("画面采集：")
+        set_label_role(capture_tag, "statusNeutral")
         self.freeze_button = QPushButton('抓取 1080p 单帧')
+        set_button_role(self.freeze_button, "primary")
+        self.freeze_button.setToolTip(
+            '抓取当前 1920×1080 实时帧作为参考画面并自动释放视频源，随后可开始人工缺陷标记'
+        )
         self.freeze_button.setEnabled(False)
         self.recapture_button = QPushButton('重新采集')
-        self.save_button = QPushButton('保存工程')
-        self.load_button = QPushButton('加载工程')
-        self.import_button = QPushButton('导入 .cal')
-        self.export_button = QPushButton('导出 .cal')
-        for button in (self.freeze_button, self.recapture_button, self.save_button, self.load_button, self.import_button, self.export_button):
-            capture.addWidget(button)
-        root.addLayout(capture)
-        batch = QHBoxLayout()
+        self.recapture_button.setToolTip('重新打开顶部选定的视频源以抓取新的 1080p 画面')
         self.duration_spin = QSpinBox()
         self.duration_spin.setRange(1, 600)
         self.duration_spin.setValue(10)
         self.duration_spin.setSuffix(' 秒')
+        self.duration_spin.setMinimumWidth(84)
+        self.duration_spin.setToolTip('连续抓帧持续时间（1–600 秒）；按实际到达帧无损保存为 BMP')
         self.capture_button = QPushButton('连续抓帧')
+        self.capture_button.setToolTip(
+            '在指定时长内无抽帧保存所有到达的 1920×1080 原始帧为无损 BMP 帧集'
+        )
         self.capture_button.setEnabled(False)
-        self.stop_capture_button = QPushButton('提前停止')
+        self.stop_capture_button = QPushButton('停止抓帧')
+        set_button_role(self.stop_capture_button, "danger")
+        self.stop_capture_button.setToolTip('提前结束连续抓帧并等待队列中的图片保存完成')
         self.stop_capture_button.setEnabled(False)
         self.open_capture_button = QPushButton('打开帧集')
-        self.capture_status = QLabel('全帧无损 BMP；1080p 30 FPS 约 178 MiB/秒，请预留磁盘空间。')
+        self.open_capture_button.setToolTip(
+            '浏览已采集的帧集目录（含 capture.json），切换参考图时共用同一套缺陷标记'
+        )
+        for widget in (
+            capture_tag,
+            self.freeze_button,
+            self.recapture_button,
+            QLabel('时长：'),
+            self.duration_spin,
+            self.capture_button,
+            self.stop_capture_button,
+            self.open_capture_button,
+        ):
+            capture_row.addWidget(widget)
+        capture_row.addStretch(1)
+        source_card_layout.addLayout(capture_row)
+
+        project_row = QHBoxLayout()
+        project_row.setSpacing(6)
+        project_tag = QLabel("工程与表：")
+        set_label_role(project_tag, "statusNeutral")
+        self.save_button = QPushButton('保存工程')
+        self.save_button.setToolTip(
+            '保存当前参考画面、人工缺陷标记及撤销历史到标记工程目录（供后续继续编辑）'
+        )
+        self.load_button = QPushButton('加载工程')
+        self.load_button.setToolTip('从已保存的标记工程目录恢复参考画面与人工缺陷标记')
+        self.import_button = QPushButton('导入 .cal')
+        self.import_button.setToolTip(
+            '导入 1920×1080 缺陷校正表（BAD_PIXELS_V1），支持替换或合并当前标记'
+        )
+        self.export_button = QPushButton('导出 .cal')
+        set_button_role(self.export_button, "primary")
+        self.export_button.setToolTip(
+            '将当前非空缺陷标记导出为相机端兼容的 1920×1080 缺陷校正表（.cal）；注意导出不等于保存工程'
+        )
+        self.capture_status = QLabel('无损 BMP 连续抓帧；1080p 30 FPS 约 178 MiB/秒，请预留充足磁盘空间。')
+        set_label_role(self.capture_status, "muted")
         self.capture_status.setWordWrap(True)
-        for widget in (QLabel('采集时长'), self.duration_spin, self.capture_button,
-                       self.stop_capture_button, self.open_capture_button):
-            batch.addWidget(widget)
-        batch.addStretch()
-        root.addLayout(batch)
-        root.addWidget(self.capture_status)
+        for widget in (
+            project_tag,
+            self.save_button,
+            self.load_button,
+            self.import_button,
+            self.export_button,
+        ):
+            project_row.addWidget(widget)
+        project_row.addStretch(1)
+        source_card_layout.addLayout(project_row)
+        source_card_layout.addWidget(self.capture_status)
+        configure_group_box(source_group)
+        root.addWidget(source_group)
+
+        tools_group = QGroupBox("参考帧与标记工具")
+        tools_card_layout = QVBoxLayout(tools_group)
+
         gallery = QHBoxLayout()
+        gallery.setSpacing(6)
         self.frame_combo = QComboBox()
         self.frame_combo.setMinimumContentsLength(20)
         self.frame_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.frame_combo.setToolTip('切换帧集中的参考图片；所有图片共用同一套缺陷标记和撤销历史')
         self.previous_frame_button = QPushButton('上一张')
+        self.previous_frame_button.setMinimumWidth(72)
+        self.previous_frame_button.setToolTip('切换到帧集中的上一张参考图片')
         self.next_frame_button = QPushButton('下一张')
-        gallery.addWidget(QLabel('参考图片（共用标记）'))
+        self.next_frame_button.setMinimumWidth(72)
+        self.next_frame_button.setToolTip('切换到帧集中的下一张参考图片')
+        gallery_label = QLabel('参考图片（共用标记）：')
+        set_label_role(gallery_label, "statusNeutral")
+        gallery.addWidget(gallery_label)
         gallery.addWidget(self.frame_combo, 1)
         gallery.addWidget(self.previous_frame_button)
         gallery.addWidget(self.next_frame_button)
-        root.addLayout(gallery)
+        tools_card_layout.addLayout(gallery)
+
         tools = QHBoxLayout()
+        tools.setSpacing(6)
         self.type_combo = QComboBox()
         self.type_combo.addItem('亮点 (1)', 1)
         self.type_combo.addItem('暗点 (0)', 0)
+        self.type_combo.setMinimumWidth(92)
+        self.type_combo.setToolTip(
+            '选择缺陷标记类型：亮点 (1) 在画布以红色显示，暗点 (0) 在画布以青色显示'
+        )
         self.mode_combo = QComboBox()
-        for label, mode in [('点选', 'point'), ('涂抹', 'brush'), ('画线', 'line'), ('精确删除', 'delete'), ('平移', 'pan')]:
+        for label, mode in [('点选', 'point'), ('涂抹', 'brush'), ('画线', 'line'), ('精确删除', 'delete'), ('平移视图', 'pan')]:
             self.mode_combo.addItem(label, mode)
+        self.mode_combo.setMinimumWidth(96)
+        self.mode_combo.setToolTip(
+            '选择画布交互模式：点选单像素 / 涂抹区域 / 两点画线 / 精确删除单点 / 平移视图（任意模式下均支持中键拖拽平移、滚轮缩放、Shift+左键精确删除）'
+        )
         self.brush_spin = QSpinBox()
         self.brush_spin.setRange(0, 30)
         self.brush_spin.setValue(3)
         self.brush_spin.setPrefix('半径 ')
         self.brush_spin.setSuffix(' px')
+        self.brush_spin.setMinimumWidth(104)
+        self.brush_spin.setToolTip('涂抹模式画笔半径（0–30 原图像素，0 表示仅单像素）；单次拖动可整体撤销')
         self.undo_button = QPushButton('撤销')
+        self.undo_button.setMinimumWidth(64)
+        self.undo_button.setToolTip('撤销上一步人工缺陷标记或导入操作')
         self.redo_button = QPushButton('重做')
+        self.redo_button.setMinimumWidth(64)
+        self.redo_button.setToolTip('恢复已撤销的缺陷标记操作')
         fit_button = QPushButton('适应窗口')
-        actual_button = QPushButton('1:1')
+        fit_button.setMinimumWidth(78)
+        fit_button.setToolTip('将 1920×1080 画面完整缩放适应当前视口')
+        actual_button = QPushButton('1:1 原图')
+        actual_button.setMinimumWidth(78)
+        actual_button.setToolTip('按 100% 原始像素比例显示画布')
         self.visible_check = QCheckBox('显示标记')
         self.visible_check.setChecked(True)
-        for widget in (self.type_combo, self.mode_combo, self.brush_spin, self.undo_button, self.redo_button, fit_button, actual_button, self.visible_check):
+        self.visible_check.setToolTip('控制画布上是否叠加显示已标记的亮点/暗点位置')
+        tool_tag = QLabel('标记工具：')
+        set_label_role(tool_tag, "statusNeutral")
+        for widget in (
+            tool_tag,
+            self.type_combo,
+            self.mode_combo,
+            self.brush_spin,
+            self.undo_button,
+            self.redo_button,
+            fit_button,
+            actual_button,
+            self.visible_check,
+        ):
             tools.addWidget(widget)
-        root.addLayout(tools)
+        tools.addStretch(1)
+        tools_card_layout.addLayout(tools)
+        configure_group_box(tools_group)
+        root.addWidget(tools_group)
+
         self.stack = QStackedWidget()
-        self.preview_label = QLabel('打开 USB / RTSP 视频源，然后抓取一帧 1920×1080 画面。')
+        self.preview_label = QLabel(
+            '请在顶部打开 USB / RTSP 视频源并输出 1920×1080 画面，\n'
+            '然后点击“抓取 1080p 单帧”或“连续抓帧”，也可直接“加载工程”或“打开帧集”。'
+        )
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_label.setMinimumSize(480, 260)
+        self.preview_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        style_video_placeholder(self.preview_label)
         self.canvas = MarkerCanvas()
         self.stack.addWidget(self.preview_label)
         self.stack.addWidget(self.canvas)
         root.addWidget(self.stack, 1)
-        self.status_label = QLabel('仅导出 1080p 画面坐标；不会转换为其他分辨率。')
-        self.pixel_label = QLabel('滚轮缩放 · 中键平移 · Shift+点击精确删除')
-        root.addWidget(self.status_label)
-        root.addWidget(self.pixel_label)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(10)
+        self.status_label = QLabel('仅导出 1080p 输出画面坐标；不会缩放转换为其他分辨率。')
+        set_label_role(self.status_label, "statusNeutral")
+        self.pixel_label = QLabel('操作：滚轮缩放 · 中键平移 · Shift+左键精确删除')
+        set_label_role(self.pixel_label, "metricValue")
+        footer.addWidget(self.status_label, 1)
+        footer.addWidget(self.pixel_label)
+        root.addLayout(footer)
         self.capture_button.clicked.connect(self.start_capture_interactive)
         self.stop_capture_button.clicked.connect(self.stop_capture)
         self.open_capture_button.clicked.connect(self.open_capture_interactive)
@@ -327,7 +451,10 @@ class MarkerPanel(QWidget):
             self.preview_label.size(), Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.FastTransformation,
         ))
-        self.status_label.setText(f'当前 {width}×{height}；只允许抓取实际 1920×1080 帧。')
+        self.status_label.setText(
+            f'当前 {width}×{height}' + ('（可抓取 1080p 画面）' if valid else '；仅允许抓取实际 1920×1080 帧。')
+        )
+        set_label_role(self.status_label, "statusSuccess" if valid else "statusWarning")
 
     def clear_preview(self) -> None:
         self._preview = None
@@ -367,6 +494,10 @@ class MarkerPanel(QWidget):
             self.status_label.setText(
                 f'1920×1080 · {len(marks)} 点（亮 {bright} / 暗 {len(marks) - bright}）'
                 + (' · 未保存工程' if self.project.dirty else ' · 工程已保存')
+            )
+            set_label_role(
+                self.status_label,
+                "statusWarning" if self.project.dirty else "statusSuccess",
             )
 
     def edit_history(self, redo: bool) -> None:

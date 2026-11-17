@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (  # type: ignore[import-not-found]
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -62,14 +63,26 @@ from noise_detect.ui.marker_panel import MarkerPanel
 from noise_detect.ui.dac_panel import DacPanel
 from PySide6.QtMultimedia import QCameraDevice, QMediaDevices
 from noise_detect.ui.results_dialog import ResultsDialog  # type: ignore[import-not-found]
+from noise_detect.ui.theme import (
+    CONTROL_HEIGHT,
+    apply_theme,
+    configure_group_box,
+    set_button_role,
+    set_label_role,
+    style_video_placeholder,
+)
 
 
 USB_PU_CONTROL_UI_SPECS = (
-    ("brightness", "亮度"), ("contrast", "对比度"),
-    ("saturation", "饱和度"), ("hue", "色调"),
-    ("sharpness", "锐度"), ("gamma", "Gamma"), ("gain", "增益"),
-    ("backlight_compensation", "背光补偿"),
-    ("white_balance_temperature", "白平衡色温"),
+    ("brightness", "亮度", "调整画面整体明暗基准（硬件 PU 控制）"),
+    ("contrast", "对比度", "调整画面明暗反差强度（硬件 PU 控制）"),
+    ("saturation", "饱和度", "调整色彩鲜艳度，仅影响彩色输出（硬件 PU 控制）"),
+    ("hue", "色调", "调整画面色相偏移（硬件 PU 控制）"),
+    ("sharpness", "锐度", "调整边缘锐化强度（硬件 PU 控制）"),
+    ("gamma", "Gamma", "调整硬件 Gamma 亮度响应曲线"),
+    ("gain", "增益", "调整传感器信号模拟/数字放大增益"),
+    ("backlight_compensation", "背光补偿", "调整强背光场景下的亮度补偿"),
+    ("white_balance_temperature", "白平衡色温", "手动设定白平衡色温（开启自动白平衡时设备可能忽略）"),
 )
 
 
@@ -106,7 +119,8 @@ class MainWindow(QMainWindow):
         self._device_selections = {}
         self._usb_resolution_selections: dict[str, tuple[int, int] | None] = {}
         self._usb_resolution_error = ''
-        self.resize(1180, 650)
+        self.resize(1340, 800)
+        apply_theme(self)
 
         self.config = AppConfig.load()
         self.worker: CaptureWorker | None = None
@@ -134,6 +148,7 @@ class MainWindow(QMainWindow):
         self._reset_usb_pu_capabilities()
         self._apply_usb_pu_controls(self.config.usb_pu_controls)
         self.output_path_label.setText(str(self.config.output_directory))
+        self.output_path_label.setToolTip(f"当前输出根目录：{self.config.output_directory}")
         self._connect_signals()
         self.dac_panel.state_changed.connect(self._update_controls)
         self._hotplug_followups: list[int] = []
@@ -165,34 +180,66 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         central = QWidget()
         root = QVBoxLayout(central)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(6)
+        root.setContentsMargins(10, 10, 10, 8)
+        root.setSpacing(8)
 
         device_group = QGroupBox("视频源连接")
         device_rows = QVBoxLayout(device_group)
         device_layout = QHBoxLayout()
+        device_layout.setSpacing(6)
         device_rows.addLayout(device_layout)
         self.source_combo = QComboBox()
         self.source_combo.addItem("USB 视频设备", "usb")
         self.source_combo.addItem("RTSP 流", "rtsp")
+        self.source_combo.setMinimumWidth(120)
+        self.source_combo.setToolTip(
+            "选择视频输入来源：USB 视频设备（UVC 相机/采集卡）或网络 RTSP 流"
+        )
         self.usb_source_label = QLabel("USB 设备：")
         self.device_combo = _RefreshingComboBox(self._refresh_devices)
+        self.device_combo.setToolTip(
+            "选择要打开的 USB 相机或视频采集卡；展开列表或热插拔时自动刷新"
+        )
         self.refresh_button = QPushButton("刷新设备")
+        self.refresh_button.setToolTip("重新扫描系统当前已连接的 USB 视频设备")
         self.rtsp_url_edit = QLineEdit()
-        self.rtsp_url_edit.setPlaceholderText("rtsp://服务器地址/流路径")
+        self.rtsp_url_edit.setPlaceholderText("rtsp://服务器地址:端口/流路径（地址仅本次运行保留，不写入配置）")
+        self.rtsp_url_edit.setToolTip(
+            "输入以 rtsp:// 开头的流地址；地址与凭证不会保存到配置文件或会话记录"
+        )
         self.rtsp_url_edit.setVisible(False)
         self.open_button = QPushButton("打开设备")
+        set_button_role(self.open_button, "primary")
+        self.open_button.setToolTip("打开当前选定视频源并启动实时画面预览")
         self.close_button = QPushButton("关闭设备")
+        self.close_button.setToolTip("断开当前视频源并释放硬件/网络资源")
         self.output_button = QPushButton("选择输出目录")
+        self.output_button.setToolTip(
+            "选择监测记录与离线视频分析结果的保存根目录（每次任务会创建独立时间子目录）"
+        )
         self.output_path_label = QLabel()
+        set_label_role(self.output_path_label, "pathBadge")
+        self.output_path_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Fixed,
+        )
+        self.output_path_label.setFixedHeight(CONTROL_HEIGHT)
         self.output_path_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
         self.start_button = QPushButton("开始记录")
+        set_button_role(self.start_button, "success")
+        self.start_button.setToolTip(
+            "开始逐帧记录白色光斑数量、时间戳、帧图、同步录像及 session.json"
+        )
         self.stop_button = QPushButton("停止记录")
-        self.view_results_button = QPushButton("加载记录")
+        set_button_role(self.stop_button, "danger")
+        self.stop_button.setToolTip(
+            "停止实时记录，等待后台队列写入完成后自动弹出交互式结果折线图"
+        )
+        self.view_results_button = QPushButton("加载历史记录")
         self.view_results_button.setToolTip(
-            "加载保存的 session.json 或 spot_counts.csv 并重新显示折线图"
+            "加载已保存的 session.json 或 spot_counts_fps_*.csv，重新查看统计指标与交互式折线图"
         )
         device_layout.addWidget(QLabel("来源："))
         device_layout.addWidget(self.source_combo)
@@ -205,182 +252,288 @@ class MainWindow(QMainWindow):
         self.usb_resolution_panel = QWidget()
         resolution_layout = QHBoxLayout(self.usb_resolution_panel)
         resolution_layout.setContentsMargins(0, 0, 0, 0)
+        resolution_layout.setSpacing(6)
         self.usb_resolution_panel.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.usb_resolution_combo = QComboBox()
         self.usb_resolution_combo.addItem('设备默认', None)
-        self.usb_resolution_combo.setToolTip('仅列出当前设备声明支持的尺寸；驱动实际返回的画面尺寸以状态为准。')
+        self.usb_resolution_combo.setMinimumWidth(120)
+        self.usb_resolution_combo.setToolTip(
+            '仅列出当前 USB 设备声明支持的分辨率；仅用于“噪声监测”页且需在打开设备前设定。'
+        )
         self.usb_resolution_status = QLabel()
+        set_label_role(self.usb_resolution_status, "muted")
         self.usb_resolution_status.setWordWrap(True)
-        resolution_layout.addWidget(QLabel('USB 分辨率（监测）：'))
+        resolution_layout.addWidget(QLabel('视频分辨率：'))
         resolution_layout.addWidget(self.usb_resolution_combo)
         resolution_layout.addWidget(self.usb_resolution_status, 1)
         device_rows.addWidget(self.usb_resolution_panel)
         root.addWidget(device_group)
 
-        recording_group = QGroupBox("监测记录")
-        recording_layout = QHBoxLayout(recording_group)
+        task_group = QGroupBox("任务控制")
+        task_layout = QVBoxLayout(task_group)
+        recording_layout = QHBoxLayout()
+        recording_layout.setSpacing(6)
+        recording_tag = QLabel("实时记录：")
+        set_label_role(recording_tag, "statusNeutral")
+        recording_layout.addWidget(recording_tag)
         recording_layout.addWidget(self.output_button)
         recording_layout.addWidget(self.output_path_label, 1)
         recording_layout.addWidget(self.start_button)
         recording_layout.addWidget(self.stop_button)
         recording_layout.addWidget(self.view_results_button)
+        task_layout.addLayout(recording_layout)
 
-        analysis_group = QGroupBox("视频文件分析")
-        analysis_layout = QHBoxLayout(analysis_group)
+        analysis_layout = QHBoxLayout()
+        analysis_layout.setSpacing(6)
+        analysis_tag = QLabel("离线分析：")
+        set_label_role(analysis_tag, "statusNeutral")
         self.analyze_video_button = QPushButton("选择视频并分析")
+        set_button_role(self.analyze_video_button, "primary")
         self.analyze_video_button.setToolTip(
-            "使用当前检测参数逐帧分析视频，自动保存 CSV、带框图片和会话记录"
+            "导入 MP4、AVI、MOV、MKV 等视频文件，使用当前检测参数按源帧率逐帧统计光斑并保存记录"
         )
         self.cancel_analysis_button = QPushButton("停止分析并保存")
+        set_button_role(self.cancel_analysis_button, "danger")
+        self.cancel_analysis_button.setToolTip(
+            "中止当前离线视频分析，保存并保留已完成帧的 CSV、图片和会话记录"
+        )
         self.analysis_progress = QProgressBar()
         self.analysis_progress.setRange(0, 100)
         self.analysis_progress.setValue(0)
-        self.analysis_file_label = QLabel("未选择视频")
+        self.analysis_progress.setFormat("等待分析")
+        self.analysis_file_label = QLabel("未选择视频文件")
+        set_label_role(self.analysis_file_label, "pathBadge")
+        self.analysis_file_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Fixed,
+        )
+        self.analysis_file_label.setFixedHeight(CONTROL_HEIGHT)
+        analysis_layout.addWidget(analysis_tag)
         analysis_layout.addWidget(self.analyze_video_button)
         analysis_layout.addWidget(self.cancel_analysis_button)
         analysis_layout.addWidget(self.analysis_file_label, 1)
         analysis_layout.addWidget(self.analysis_progress, 1)
+        task_layout.addLayout(analysis_layout)
+
         monitor = QWidget()
         monitor_layout = QVBoxLayout(monitor)
-        monitor_layout.setContentsMargins(6, 6, 6, 6)
-        monitor_layout.setSpacing(6)
-        monitor_layout.addWidget(recording_group)
-        monitor_layout.addWidget(analysis_group)
+        monitor_layout.setContentsMargins(0, 8, 0, 0)
+        monitor_layout.setSpacing(8)
+        monitor_layout.addWidget(task_group)
 
-        content_layout = QHBoxLayout()
-        self.video_label = QLabel("请打开 USB 相机或采集卡")
+        self.video_label = QLabel(self._video_prompt())
         self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.video_label.setMinimumSize(480, 260)
         self.video_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.video_label.setStyleSheet(
-            "QLabel { background: #111827; color: #d1d5db; border: 1px solid #374151; }"
-        )
-        content_layout.addWidget(self.video_label, 8)
+        style_video_placeholder(self.video_label)
+        monitor_layout.addWidget(self.video_label, 1)
 
-        side_layout = QVBoxLayout()
-        side_layout.setContentsMargins(0, 0, 0, 0)
-        side_layout.setSpacing(8)
-        status_group = QGroupBox("运行状态")
-        status_form = QFormLayout(status_group)
+        status_group = QGroupBox("实时监测状态")
+        status_layout = QHBoxLayout(status_group)
+        status_layout.setSpacing(14)
         self.device_status_label = QLabel("未连接")
+        set_label_role(self.device_status_label, "statusNeutral")
         self.record_status_label = QLabel("未记录")
+        set_label_role(self.record_status_label, "statusNeutral")
         self.elapsed_label = QLabel("00:00:00.000")
+        set_label_role(self.elapsed_label, "metricValue")
         self.frame_label = QLabel("0")
+        set_label_role(self.frame_label, "metricValue")
         self.spot_count_label = QLabel("0")
+        set_label_role(self.spot_count_label, "metricHighlight")
         self.fps_label = QLabel("0.0")
-        status_form.addRow("设备状态：", self.device_status_label)
-        status_form.addRow("记录状态：", self.record_status_label)
-        status_form.addRow("记录时长：", self.elapsed_label)
-        status_form.addRow("记录帧数：", self.frame_label)
-        status_form.addRow("当前光斑数：", self.spot_count_label)
-        status_form.addRow("处理帧率：", self.fps_label)
-        side_layout.addWidget(status_group)
+        set_label_role(self.fps_label, "metricValue")
+        for caption, widget in (
+            ("设备：", self.device_status_label),
+            ("状态：", self.record_status_label),
+            ("当前光斑：", self.spot_count_label),
+            ("帧率：", self.fps_label),
+            ("时长：", self.elapsed_label),
+            ("帧数：", self.frame_label),
+        ):
+            pair = QHBoxLayout()
+            pair.setSpacing(4)
+            cap = QLabel(caption)
+            set_label_role(cap, "muted")
+            pair.addWidget(cap)
+            pair.addWidget(widget)
+            status_layout.addLayout(pair)
+        status_layout.addStretch(1)
+        monitor_layout.addWidget(status_group)
 
-        settings_group = QGroupBox("检测参数")
-        settings_form = QFormLayout(settings_group)
+        settings_group = QGroupBox("光斑检测参数")
+        settings_layout = QVBoxLayout(settings_group)
         self.threshold_spin = self._make_spin(0, 255)
+        self.threshold_spin.setToolTip(
+            "灰度亮度二值化阈值（0–255）。仅像素亮度 ≥ 该值才会进入光斑识别；调高可过滤较暗背景噪点。"
+        )
+        self.threshold_spin.setMinimumWidth(72)
         self.min_area_spin = self._make_spin(1, 10_000_000)
+        self.min_area_spin.setSuffix(" px²")
+        self.min_area_spin.setMinimumWidth(112)
+        self.min_area_spin.setToolTip(
+            "单个白色光斑允许的最小像素面积。小于此面积的孤立亮点将被忽略，用于抑制单像素随机噪点。"
+        )
         self.max_area_spin = self._make_spin(1, 10_000_000)
+        self.max_area_spin.setSuffix(" px²")
+        self.max_area_spin.setMinimumWidth(112)
+        self.max_area_spin.setToolTip(
+            "单个白色光斑允许的最大像素面积。超过此面积的亮区将被忽略，避免将大面积反光计入光斑。"
+        )
         self.blur_spin = self._make_spin(1, 31, step=2)
+        self.blur_spin.setSuffix(" px")
+        self.blur_spin.setMinimumWidth(72)
+        self.blur_spin.setToolTip(
+            "高斯模糊核大小（须为正奇数，设为 1 表示跳过模糊）。适当增大可平滑高频噪点。"
+        )
         self.morph_spin = self._make_spin(1, 31, step=2)
-        settings_form.addRow("白色阈值：", self.threshold_spin)
-        settings_form.addRow("最小光斑面积：", self.min_area_spin)
-        settings_form.addRow("最大光斑面积：", self.max_area_spin)
-        settings_form.addRow("模糊核大小：", self.blur_spin)
-        settings_form.addRow("形态学核大小：", self.morph_spin)
-        self.show_marker_boxes_check = QCheckBox("显示")
+        self.morph_spin.setSuffix(" px")
+        self.morph_spin.setMinimumWidth(72)
+        self.morph_spin.setToolTip(
+            "形态学闭运算核大小（须为正奇数，设为 1 表示跳过）。用于连接相近像素并填补光斑内部孔洞。"
+        )
+        params_row = QHBoxLayout()
+        params_row.setSpacing(12)
+        for caption, spin in (
+            ("白色阈值：", self.threshold_spin),
+            ("最小面积：", self.min_area_spin),
+            ("最大面积：", self.max_area_spin),
+            ("模糊核：", self.blur_spin),
+            ("形态学核：", self.morph_spin),
+        ):
+            pair = QHBoxLayout()
+            pair.setSpacing(4)
+            pair.addWidget(QLabel(caption))
+            pair.addWidget(spin)
+            params_row.addLayout(pair)
+        params_row.addStretch(1)
+        settings_layout.addLayout(params_row)
+
+        options_row = QHBoxLayout()
+        options_row.setSpacing(12)
+        self.show_marker_boxes_check = QCheckBox("显示画面标记框与编号")
         self.show_marker_boxes_check.setChecked(True)
         self.show_marker_boxes_check.setToolTip(
-            "关闭后隐藏实时预览中的检测框和编号，保存的逐帧画面也不显示标记框"
+            "开启后在实时预览、保存帧图及同步录像中叠加白色光斑方框与序号；开始记录前设定。"
         )
-        settings_form.addRow("画面标记框：", self.show_marker_boxes_check)
-        self.export_spot_coordinates_check = QCheckBox("输出到 CSV")
+        self.export_spot_coordinates_check = QCheckBox("导出光斑中心坐标到 CSV")
         self.export_spot_coordinates_check.setToolTip(
-            "开启后在 CSV 的 spot_coordinates 字段写入每帧光斑中心坐标，格式为 JSON 数组 [[x, y], ...]"
+            "开启后在 CSV 的 spot_coordinates 列写入每帧光斑质心坐标 JSON 数组 [[x, y], ...]（左上角为原点）。"
         )
-        settings_form.addRow("光斑坐标：", self.export_spot_coordinates_check)
-        settings_buttons = QHBoxLayout()
         self.save_settings_button = QPushButton("保存参数")
+        self.save_settings_button.setMinimumWidth(88)
+        self.save_settings_button.setToolTip(
+            "将当前光斑检测参数、CSV 坐标导出开关和 USB PU 配置保存到本地配置文件"
+        )
         self.reset_settings_button = QPushButton("恢复默认")
+        set_button_role(self.reset_settings_button, "subtle")
+        self.reset_settings_button.setMinimumWidth(88)
+        self.reset_settings_button.setToolTip("将光斑检测参数恢复为系统默认值（需手动保存才持久化）")
+        settings_buttons = QHBoxLayout()
+        settings_buttons.setSpacing(6)
         settings_buttons.addWidget(self.save_settings_button)
         settings_buttons.addWidget(self.reset_settings_button)
-        settings_form.addRow(settings_buttons)
-        side_layout.addWidget(settings_group)
+        options_row.addWidget(self.show_marker_boxes_check)
+        options_row.addWidget(self.export_spot_coordinates_check)
+        options_row.addStretch(1)
+        options_row.addLayout(settings_buttons)
+        settings_layout.addLayout(options_row)
+        monitor_layout.addWidget(settings_group)
 
-        self.usb_pu_controls_group = QGroupBox("USB 相机 PU 控制")
+        self.usb_pu_controls_group = QGroupBox("USB 相机 PU 参数控制")
         self.usb_pu_controls_group.setToolTip(
-            "仅 USB 相机可用；打开设备时只读取，不自动写入保存的 PU 参数。"
-            "手动调整后才应用，是否生效取决于相机和驱动支持。"
+            "仅 USB 视频设备可用（RTSP 与离线视频不适用）。打开设备时仅读取支持项和当前值，"
+            "不会自动写入已保存数值；仅勾选“应用”且手动修改后才会写入设备。"
         )
         usb_pu_form = QFormLayout(self.usb_pu_controls_group)
-        for key, label in USB_PU_CONTROL_UI_SPECS:
+        for key, label, tip in USB_PU_CONTROL_UI_SPECS:
             apply_check = QCheckBox("应用")
+            apply_check.setToolTip(f"勾选后允许将右侧“{label}”数值写入 USB 相机")
             value_spin = self._make_control_spin(0, 0, 1, 0)
+            value_spin.setToolTip(tip)
             row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(6)
             row.addWidget(apply_check)
             row.addWidget(value_spin, 1)
             usb_pu_form.addRow(f"{label}：", row)
             self.usb_pu_control_checks[key] = apply_check
             self.usb_pu_control_spins[key] = value_spin
         usb_pu_buttons = QHBoxLayout()
-        self.refresh_usb_pu_button = QPushButton("读取当前")
-        self.clear_usb_pu_button = QPushButton("清空应用")
-        usb_pu_buttons.addWidget(self.refresh_usb_pu_button)
-        usb_pu_buttons.addWidget(self.clear_usb_pu_button)
+        usb_pu_buttons.setContentsMargins(0, 2, 0, 0)
+        usb_pu_buttons.setSpacing(6)
+        self.refresh_usb_pu_button = QPushButton("读取当前值")
+        self.refresh_usb_pu_button.setToolTip("从已打开的 USB 相机重新读取各 PU 控制项的当前硬件值")
+        self.clear_usb_pu_button = QPushButton("清空应用项")
+        set_button_role(self.clear_usb_pu_button, "subtle")
+        self.clear_usb_pu_button.setToolTip("取消全部“应用”勾选并取消待执行的写入，不更改相机当前值")
+        usb_pu_buttons.addWidget(self.refresh_usb_pu_button, 1)
+        usb_pu_buttons.addWidget(self.clear_usb_pu_button, 1)
         usb_pu_form.addRow(usb_pu_buttons)
         self.usb_pu_status_label = QLabel()
+        set_label_role(self.usb_pu_status_label, "muted")
         self.usb_pu_status_label.setWordWrap(True)
         usb_pu_form.addRow(self.usb_pu_status_label)
-        side_layout.addStretch(1)
-        side_panel = QWidget()
-        side_panel.setLayout(side_layout)
-        side_scroll = QScrollArea()
-        side_scroll.setWidget(side_panel)
-        side_scroll.setWidgetResizable(True)
-        side_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        side_scroll.setMinimumWidth(300)
-        content_layout.addWidget(side_scroll, 2)
-        monitor_layout.addLayout(content_layout, 1)
+
         self.tabs = QTabWidget()
         self.tabs.addTab(monitor, "噪声监测")
+        self.tabs.setTabToolTip(
+            0,
+            "实时或离线检测连续视频画面中的白色光斑，统计数量、时长并生成交互式结果折线图",
+        )
         self.marker_panel = MarkerPanel()
         self.tabs.addTab(self.marker_panel, "画面缺陷标记")
+        self.tabs.setTabToolTip(
+            1,
+            "抓取 1920×1080 静止单帧或连续无损帧集，人工标记亮点/暗点并导出相机端 .cal 缺陷校正表",
+        )
         self.dac_panel = DacPanel()
         self.tabs.addTab(self.dac_panel, "DAC 曲线标定")
+        self.tabs.setTabToolTip(
+            2,
+            "通过参考设备与目标设备进行双 USB 人工亮度标定，建立传递曲线并导出完整 LUT ZIP",
+        )
         shared = QHBoxLayout()
+        shared.setSpacing(10)
         shared.addWidget(self.tabs, 1)
         usb_scroll = QScrollArea()
         self.usb_scroll = usb_scroll
         usb_scroll.setWidgetResizable(True)
         usb_panel = QWidget()
+        usb_panel.setObjectName("usbScrollPanel")
+        usb_panel.setStyleSheet("#usbScrollPanel { background-color: #f1f5f9; }")
         usb_layout = QVBoxLayout(usb_panel)
-        usb_layout.setContentsMargins(0, 0, 0, 0)
+        usb_layout.setContentsMargins(0, 32, 0, 0)
         usb_layout.setSpacing(0)
         usb_layout.addWidget(self.usb_pu_controls_group)
         usb_layout.addStretch(1)
         usb_scroll.setWidget(usb_panel)
+        usb_scroll.setStyleSheet("QScrollArea { background-color: #f1f5f9; border: none; }")
         usb_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        usb_scroll.setMaximumWidth(300)
+        usb_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        usb_scroll.setMinimumWidth(305)
+        usb_scroll.setMaximumWidth(315)
         shared.addWidget(usb_scroll)
         root.addLayout(shared, 1)
+
         self.decode_status_label = QLabel("解码状态：未知（OpenCV 后端不提供活动硬解证据）")
-        root.addWidget(self.decode_status_label)
+        set_label_role(self.decode_status_label, "muted")
+        self.decode_status_label.setToolTip(
+            "显示当前实时流采用的解码器状态；仅在确认启用硬件加速后才会报告已启用"
+        )
         self.setMinimumSize(760, 0)
 
-        # Controls keep their natural height. Extra vertical space belongs to
-        # the video/canvas or the bottom of a sidebar, not above form rows.
-        for group in (device_group, recording_group, analysis_group, status_group, settings_group,
+        for group in (device_group, task_group, status_group, settings_group,
                       self.usb_pu_controls_group):
-            group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-            group.layout().setContentsMargins(8, 6, 8, 8)
-            group.layout().setSpacing(6)
-        for form in (status_form, settings_form, usb_pu_form):
-            form.setFormAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-            form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-            form.setVerticalSpacing(6)
-            form.setHorizontalSpacing(8)
+            configure_group_box(group)
+        usb_pu_form.setFormAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        usb_pu_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        usb_pu_form.setVerticalSpacing(4)
+        usb_pu_form.setHorizontalSpacing(8)
+        self.usb_pu_controls_group.adjustSize()
 
         self.setCentralWidget(central)
+        self.statusBar().addPermanentWidget(self.decode_status_label)
         self.statusBar().showMessage("就绪")
 
     @staticmethod
@@ -465,9 +618,9 @@ class MainWindow(QMainWindow):
 
     def _video_prompt(self) -> str:
         return (
-            "请输入 RTSP 地址并打开视频源"
+            "请在顶部输入 RTSP 流地址并点击“打开设备”\n或点击上方“选择视频并分析”离线导入视频文件"
             if self._is_rtsp_source()
-            else "请打开 USB 相机或采集卡"
+            else "请在顶部选择 USB 设备并点击“打开设备”\n或点击上方“选择视频并分析”离线导入视频文件"
         )
 
     def _can_refresh_devices(self) -> bool:
@@ -600,26 +753,40 @@ class MainWindow(QMainWindow):
     def _update_usb_resolution_status(self) -> None:
         if self._active_tab == 1:
             self.usb_resolution_status.setText('缺陷标记仅支持实际 1920 × 1080；不使用此设置。')
+            set_label_role(self.usb_resolution_status, "muted")
             return
         if self._active_tab == 2:
-            self.usb_resolution_status.setText('DAC 使用独立的双路预览设置。')
+            self.usb_resolution_status.setText('DAC 曲线标定使用独立的双路预览，不使用此设置。')
+            set_label_role(self.usb_resolution_status, "muted")
             return
         if self._is_rtsp_source():
-            self.usb_resolution_status.setText('RTSP 分辨率由视频源决定。')
+            self.usb_resolution_status.setText('RTSP 分辨率由网络视频源决定。')
+            set_label_role(self.usb_resolution_status, "muted")
             return
         if (self.worker is not None and self.active_source is not None
                 and self.active_source.kind == 'usb' and self.resolution is not None):
             width, height = self.resolution
             requested = self.worker.usb_resolution
             text = f'当前实际：{width} × {height}'
-            if requested is not None and requested != self.resolution:
+            mismatch = requested is not None and requested != self.resolution
+            if mismatch:
                 text += f'；相机未采用所选 {requested[0]} × {requested[1]}，请改选或检查驱动。'
             text += '；关闭设备后可更改。'
             if self._usb_resolution_error:
                 text += f'；{self._usb_resolution_error}'
             self.usb_resolution_status.setText(text)
+            set_label_role(
+                self.usb_resolution_status,
+                "statusWarning" if mismatch else "statusSuccess",
+            )
         else:
-            self.usb_resolution_status.setText(self._usb_resolution_error or '请在打开设备前选择分辨率。')
+            self.usb_resolution_status.setText(
+                self._usb_resolution_error or '请在打开设备前选择分辨率（默认不强制指定）。'
+            )
+            set_label_role(
+                self.usb_resolution_status,
+                "statusWarning" if self._usb_resolution_error else "muted",
+            )
 
     @Slot()
     def _open_camera(self) -> None:
@@ -666,6 +833,7 @@ class MainWindow(QMainWindow):
         self.active_source = source
         worker.start()
         self.device_status_label.setText("正在连接……")
+        set_label_role(self.device_status_label, "statusWarning")
         status_message = (
             "正在连接 RTSP 流……"
             if source.kind == "rtsp"
@@ -725,6 +893,7 @@ class MainWindow(QMainWindow):
         self.resolution = (width, height)
         fps_text = f"，{self.source_fps:.2f} FPS" if self.source_fps > 0 else ""
         self.device_status_label.setText(f"已连接（{width} × {height}{fps_text}）")
+        set_label_role(self.device_status_label, "statusSuccess")
         self._update_usb_resolution_status()
 
     @Slot(object)
@@ -750,7 +919,7 @@ class MainWindow(QMainWindow):
         self.usb_pu_status_label.setText("尚未读取设备 PU 范围，参数输入已禁用。")
         self._updating_usb_pu_controls = True
         try:
-            for key, _ in USB_PU_CONTROL_UI_SPECS:
+            for key, _label, _tip in USB_PU_CONTROL_UI_SPECS:
                 spin = self.usb_pu_control_spins[key]
                 spin.setEnabled(False)
                 self.usb_pu_control_checks[key].setEnabled(False)
@@ -986,6 +1155,7 @@ class MainWindow(QMainWindow):
         self._fps_samples.clear()
         self.active_source = None
         self.device_status_label.setText("未连接")
+        set_label_role(self.device_status_label, "statusNeutral")
         self.decode_status_label.setText('解码状态：未连接')
         self.fps_label.setText("0.0")
         self.video_label.setPixmap(QPixmap())
@@ -1036,6 +1206,7 @@ class MainWindow(QMainWindow):
 
         self.last_results_path = None
         self.record_status_label.setText("正在记录")
+        set_label_role(self.record_status_label, "statusSuccess")
         self.elapsed_label.setText("00:00:00.000")
         self.frame_label.setText("0")
         self.elapsed_timer.start()
@@ -1051,6 +1222,7 @@ class MainWindow(QMainWindow):
         self._recording_stopping = True
         self.recorder.finish()
         self.record_status_label.setText('正在排空记录队列……')
+        set_label_role(self.record_status_label, "statusWarning")
         self._update_controls()
 
     @Slot()
@@ -1068,6 +1240,10 @@ class MainWindow(QMainWindow):
         self.elapsed_timer.stop()
         summary = recorder.summary
         self.record_status_label.setText('记录不完整' if recorder.error else '已停止')
+        set_label_role(
+            self.record_status_label,
+            "statusError" if recorder.error else "statusNeutral",
+        )
         self.frame_label.setText(str(recorder.written_count))
         if summary is not None:
             self.last_results_path = summary.csv_path
@@ -1113,7 +1289,9 @@ class MainWindow(QMainWindow):
         self.analysis_progress.setRange(0, 0)
         self.analysis_progress.setFormat("正在读取视频……")
         self.record_status_label.setText("正在分析视频")
-        self.device_status_label.setText("视频文件")
+        set_label_role(self.record_status_label, "statusSuccess")
+        self.device_status_label.setText("离线视频文件")
+        set_label_role(self.device_status_label, "statusNeutral")
         self.frame_label.setText("0")
         self.spot_count_label.setText("0")
         self.elapsed_label.setText("00:00:00.000")
@@ -1175,8 +1353,16 @@ class MainWindow(QMainWindow):
             else "分析完成"
         )
         self.record_status_label.setText(state)
+        set_label_role(
+            self.record_status_label,
+            "statusError" if error else (
+                "statusWarning" if result is not None and result.status == "cancelled"
+                else "statusSuccess"
+            ),
+        )
         self.analysis_progress.setFormat(state)
         self.device_status_label.setText("未连接")
+        set_label_role(self.device_status_label, "statusNeutral")
         if result is not None:
             summary = result.summary
             self.last_results_path = summary.csv_path
@@ -1271,6 +1457,7 @@ class MainWindow(QMainWindow):
         if selected:
             self.config.output_directory = Path(selected)
             self.output_path_label.setText(selected)
+            self.output_path_label.setToolTip(f"当前输出根目录：{selected}")
             try:
                 self.config.save()
             except OSError as error:
