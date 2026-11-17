@@ -118,7 +118,7 @@ class ResultsDialog(QDialog):
         self.navigation_toolbar.setIconSize(QSize(18, 18))
         self.navigation_toolbar.setFixedHeight(CONTROL_HEIGHT + 2)
         self.navigation_toolbar.setToolTip(
-            "可使用缩放、平移、复位及导出图片工具调整和保存折线图"
+            "可使用缩放、平移、复位及图片导出工具调整或保存折线图"
         )
 
         toolbar_row = QHBoxLayout()
@@ -131,7 +131,7 @@ class ResultsDialog(QDialog):
         self.window_size_combo.addItem("全部帧", 0)
         self.window_size_combo.setCurrentText("250 帧")
         self.window_size_combo.setMinimumWidth(104)
-        self.window_size_combo.setToolTip("设置单屏折线图显示的帧数区间；帧数较多时建议分段查看")
+        self.window_size_combo.setToolTip("设置单屏折线图显示的帧数区间；总帧数较多时建议分段查看")
         self.window_size_combo.currentIndexChanged.connect(self._window_size_changed)
         toolbar_row.addWidget(self.window_size_combo)
         root.addLayout(toolbar_row)
@@ -143,7 +143,7 @@ class ResultsDialog(QDialog):
         chart_layout.addWidget(self.canvas, 1)
         root.addWidget(chart_card, 1)
 
-        self.hover_label = QLabel("将鼠标移动到折线数据点，可查看帧序号、光斑数与经过时间；双击数据点打开对应帧图")
+        self.hover_label = QLabel("将鼠标悬停于折线数据点，可查看帧序号、光斑数与经过时间；双击数据点可打开对应帧图像")
         self.hover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.hover_label.setMinimumHeight(32)
         set_label_role(self.hover_label, "infoBanner")
@@ -153,15 +153,15 @@ class ResultsDialog(QDialog):
         footer.setSpacing(6)
         self.previous_button = QPushButton("上一段")
         self.previous_button.setMinimumWidth(76)
-        self.previous_button.setToolTip("查看前一帧区间")
+        self.previous_button.setToolTip("查看上一帧区间")
         self.next_button = QPushButton("下一段")
         self.next_button.setMinimumWidth(76)
-        self.next_button.setToolTip("查看后一帧区间")
+        self.next_button.setToolTip("查看下一帧区间")
         self.range_label = QLabel()
         set_label_role(self.range_label, "statusNeutral")
         self.window_jump_combo = QComboBox()
         self.window_jump_combo.setMinimumWidth(160)
-        self.window_jump_combo.setToolTip("直接跳转到指定帧分段")
+        self.window_jump_combo.setToolTip("直接跳转至指定帧分段")
         close_button = QPushButton("关闭")
         close_button.setMinimumWidth(76)
 
@@ -176,7 +176,7 @@ class ResultsDialog(QDialog):
         footer.addWidget(self.next_button)
         footer.addWidget(self.range_label)
         footer.addStretch(1)
-        footer.addWidget(QLabel("跳转到："))
+        footer.addWidget(QLabel("跳转至："))
         footer.addWidget(self.window_jump_combo)
         footer.addWidget(close_button)
         root.addLayout(footer)
@@ -230,7 +230,7 @@ class ResultsDialog(QDialog):
             self.axes.text(
                 0.5,
                 0.5,
-                "本次记录没有有效帧",
+                "本次记录暂无有效帧",
                 transform=self.axes.transAxes,
                 horizontalalignment="center",
                 verticalalignment="center",
@@ -272,7 +272,7 @@ class ResultsDialog(QDialog):
         self._refresh_window_jump_options()
         self.previous_button.setEnabled(self.window_index > 0)
         self.next_button.setEnabled(self.window_index + 1 < self.window_count)
-        self.hover_label.setText("将鼠标移动到折线数据点，可查看帧序号、光斑数与经过时间；双击数据点打开对应帧图")
+        self.hover_label.setText("将鼠标悬停于折线数据点，可查看帧序号、光斑数与经过时间；双击数据点可打开对应帧图像")
         self.canvas.draw_idle()
 
     @staticmethod
@@ -284,25 +284,25 @@ class ResultsDialog(QDialog):
                 "total_frames",
                 "统计总帧数",
                 f"{metrics.total_frames}",
-                "本次记录成功保存并参与统计的画面总帧数。",
+                "本次记录成功保存并纳入统计的画面总帧数。",
             ),
             (
                 "active_rate",
                 "光斑活跃率",
                 f"{metrics.active_rate:.2%}",
-                "至少检测到 1 个光斑的帧数 ÷ 总帧数，表示检测到光斑的时间占比。",
+                "至少检测到 1 个光斑的帧数 ÷ 总帧数，表示出现白色光斑的时间占比。",
             ),
             (
                 "nonzero_median",
                 "非零帧中位数",
                 f"{metrics.nonzero_median:g}",
-                "只统计光斑数大于 0 的帧，其中位数表示活跃帧的典型光斑数量，不受大量 0 和极端尖峰明显影响。",
+                "仅统计光斑数大于 0 的帧，其中位数反映活跃帧的典型光斑数量，受大量零值帧或极端尖峰的影响较小。",
             ),
             (
                 "nonzero_p95",
                 "非零帧 P95",
                 f"{metrics.nonzero_p95:g}",
-                "只统计非零帧；约 95% 的活跃帧光斑数不超过该值，用于描述活跃帧的高位水平。",
+                "仅统计非零帧；约 95% 的活跃帧光斑数不超过该值，用于反映活跃帧的高位水平。",
             ),
             (
                 "spike_rate",
@@ -314,19 +314,19 @@ class ResultsDialog(QDialog):
                 "total_spots",
                 "累计光斑数",
                 f"{metrics.total_spots}",
-                "所有帧检测光斑数的累计总和；同一个持续光斑可能在连续多帧中被重复计数。",
+                "全部帧检测光斑数的累计总和；同一持续光斑可能在连续多帧中被重复计数。",
             ),
             (
                 "spots_per_second",
                 "平均每秒光斑",
                 f"{metrics.spots_per_second:.2f}",
-                "按相机 FPS 将记录切分为每秒帧组，分别累加各组光斑数后取算术平均；末组不足一秒时直接使用实际光斑数，不按完整一秒折算。",
+                "按相机 FPS 将记录划分为每秒帧组，分别累加各组光斑数后取算术平均；末组不足一秒时直接计入实际光斑数，不作整秒折算。",
             ),
             (
                 "spots_per_minute",
                 "平均每分钟光斑",
                 f"{metrics.spots_per_minute:.2f}",
-                "按相机 FPS × 60 将记录切分为每分钟帧组，分别累加各组光斑数后取算术平均；末组不足一分钟时直接使用实际光斑数，不按完整一分钟折算。",
+                "按相机 FPS × 60 将记录划分为每分钟帧组，分别累加各组光斑数后取算术平均；末组不足一分钟时直接计入实际光斑数，不作整分钟折算。",
             ),
         )
 
@@ -429,7 +429,7 @@ class ResultsDialog(QDialog):
         if hasattr(self, "annotation"):
             self.annotation.set_visible(False)
         self.hovered_record = None
-        self.hover_label.setText("将鼠标移动到折线数据点，可查看帧序号、光斑数与经过时间；双击数据点打开对应帧图")
+        self.hover_label.setText("将鼠标悬停于折线数据点，可查看帧序号、光斑数与经过时间；双击数据点可打开对应帧图像")
         self.canvas.draw_idle()
 
     def _refresh_window_jump_options(self) -> None:
@@ -477,8 +477,8 @@ class ResultsDialog(QDialog):
         if not image_path.exists():
             QMessageBox.warning(
                 self,
-                "图片不存在",
-                f"找不到第 {record.frame_index} 帧图片：\n{image_path}",
+                "图像不存在",
+                f"未找到第 {record.frame_index} 帧图像：\n{image_path}",
             )
             return
         preview = ImagePreviewDialog(
@@ -528,8 +528,8 @@ class ImagePreviewDialog(QDialog):
         buttons = QHBoxLayout()
         buttons.setSpacing(6)
         buttons.addStretch(1)
-        open_file_button = QPushButton("用系统应用打开")
-        open_file_button.setMinimumWidth(120)
+        open_file_button = QPushButton("使用系统默认应用打开")
+        open_file_button.setMinimumWidth(148)
         close_button = QPushButton("关闭")
         close_button.setMinimumWidth(76)
         open_file_button.clicked.connect(self._open_file)
@@ -540,4 +540,4 @@ class ImagePreviewDialog(QDialog):
 
     def _open_file(self) -> None:
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.image_path))):
-            QMessageBox.warning(self, "无法打开", f"无法打开图片：\n{self.image_path}")
+            QMessageBox.warning(self, "无法打开", f"无法打开图像：\n{self.image_path}")
