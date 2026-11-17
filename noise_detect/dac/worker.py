@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from .calibration import code
+from .mode import mode
 
 
 def backend():
@@ -66,12 +67,13 @@ def execute(message):
         for endpoint, label in native.list_devices():
             device = native.open_device(endpoint)
             try:
+                mode(device.get_mode())
                 code(device.get_saturation())
                 results.append(describe(endpoint, label, device))
             finally:
                 device.close()
         return results
-    if operation not in ('read', 'write'):
+    if operation not in ('read', 'write', 'read_mode', 'write_mode'):
         raise ValueError('不支持的DAC操作')
     expected = message['device']
     device = native.open_device(expected['endpoint'])
@@ -80,6 +82,11 @@ def execute(message):
         actual.pop('label')
         if actual != expected:
             raise RuntimeError('设备身份或连接已变化，拒绝操作')
+        if operation == 'read_mode':
+            return mode(device.get_mode())
+        if operation == 'write_mode':
+            device.set_mode(mode(message['value']))
+            return None
         if operation == 'read':
             return code(device.get_saturation())
         device.set_saturation(code(message['value']))

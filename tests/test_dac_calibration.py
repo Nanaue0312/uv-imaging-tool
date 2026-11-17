@@ -46,6 +46,15 @@ class Device:
         self.identity, self.value = identity, value
         self.writes = []
         self.fail_value = None
+        self.mode = 0
+        self.mode_writes = []
+
+    def read_mode(self):
+        return self.mode
+
+    def write_mode(self, value):
+        self.mode_writes.append(value)
+        self.mode = value
 
     def read_setpoint(self):
         return self.value

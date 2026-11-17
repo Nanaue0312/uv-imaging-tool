@@ -54,7 +54,16 @@ class Connection:
         self.original = self.value
         self.writes = []
         self.fail_restore = False
+        self.mode = 0
+        self.mode_writes = []
         self.instances.append(self)
+
+    def read_mode(self):
+        return self.mode
+
+    def write_mode(self, value):
+        self.mode_writes.append(value)
+        self.mode = value
 
     def read_setpoint(self):
         return self.value
@@ -140,6 +149,9 @@ def test_manual_flow_locks_shared_controls_and_finishes_without_upload(window, t
     assert not panel.active
     assert win.tabs.isTabEnabled(0)
     assert [c.value for c in Connection.instances] == [700, 900]
+    assert [c.mode for c in Connection.instances] == [0, 0]
+    assert Connection.instances[0].mode_writes == [1, 0]
+    assert Connection.instances[1].mode_writes == []
     path = tmp_path / 'calibration.json'
     monkeypatch.setattr('noise_detect.ui.dac_panel.QFileDialog.getSaveFileName', lambda *args: (str(path), ''))
     panel.save_button.click()
@@ -221,6 +233,48 @@ def test_rescan_failure_is_not_hidden_by_previous_restoration(window, monkeypatc
     wait(app, panel)
     assert 'permission denied' in panel.status.text()
     assert panel.catalog == []
+
+
+def test_residual_mode_can_be_explicitly_recovered_before_start(window):
+    app, win, panel = window
+    target, reference = Connection.instances
+    target.mode = 1
+    panel.begin_button.click()
+    wait(app, panel)
+    assert not panel.active
+    assert '残留' in panel.status.text()
+    assert target.writes == reference.writes == []
+    panel.recover_mode_button.click()
+    wait(app, panel)
+    assert target.mode == reference.mode == 0
+    assert [c.value for c in Connection.instances] == [700, 900]
+    panel.poll()
+    panel.begin_button.click()
+    wait(app, panel)
+    assert panel.active and target.mode == 1 and reference.mode == 0
+    assert not panel.recover_mode_button.isEnabled()
+    panel.cancel_button.click()
+    wait(app, panel)
+    assert target.mode == reference.mode == 0
+
+
+def test_partial_mode_start_failure_keeps_session_evidence_in_ui(window, monkeypatch):
+    app, win, panel = window
+    target, reference = Connection.instances
+    original = target.write_mode
+    def lost_response(value):
+        original(value)
+        if value == 1:
+            raise TimeoutError('reply lost')
+    monkeypatch.setattr(target, 'write_mode', lost_response)
+    panel.begin_button.click()
+    wait(app, panel)
+    assert not panel.active and panel.fault
+    assert target.mode == reference.mode == 0
+    assert panel.project.sessions[-1]['target_linear_verified'] is False
+    assert panel.project.sessions[-1]['restore_errors'] == []
+    assert 'reply lost' in panel.status.text()
+    assert panel.dirty
 
 
 def test_saved_project_from_different_devices_is_read_only(window):

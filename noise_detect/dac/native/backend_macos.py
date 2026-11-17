@@ -11,7 +11,7 @@ video stream running.
 import usb.core
 import usb.util
 
-from . import protocol
+from ..mode import MODE_SELECTOR, MODE_SIZE, decode_mode, encode_mode, mode_units
 from . import macos_native
 
 try:  # Bundled libusb binary (wheel ships one per platform).
@@ -23,7 +23,6 @@ except ImportError:  # Fall back to a system libusb (e.g. Homebrew).
 
 CS_INTERFACE = 0x24
 VC_PROCESSING_UNIT = 0x05
-VC_EXTENSION_UNIT = 0x06
 PU_SATURATION_CONTROL = 0x07
 
 
@@ -33,12 +32,18 @@ def _find_xu(dev):
         cfg = dev.get_active_configuration()
     except usb.core.USBError:
         cfg = dev[0]
+    matches = []
     for intf in cfg:
         if intf.bInterfaceClass != 0x0E or intf.bInterfaceSubClass != 0x01:
             continue
         extra = bytes(intf.extra_descriptors or b"")
+        candidates = mode_units(extra)
+        if len(candidates) > 1:
+            return None
+        if not candidates:
+            continue
         pos = 0
-        xu = pu = None
+        xu, pu = candidates[0], None
         while pos + 2 < len(extra):
             length = extra[pos]
             if length < 3:
@@ -46,14 +51,9 @@ def _find_xu(dev):
             desc = extra[pos:pos + length]
             if desc[1] == CS_INTERFACE and desc[2] == VC_PROCESSING_UNIT and length >= 4:
                 pu = desc[3]
-            # bLength, CS_INTERFACE, VC_EXTENSION_UNIT, bUnitID, guidExtensionCode[16]
-            if (desc[1] == CS_INTERFACE and desc[2] == VC_EXTENSION_UNIT and length >= 20
-                    and desc[4:20] == protocol.XU_GUID_BYTES):
-                xu = desc[3]
             pos += length
-        if xu is not None:
-            return intf.bInterfaceNumber, xu, pu
-    return None
+        matches.append((intf.bInterfaceNumber, xu, pu))
+    return matches[0] if len(matches) == 1 else None
 
 
 class _MacDevice:
@@ -68,11 +68,11 @@ class _MacDevice:
         return macos_native.control(self.vid, self.pid, self.intf, unit, selector, length, data,
                                     location=self.location)
 
-    def get_cur(self):
-        return self._control(self.unit, protocol.XU_SELECTOR, protocol.WIRE_SIZE)
+    def get_mode(self):
+        return decode_mode(self._control(self.unit, MODE_SELECTOR, MODE_SIZE))
 
-    def set_cur(self, data):
-        self._control(self.unit, protocol.XU_SELECTOR, len(data), data)
+    def set_mode(self, value):
+        self._control(self.unit, MODE_SELECTOR, MODE_SIZE, encode_mode(value))
 
     def get_saturation(self):
         if self.pu is None:
@@ -107,7 +107,7 @@ def open_device(device_id):
     for dev, (intf, unit, pu) in _iter():
         if _device_id(dev) == device_id:
             return _MacDevice(dev, intf, unit, pu)
-    raise OSError("设备 %s 不存在或不支持 DAC 曲线" % device_id)
+    raise OSError("设备 %s 不存在或不支持唯一 DAC 标定模式接口；请检查固件" % device_id)
 
 
 def list_devices():
@@ -117,12 +117,9 @@ def list_devices():
         m = None
         try:
             m = _MacDevice(dev, intf, unit, pu)
-            try:
-                protocol.validate(protocol.decode(m.get_cur()))
-            except (OSError, usb.core.USBError, protocol.CurveError):
-                # GUID already matched by _iter; new firmware retains PU.
-                m.get_saturation()
-        except (usb.core.USBError, OSError) as exc:
+            m.get_mode()
+            m.get_saturation()
+        except (usb.core.USBError, OSError, ValueError) as exc:
             errors.append("%04x:%04x interface %d: %s" %
                           (dev.idVendor, dev.idProduct, intf, exc))
             continue

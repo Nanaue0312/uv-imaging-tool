@@ -3,8 +3,9 @@ import ctypes
 import fcntl
 import glob
 import os
+from pathlib import Path
 
-from . import protocol
+from ..mode import MODE_SELECTOR, MODE_SIZE, decode_mode, encode_mode, mode_units
 
 UVC_SET_CUR = 0x01
 UVC_GET_CUR = 0x81
@@ -34,24 +35,35 @@ VIDIOC_S_CTRL = _iowr("V", 28, ctypes.sizeof(v4l2_control))
 V4L2_CID_SATURATION = 0x00980902
 
 
+def _mode_unit(path):
+    device = (Path("/sys/class/video4linux") / Path(path).name / "device").resolve()
+    for parent in (device, *device.parents):
+        descriptors = parent / "descriptors"
+        if descriptors.exists():
+            units = mode_units(descriptors.read_bytes())
+            if len(units) == 1:
+                return units[0]
+            break
+    raise OSError("缺少唯一 DAC 模式 XU 描述符；请检查固件")
+
+
 class _LinuxDevice:
     def __init__(self, path):
+        self.unit = _mode_unit(path)
         self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
 
-    def _query(self, query, payload):
-        buf = (ctypes.c_uint8 * protocol.WIRE_SIZE).from_buffer_copy(
-            payload.ljust(protocol.WIRE_SIZE, b"\0"))
-        q = uvc_xu_control_query(protocol.XU_UNIT_ID, protocol.XU_SELECTOR, query,
-                                 protocol.WIRE_SIZE,
+    def _query(self, query, payload, *, selector=MODE_SELECTOR, size=MODE_SIZE):
+        buf = (ctypes.c_uint8 * size).from_buffer_copy(payload.ljust(size, b"\0"))
+        q = uvc_xu_control_query(self.unit, selector, query, size,
                                  ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8)))
         fcntl.ioctl(self.fd, UVCIOC_CTRL_QUERY, q)
         return bytes(buf)
 
-    def get_cur(self):
-        return self._query(UVC_GET_CUR, b"")
+    def get_mode(self):
+        return decode_mode(self._query(UVC_GET_CUR, b"", selector=MODE_SELECTOR, size=MODE_SIZE))
 
-    def set_cur(self, data):
-        self._query(UVC_SET_CUR, data)
+    def set_mode(self, value):
+        self._query(UVC_SET_CUR, encode_mode(value), selector=MODE_SELECTOR, size=MODE_SIZE)
 
     def get_saturation(self):
         c = v4l2_control(V4L2_CID_SATURATION, 0)
@@ -89,14 +101,9 @@ def list_devices():
         except OSError:
             continue
         try:
-            try:
-                protocol.validate(protocol.decode(dev.get_cur()))
-            except (OSError, protocol.CurveError):
-                # Avoid treating arbitrary webcams as DAC controllers.
-                if not _name(path).upper().startswith("UV CAM-"):
-                    continue
-                dev.get_saturation()
-        except OSError:
+            dev.get_mode()
+            dev.get_saturation()
+        except (OSError, ValueError):
             continue
         finally:
             dev.close()

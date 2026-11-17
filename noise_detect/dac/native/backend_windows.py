@@ -8,7 +8,7 @@ topology node id is found by probing.
 import ctypes
 from ctypes import wintypes
 
-from . import protocol
+from ..mode import XU_GUID_BYTES, MODE_SELECTOR, MODE_SIZE, decode_mode, encode_mode
 
 setupapi = ctypes.WinDLL("setupapi", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -74,7 +74,7 @@ class SP_DEVINFO_DATA(ctypes.Structure):
                 ("DevInst", wintypes.DWORD), ("Reserved", ctypes.c_void_p)]
 
 
-XU_GUID = GUID.from_usb_bytes(protocol.XU_GUID_BYTES)  # {41769EA2-04DE-E347-8B2B-F4341AFF003B}
+XU_GUID = GUID.from_usb_bytes(XU_GUID_BYTES)  # {41769EA2-04DE-E347-8B2B-F4341AFF003B}
 KSCATEGORY_VIDEO = GUID.from_string("6994AD05-93EF-11D0-A3CC-00A0C9223196")
 PROPSETID_VIDCAP_VIDEOPROCAMP = GUID.from_string("C6E13360-30AC-11D0-A18C-00A0C9118956")
 KSPROPERTY_VIDEOPROCAMP_SATURATION = 3
@@ -130,43 +130,43 @@ class _WinDevice:
         if node_id is None:
             try:
                 self.node_id = self._find_node()
-            except OSError:
-                try:
-                    self.get_saturation()
-                except OSError:
-                    self.close()
-                    raise
+            except (OSError, ValueError):
+                self.close()
+                raise
 
-    def _ioctl(self, flags, node_id, data):
-        prop = KSP_NODE(Set=XU_GUID, Id=protocol.XU_SELECTOR,
+    def _ioctl(self, flags, node_id, data, *, selector=MODE_SELECTOR, size=MODE_SIZE):
+        prop = KSP_NODE(Set=XU_GUID, Id=selector,
                        Flags=flags | KSPROPERTY_TYPE_TOPOLOGY, NodeId=node_id)
-        buf = ctypes.create_string_buffer(bytes(data), protocol.WIRE_SIZE)
+        buf = ctypes.create_string_buffer(bytes(data), size)
         returned = wintypes.DWORD(0)
         ok = kernel32.DeviceIoControl(self.handle, IOCTL_KS_PROPERTY, ctypes.byref(prop),
-                                      ctypes.sizeof(prop), buf, protocol.WIRE_SIZE,
+                                      ctypes.sizeof(prop), buf, size,
                                       ctypes.byref(returned), None)
         if not ok:
             raise ctypes.WinError(ctypes.get_last_error())
-        return buf.raw[:returned.value] if flags & KSPROPERTY_TYPE_GET else b""
+        if flags & KSPROPERTY_TYPE_GET:
+            if returned.value != size:
+                raise OSError("DAC 模式响应长度错误；请检查固件协议版本")
+            return buf.raw
+        return b""
 
     def _find_node(self):
         for node in range(MAX_NODE_PROBE):
             try:
-                if len(self._ioctl(KSPROPERTY_TYPE_GET, node, b"")) == protocol.WIRE_SIZE:
-                    return node
-            except OSError:
+                decode_mode(self._ioctl(KSPROPERTY_TYPE_GET, node, b"",
+                                        selector=MODE_SELECTOR, size=MODE_SIZE))
+                return node
+            except (OSError, ValueError):
                 continue
-        raise OSError("未找到 DAC 曲线 XU 节点")
+        raise OSError("未找到 DAC 标定模式接口；请升级固件")
 
-    def get_cur(self):
-        if self.node_id is None:
-            raise OSError("设备不提供17节点曲线接口")
-        return self._ioctl(KSPROPERTY_TYPE_GET, self.node_id, b"")
+    def get_mode(self):
+        return decode_mode(self._ioctl(KSPROPERTY_TYPE_GET, self.node_id, b"",
+                                      selector=MODE_SELECTOR, size=MODE_SIZE))
 
-    def set_cur(self, data):
-        if self.node_id is None:
-            raise OSError("设备不提供17节点曲线接口")
-        self._ioctl(KSPROPERTY_TYPE_SET, self.node_id, data)
+    def set_mode(self, value):
+        self._ioctl(KSPROPERTY_TYPE_SET, self.node_id, encode_mode(value),
+                    selector=MODE_SELECTOR, size=MODE_SIZE)
 
     def _procamp_filter(self, flags, value=0):
         """Access a filter-level VideoProcAmp property."""
@@ -299,10 +299,10 @@ def list_devices():
         except OSError:
             continue
         try:
-            if dev.node_id is not None:
-                found.append(("%s#node=%d" % (path, dev.node_id), name))
-            elif name.upper().startswith("UV CAM-"):
-                found.append((path, name))
+            dev.get_saturation()
+            found.append(("%s#node=%d" % (path, dev.node_id), name))
+        except OSError:
+            continue
         finally:
             dev.close()
     return found

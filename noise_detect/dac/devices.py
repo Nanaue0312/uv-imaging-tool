@@ -15,6 +15,7 @@ from pathlib import Path
 from dataclasses import asdict, dataclass, field, replace
 
 from .calibration import code
+from .mode import mode
 
 
 def video_key(value: str, platform: str | None = None) -> str:
@@ -113,6 +114,12 @@ class SetpointConnection:
 
     def write_setpoint(self, value: int) -> None:
         self._request('write', value=code(value))
+
+    def read_mode(self) -> int:
+        return mode(self._request('read_mode'))
+
+    def write_mode(self, value: int) -> None:
+        self._request('write_mode', value=mode(value))
 
     def close(self) -> None:
         self.closed = True

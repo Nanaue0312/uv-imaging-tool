@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from noise_detect.defects.storage import atomic_write
+from .mode import MODE_PROTOCOL, mode
 
 NODE_X = (*range(0, 4096, 256), 4095)
 
@@ -80,7 +81,7 @@ class CalibrationProject:
             raise ValueError('设备身份不匹配，不能续标；可查看或导出已有有效结果')
 
     def save(self, path: Path) -> None:
-        doc = {'format': 'dac-calibration-project', 'version': 1,
+        doc = {'format': 'dac-calibration-project', 'version': 2,
                'target_identity': self.target_identity, 'reference_identity': self.reference_identity,
                'points': [asdict(p) for p in self.points], 'sessions': self.sessions}
         atomic_write(Path(path), json.dumps(doc, ensure_ascii=False, indent=2, allow_nan=False).encode('utf-8'))
@@ -93,7 +94,7 @@ class CalibrationProject:
         try:
             doc = json.loads(path.read_text(encoding='utf-8'))
             if (not isinstance(doc, dict) or doc.get('format') != 'dac-calibration-project'
-                    or type(doc.get('version')) is not int or doc['version'] != 1):
+                    or type(doc.get('version')) is not int or doc['version'] not in (1, 2)):
                 raise ValueError('不支持的标定工程版本')
             result = cls(doc['target_identity'], doc['reference_identity'])
             rows = doc['points']
@@ -113,7 +114,22 @@ class CalibrationProject:
                 code(entry['original_target'])
                 code(entry['original_reference'])
                 if entry.get('identity_confirmed') is not True:
-                    raise ValueError('缺少人工恒等映射确认')
+                    raise ValueError('缺少标定前提确认')
+                # Legacy sessions remain historical evidence only; every new
+                # session independently queries and verifies the device modes.
+                if 'mode_protocol' in entry:
+                    if entry['mode_protocol'] != MODE_PROTOCOL:
+                        raise ValueError('不支持的 DAC 模式协议')
+                    mode(entry['original_target_mode'])
+                    mode(entry['original_reference_mode'])
+                    if type(entry['target_linear_verified']) is not bool:
+                        raise ValueError('模式确认记录无效')
+                    results = entry['restore_results']
+                    if (not isinstance(results, dict)
+                            or not set(results) <= {'target_input', 'target_mode',
+                                                    'reference_input', 'reference_mode'}
+                            or any(v not in ('verified', 'unknown') for v in results.values())):
+                        raise ValueError('模式恢复记录无效')
                 for key in ('started_utc', 'stopped_utc'):
                     value = entry.get(key)
                     if value is None and key == 'stopped_utc':
