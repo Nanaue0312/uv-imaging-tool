@@ -1,5 +1,5 @@
 [project]
-name = "noise-detect-tool"
+name = "uv-imaging-tool"
 version = "0.1.0"
 description = "USB grayscale camera white-spot counting desktop application"
 readme = "README.md"

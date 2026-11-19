@@ -11,7 +11,7 @@ import subprocess
 
 
 _SOURCE = pathlib.Path(__file__).with_name("macos_iohost.m")
-_CACHE = pathlib.Path.home() / 'Library' / 'Caches' / 'noise-detect-tool' / 'dac-helper'
+_CACHE = pathlib.Path.home() / 'Library' / 'Caches' / 'uv-imaging-tool' / 'dac-helper'
 _CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
 _BINARY = _CACHE / "dac_macos_iohost"
 

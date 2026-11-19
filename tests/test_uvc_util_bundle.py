@@ -69,7 +69,7 @@ def test_non_executable_bundle_is_not_selected(tool_root):
 
 
 @pytest.mark.parametrize("platform", ["darwin", "win32", "linux"])
-@pytest.mark.parametrize("spec", ["NoiseDetectTool.spec", "NoiseDetectTool_Debug.spec"])
+@pytest.mark.parametrize("spec", ["uv-imaging-tool.spec", "uv-imaging-tool-debug.spec"])
 def test_specs_only_bundle_uvc_on_macos(platform, spec, monkeypatch):
     root = Path(__file__).resolve().parents[1]
     analysis = Mock()
@@ -120,7 +120,7 @@ def test_specs_bundle_staged_ffmpeg_into_onedir_tools_folder(tmp_path, platform,
     monkeypatch.setattr('PyInstaller.utils.hooks.copy_metadata', lambda name: [(name + '-metadata', name + '.dist-info')])
     monkeypatch.setattr('PyInstaller.utils.hooks.collect_dynamic_libs', lambda name: [('libusb-library', name)])
     monkeypatch.setattr(macos_uvc.sys, "platform", platform)
-    runpy.run_path(str(root / "NoiseDetectTool.spec"), init_globals={
+    runpy.run_path(str(root / "uv-imaging-tool.spec"), init_globals={
         "SPECPATH": str(tmp_path), "Analysis": analysis, "PYZ": Mock(), "EXE": Mock(), "COLLECT": Mock(),
     })
     args = analysis.call_args.kwargs

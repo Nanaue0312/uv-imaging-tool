@@ -71,11 +71,11 @@ uv run pytest
 项目采用 `onedir` 目录分发模式（禁用 UPX），打包时会自动将当前平台的 `tools/ffmpeg/<platform>/` 打入发行包 `tools/ffmpeg/`，并将 `docs/third-party/` 打入 `licenses/`（macOS 还会额外打入 `tools/macos/uvc-util`）：
 
 ```bash
-# 构建正式窗口版（输出至 dist/NoiseDetectTool/）
-uv run pyinstaller --noconfirm NoiseDetectTool.spec
+# 构建正式窗口版（输出至 dist/uv-imaging-tool/）
+uv run pyinstaller --noconfirm uv-imaging-tool.spec
 
-# 构建带控制台的调试版（输出至 dist/NoiseDetectTool_Debug/）
-uv run pyinstaller --noconfirm NoiseDetectTool_Debug.spec
+# 构建带控制台的调试版（输出至 dist/uv-imaging-tool-debug/）
+uv run pyinstaller --noconfirm uv-imaging-tool-debug.spec
 ```
 
 如需单独更新或重新校验三端官方预编译 FFmpeg 二进制：
