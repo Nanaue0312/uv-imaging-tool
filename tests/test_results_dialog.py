@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
+import cv2  # type: ignore[import-not-found]
+import numpy as np  # type: ignore[import-not-found]
 from matplotlib.backend_bases import MouseEvent  # type: ignore[import-not-found]
-from PySide6.QtWidgets import QApplication  # type: ignore[import-not-found]
+from PySide6.QtWidgets import QApplication, QMessageBox  # type: ignore[import-not-found]
 
 from noise_detect.models import FrameRecord
-from noise_detect.ui.results_dialog import ResultsDialog  # type: ignore[import-not-found]
+from noise_detect.ui.results_dialog import (  # type: ignore[import-not-found]
+    ImagePreviewDialog,
+    ResultsDialog,
+)
 
 
 def test_results_dialog_segments_chart_and_shows_hovered_frame(
@@ -82,4 +88,63 @@ def test_results_dialog_segments_chart_and_shows_hovered_frame(
     right_top = dialog._adaptive_annotation_position(bounds.x1, bounds.y1)
     assert left_bottom == ((16, 16), "left", "bottom")
     assert right_top == ((-16, -16), "right", "top")
+    dialog.close()
+
+
+def test_results_dialog_handles_empty_image_path_without_video(tmp_path: Path, monkeypatch) -> None:
+    QApplication.instance() or QApplication([])
+    record = FrameRecord(
+        frame_index=1,
+        timestamp="2026-01-01T00:00:00+08:00",
+        elapsed_seconds=0.0,
+        spot_count=0,
+        image_path="",
+    )
+    dialog = ResultsDialog([record], tmp_path, duration_seconds=0.1)
+    infos: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "information",
+        lambda _parent, title, text: infos.append((title, text)),
+    )
+    monkeypatch.setattr(
+        ImagePreviewDialog,
+        "exec",
+        lambda _self: (_ for _ in ()).throw(AssertionError("should not open directory")),
+    )
+    dialog._open_record_image(record)
+    assert len(infos) == 1
+    assert "未检测到白色光斑" in infos[0][1]
+    dialog.close()
+
+
+def test_results_dialog_extracts_zero_spot_frame_from_recording_video(tmp_path: Path, monkeypatch) -> None:
+    QApplication.instance() or QApplication([])
+    video_path = tmp_path / "recording.avi"
+    writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (32, 24), True)
+    assert writer.isOpened()
+    try:
+        for value in (20, 120, 220):
+            writer.write(np.full((24, 32, 3), value, dtype=np.uint8))
+    finally:
+        writer.release()
+    (tmp_path / "session.json").write_text(
+        json.dumps({"files": {"video": "recording.avi"}}),
+        encoding="utf-8",
+    )
+    records = [
+        FrameRecord(1, "2026-01-01T00:00:00+08:00", 0.0, 0, ""),
+        FrameRecord(2, "2026-01-01T00:00:00+08:00", 0.1, 0, ""),
+        FrameRecord(3, "2026-01-01T00:00:00+08:00", 0.2, 0, ""),
+    ]
+    dialog = ResultsDialog(records, tmp_path, duration_seconds=0.3)
+    shown: list[tuple[int, int, Path | None, Path | None]] = []
+
+    def fake_exec(self_preview: ImagePreviewDialog) -> int:
+        shown.append((self_preview.video_path is not None, self_preview.image_path is None, self_preview.video_path, self_preview.image_path))
+        return 0
+
+    monkeypatch.setattr(ImagePreviewDialog, "exec", fake_exec)
+    dialog._open_record_image(records[1])
+    assert shown == [(1, 1, video_path, None)]
     dialog.close()

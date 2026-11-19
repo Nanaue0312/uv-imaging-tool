@@ -13,10 +13,10 @@ from noise_detect.recording.session import RecordingSession
 
 def test_overflow_captures_busy_jpeg_stage_and_preserves_accepted_frames(tmp_path, monkeypatch):
     session = RecordingSession(tmp_path, DetectionSettings(), source_fps=30)
-    recorder = BackgroundRecorder(session, device='test', resolution=(8, 8))
+    recorder = BackgroundRecorder(session, device='test', resolution=(8, 8), capacity=8)
     frame = np.zeros((8, 8, 3), np.uint8)
     frame.setflags(write=False)
-    detection = DetectionResult(0, (), frame)
+    detection = DetectionResult(1, ((1, 1, 2, 2),), frame)
 
     def packet(sequence):
         return FramePacket(sequence, session.started_monotonic + sequence / 30, frame, 30, detection)
@@ -91,7 +91,7 @@ def test_disk_error_still_records_failed_phase_without_leaking_backend_error(tmp
     session = RecordingSession(tmp_path, DetectionSettings(), source_fps=30)
     recorder = BackgroundRecorder(session, device='test', resolution=(8, 8))
     frame = np.zeros((8, 8, 3), np.uint8)
-    detection = DetectionResult(0, (), frame)
+    detection = DetectionResult(1, ((1, 1, 2, 2),), frame)
     recorder.submit(FramePacket(1, session.started_monotonic, frame, 30, detection), annotated=False)
     def failed_write(*args):
         if raises:

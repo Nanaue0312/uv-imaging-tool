@@ -77,3 +77,38 @@ def test_recording_optionally_exports_spot_coordinates(tmp_path: Path) -> None:
 
     metadata = json.loads(summary.session_path.read_text(encoding="utf-8"))
     assert metadata["export_spot_coordinates"] is True
+
+
+def test_recording_spots_only_skips_zero_spot_jpegs_by_default(tmp_path: Path) -> None:
+    session = RecordingSession(tmp_path, DetectionSettings(), source_fps=30.0)
+    frame = np.zeros((24, 32, 3), dtype=np.uint8)
+    first = session.append(0, frame)
+    second = session.append(2, frame)
+    summary = session.stop(device="相机 0", resolution=(32, 24))
+
+    assert first.image_path == ""
+    assert second.image_path == "frames/frame_000002.jpg"
+    assert not (summary.output_directory / "frames/frame_000001.jpg").exists()
+    assert (summary.output_directory / "frames/frame_000002.jpg").is_file()
+    assert session.saved_frame_images == 1
+    metadata = json.loads(summary.session_path.read_text(encoding="utf-8"))
+    assert metadata["frame_image_policy"] == "spots_only"
+    assert metadata["saved_frame_images"] == 1
+
+
+def test_recording_all_policy_saves_zero_spot_jpegs(tmp_path: Path) -> None:
+    session = RecordingSession(
+        tmp_path,
+        DetectionSettings(),
+        source_fps=30.0,
+        frame_image_policy="all",
+    )
+    frame = np.zeros((24, 32, 3), dtype=np.uint8)
+    first = session.append(0, frame)
+    summary = session.stop(device="相机 0", resolution=(32, 24))
+
+    assert first.image_path == "frames/frame_000001.jpg"
+    assert (summary.output_directory / "frames/frame_000001.jpg").is_file()
+    metadata = json.loads(summary.session_path.read_text(encoding="utf-8"))
+    assert metadata["frame_image_policy"] == "all"
+    assert metadata["saved_frame_images"] == 1

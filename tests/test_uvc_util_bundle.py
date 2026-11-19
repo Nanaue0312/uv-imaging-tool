@@ -73,24 +73,56 @@ def test_non_executable_bundle_is_not_selected(tool_root):
 def test_specs_only_bundle_uvc_on_macos(platform, spec, monkeypatch):
     root = Path(__file__).resolve().parents[1]
     analysis = Mock()
+    exe = Mock()
+    collect = Mock()
     monkeypatch.setattr('PyInstaller.utils.hooks.copy_metadata', lambda name: [(name + '-metadata', name + '.dist-info')])
     monkeypatch.setattr('PyInstaller.utils.hooks.collect_dynamic_libs', lambda name: [('libusb-library', name)])
     monkeypatch.setattr(macos_uvc.sys, "platform", platform)
     runpy.run_path(str(root / spec), init_globals={
-        "SPECPATH": str(root), "Analysis": analysis, "PYZ": Mock(), "EXE": Mock(),
+        "SPECPATH": str(root), "Analysis": analysis, "PYZ": Mock(), "EXE": exe, "COLLECT": collect,
     })
+    assert exe.call_args.kwargs['exclude_binaries'] is True
+    assert exe.call_args.kwargs['upx'] is False
+    assert collect.call_args.kwargs['upx'] is False
     args = analysis.call_args.kwargs
     shared = [('pyusb-metadata', 'pyusb.dist-info'), ('libusb-package-metadata', 'libusb-package.dist-info'),
               (str(root / 'noise_detect/dac/native/macos_iohost.m'), 'noise_detect/dac/native')]
     assert 'noise_detect.dac.worker' in args['hiddenimports']
+    assert (str(root / 'docs/third-party'), 'licenses') in args['datas']
+    non_ffmpeg_binaries = [item for item in args['binaries'] if item[1] != 'tools/ffmpeg']
+    non_ffmpeg_datas = [item for item in args['datas'] if item[1] != 'tools/ffmpeg']
     if platform == "darwin":
-        assert args["binaries"] == [(str(root / "tools/macos/uvc-util"), "tools/macos"),
-                                     ('libusb-library', 'libusb_package')]
-        assert args["datas"] == [
+        assert non_ffmpeg_binaries == [
+            (str(root / "tools/macos/uvc-util"), "tools/macos"),
+            ('libusb-library', 'libusb_package'),
+        ]
+        assert non_ffmpeg_datas == [
             (str(root / "tools/macos/uvc-util.LICENSE"), "tools/macos"),
             ('av-metadata', 'av.dist-info'),
             (str(root / 'docs/third-party'), 'licenses'),
         ] + shared
     else:
-        assert args["binaries"] == [('libusb-library', 'libusb_package')]
-        assert args["datas"] == shared
+        assert non_ffmpeg_binaries == [('libusb-library', 'libusb_package')]
+        assert non_ffmpeg_datas == [(str(root / 'docs/third-party'), 'licenses')] + shared
+
+
+@pytest.mark.parametrize("platform,exe_name", [("win32", "ffmpeg.exe"), ("linux", "ffmpeg"), ("darwin", "ffmpeg")])
+def test_specs_bundle_staged_ffmpeg_into_onedir_tools_folder(tmp_path, platform, exe_name, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    ffmpeg_dir = tmp_path / "tools" / "ffmpeg" / platform
+    ffmpeg_dir.mkdir(parents=True)
+    binary = ffmpeg_dir / exe_name
+    binary.write_bytes(b"binary")
+    manifest = ffmpeg_dir / "LGPL_SOURCE.json"
+    manifest.write_text("{}", encoding="utf-8")
+
+    analysis = Mock()
+    monkeypatch.setattr('PyInstaller.utils.hooks.copy_metadata', lambda name: [(name + '-metadata', name + '.dist-info')])
+    monkeypatch.setattr('PyInstaller.utils.hooks.collect_dynamic_libs', lambda name: [('libusb-library', name)])
+    monkeypatch.setattr(macos_uvc.sys, "platform", platform)
+    runpy.run_path(str(root / "NoiseDetectTool.spec"), init_globals={
+        "SPECPATH": str(tmp_path), "Analysis": analysis, "PYZ": Mock(), "EXE": Mock(), "COLLECT": Mock(),
+    })
+    args = analysis.call_args.kwargs
+    assert (str(binary), 'tools/ffmpeg') in args['binaries']
+    assert (str(manifest), 'tools/ffmpeg') in args['datas']

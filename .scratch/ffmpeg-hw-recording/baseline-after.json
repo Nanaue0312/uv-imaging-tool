@@ -1,0 +1,119 @@
+{
+  "platform": "Windows-11-10.0.26200-SP0",
+  "machine": "AMD64",
+  "python": "3.13.9",
+  "opencv": "4.11.0",
+  "opencv_threads": 1,
+  "mode": "record",
+  "record_video": true,
+  "async_recorder": true,
+  "frame_image_policy": "spots_only",
+  "video_encoder": null,
+  "frames": 180,
+  "dimensions": [
+    1920,
+    1080
+  ],
+  "elapsed_seconds": 2.2419509000028484,
+  "throughput_fps": 80.28721770836788,
+  "cpu_percent_one_core": 91.29883263711973,
+  "rss_samples": [
+    {
+      "elapsed_seconds": 0.2984750999894459,
+      "rss_bytes": 65441792
+    },
+    {
+      "elapsed_seconds": 1.308236399985617,
+      "rss_bytes": 65478656
+    }
+  ],
+  "stages": {
+    "read": {
+      "samples": 180,
+      "total_seconds": 0.00028139998903498054,
+      "max_seconds": 3.4999975468963385e-06,
+      "mean_ms": 0.0015633332724165586
+    },
+    "detect": {
+      "samples": 180,
+      "total_seconds": 1.819532000052277,
+      "max_seconds": 0.0153613000002224,
+      "mean_ms": 10.108511111401539
+    },
+    "submit": {
+      "samples": 180,
+      "total_seconds": 0.0046900001470930874,
+      "max_seconds": 0.00010289999772794545,
+      "mean_ms": 0.026055556372739375
+    }
+  },
+  "recording_performance": {
+    "stages": {
+      "video_open": {
+        "count": 1,
+        "mean_ms": 287.59970000828616,
+        "max_ms": 287.59970000828616,
+        "total_ms": 287.59970000828616
+      },
+      "annotation": {
+        "count": 180,
+        "mean_ms": 0.005608333675708208,
+        "max_ms": 0.011900003300979733,
+        "total_ms": 1.0095000616274774
+      },
+      "prepare": {
+        "count": 180,
+        "mean_ms": 0.003832776565104723,
+        "max_ms": 0.011800002539530396,
+        "total_ms": 0.6898997817188501
+      },
+      "video_write": {
+        "count": 180,
+        "mean_ms": 0.017740555469774537,
+        "max_ms": 0.04149999585933983,
+        "total_ms": 3.1932999845594168
+      },
+      "csv_write": {
+        "count": 180,
+        "mean_ms": 0.01678999995217762,
+        "max_ms": 0.29150000773370266,
+        "total_ms": 3.0221999913919717
+      },
+      "append_total": {
+        "count": 180,
+        "mean_ms": 0.09508000059415483,
+        "max_ms": 0.36830001045018435,
+        "total_ms": 17.11440010694787
+      },
+      "video_finalize": {
+        "count": 1,
+        "mean_ms": 98.41429998050444,
+        "max_ms": 98.41429998050444,
+        "total_ms": 98.41429998050444
+      }
+    },
+    "active": null,
+    "idle_ms": 150.9741000190843
+  },
+  "encode_info": {
+    "state": "hardware",
+    "backend": "FFmpeg / NVENC",
+    "codec": "h264_nvenc",
+    "pixel_format": "nv12",
+    "color_range": "pc",
+    "reason": ""
+  },
+  "saved_frame_images": 0,
+  "output_bytes": 30474,
+  "decode_state": "unknown",
+  "limitations": [
+    "Headless: no Qt display/upload timing",
+    "CPU 100% equals one core",
+    "Read includes source pacing; not isolated decode time",
+    "RSS sampling and finalization included in wall time",
+    "No proof of active hardware decode"
+  ],
+  "backend": "synthetic",
+  "source_kind": "synthetic",
+  "reported_source_fps": 30.0
+}

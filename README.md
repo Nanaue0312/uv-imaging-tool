@@ -4,9 +4,9 @@
 
 ## 记录吞吐与队列满诊断
 
-噪声监测会保存逐帧图片、CSV 和录像。当前记录队列为 8 帧，约 30 FPS 时只能吸收约 0.27 秒的写入停顿；如果持续吞吐不足或短时停顿超出缓冲，明确停止接受新帧并保留此前接受的数据，不静默丢帧或改用无界缓存。取消队列并同步写入会降低实际读取帧率，不能据此承诺满帧率长期记录。
+噪声监测默认保存**检测到光斑的帧图片（`spot_count > 0`）**、逐帧 CSV 与同步录像 `recording.mp4`；0 光斑帧不再写入散落 `.jpg`，可在停止后的结果折线图双击直接从录像按需抽帧查看。当前后台记录队列默认容量为 16 帧（约 30 FPS 时可吸收约 0.53 秒写入停顿）；如果持续吞吐不足或短时停顿超出缓冲，明确停止接受新帧并保留此前接受的数据，不静默丢帧或改用无界缓存。取消队列并同步写入会降低实际读取帧率，不能据此承诺满帧率长期记录。
 
-新记录的 `session.json` 包含 `performance.stages`，记录图像准备、JPEG、录像、CSV 和整体写入的平均/最大耗时；队列满时，`source.overflow` 还记录采样时写入线程的活动阶段、已耗时、队列占用和帧序号。诊断只保存聚合统计，不保留逐帧耗时列表；墙钟耗时包含系统调度和写入缓存，不代表硬盘物理落盘时间。根据真实记录 `session.json` 的阶段统计定位，已优化帧标记 ROI 矢量化解码（仅裁剪左下角标记区域并复用采集线程已解码结果）以及零光斑帧零拷贝复用，大幅降低了 `prepare` 阶段与单帧记录耗时；若发生持续磁盘物理带宽不足，仍会按有界策略停止并保留已完成数据。
+新记录的 `session.json` 包含 `frame_image_policy`、`saved_frame_images`、`encoding`（录像编码器与像素范围状态）及 `performance.stages`，记录图像准备、JPEG、录像、CSV 和整体写入的平均/最大耗时；队列满时，`source.overflow` 还记录采样时写入线程的活动阶段、已耗时、队列占用和帧序号。诊断只保存聚合统计，不保留逐帧耗时列表；墙钟耗时包含系统调度和写入缓存，不代表硬盘物理落盘时间。采集线程与光斑检测线程已通过有界队列解耦，并结合帧标记 ROI 矢量化解码、零光斑帧跳过 JPEG 以及硬件 H.264 异步编码管道降低了主采集与写盘负担；若发生持续磁盘物理带宽不足，仍会按有界策略停止并保留已完成数据。
 
 ## USB 相机分辨率（仅噪声监测）
 
@@ -70,11 +70,17 @@ ZIP 包含 `curve.bin`（4096个uint16小端值，8192字节）、`curve.csv` �
 
 ## 性能与解码状态
 
-- 实时采集只执行一次；检测结果携带采集序号，预览与记录共享结果。
+- 实时采集只执行一次；采集读帧与光斑检测在工作线程内双线程流水解耦，检测结果携带采集序号，预览与记录共享结果。
 - 预览使用一个最新结果槽，约 30 Hz 刷新；不会因此减少检测或记录帧。视频文件分析也使用有界最新预览。
-- JPEG 编码与图片写入由后台记录线程执行，队列容量为 8 帧。过载时停止接受新帧，排空已接受帧，并把会话标记为 `failed`，不静默丢弃统计。
+- 仅光斑数 `> 0` 的帧保存独立 JPEG，且与录像编码由后台记录线程（队列容量 16 帧）执行。过载时停止接受新帧，排空已接受帧，并把会话标记为 `failed`，不静默丢弃统计。
 - 停止记录异步排空队列，完成后显示结果。记录期间固定是否保存标记框；开始前设置。
 - 未需要的标记图按需生成，不为每帧同时创建两个显示对象。
+
+**同步录像编码策略（FFmpeg 硬件编码优先，按平台实测探测降级）**：实时录像默认优先通过独立的 `ffmpeg` 子进程进行异步硬件 H.264 编码（Windows：`h264_nvenc → h264_qsv → h264_amf → h264_mf`；macOS：`h264_videotoolbox`；Linux：`h264_vaapi → h264_nvenc → h264_v4l2m2m`），回退顺序为软件编码（`libx264 → libopenh264 → mpeg4`）与 OpenCV `VideoWriter`。启动前必须通过 1 帧纯内存实测探针方会报告硬件编码状态，状态栏与 `session.json` 如实展示；输出锁定 Full Range（`pc`）与无 B 帧短 GOP（`-bf 0`）抗断电碎片化 MP4（正常停止且体积不超 256 MiB 时自动快速 remux 为 `faststart`）。
+
+- 可设置 `NOISE_DETECT_VIDEO_ENCODER` 为 `auto`（默认）、`nvenc`、`qsv`、`amf`、`mf`、`videotoolbox`、`vaapi`、`software` 或 `opencv`。
+- 直接支持官网下载的三端预编译 `ffmpeg` 可执行文件（Windows `BtbN/gyan.dev`、Linux `BtbN`、macOS `martin-riedl.de` Apple Silicon arm64 或系统 `PATH`），也可通过 `NOISE_DETECT_FFMPEG_PATH` 指定路径。
+- 打包通过 `NoiseDetectTool.spec` / `NoiseDetectTool_Debug.spec` 生成 `onedir` 目录分发（含 `tools/ffmpeg/` 与 `licenses/`），可通过 `python tools/fetch_lgpl_ffmpeg.py` 直接拉取并校验官网预编译的完整版（GPL）`ffmpeg` 构建。
 
 **默认自动选择，硬解优先，无需设置环境变量。** macOS RTSP 会尝试独立进程的 PyAV H.264 VideoToolbox 硬解，启动失败则回退 PyAV 软件解码，再失败则回退 OpenCV；其他平台保持 OpenCV。USB 采集不受此策略影响。活动解码证据未知时如实显示“未知”。调试时可设置 `NOISE_DETECT_RTSP_DECODER` 为 `auto`（默认）、`videotoolbox`、`software` 或 `opencv`，覆盖自动策略。硬解仅在禁用隐式软件回退且成功产出首帧后显示已启用，启动失败会显式回退软件解码，再失败则回退 OpenCV。运行中解码失败会停止记录并标记不完整，不静默跳帧或自动重连。
 
@@ -210,15 +216,14 @@ macOS 参数使用设备的原始整数，不使用 0～1 归一化比例；不�
 ```text
 output/YYYYMMDD_HHMMSS_microseconds/
 ├── frames/
-│   ├── frame_000001.jpg
-│   ├── frame_000002.jpg
+│   ├── frame_000001.jpg   # 仅包含 spot_count > 0 的帧（默认策略 spots_only）
 │   └── ...
 ├── spot_counts_fps_30.csv
 ├── recording.mp4
 └── session.json
 ```
 
-`recording.mp4` 是实时记录期间同步录制的视频，内容与保存的帧图片一致（随“显示标记框”开关决定是否带检测框），帧率使用相机源帧率。停止记录时视频被截断并完成封装；若 OpenCV 不支持 MP4 编码，会回退为 `recording.avi`（MJPG）。视频文件分析不会重复生成视频。
+`recording.mp4` 是实时记录期间同步录制的视频，内容与保存的帧图片一致（随“显示标记框”开关决定是否带检测框），帧率使用相机源帧率，默认优先由随包 FFmpeg 硬件 H.264 编码并采用短 GOP 抗断电封装；若不可用则逐级回退至软件编码（`libx264` 等）或 OpenCV `recording.mp4`/`recording.avi`（MJPG）。在结果折线图双击 0 光斑帧时会自动从 `recording.mp4` 按帧号抽取画面预览。视频文件分析不会重复生成视频。
 
 CSV 文件名包含相机源帧率四舍五入后的整数，例如相机报告
 `30.00003 FPS` 时保存为 `spot_counts_fps_30.csv`。如果 USB/视频后端未提供

@@ -52,7 +52,10 @@ def test_disk_failure_finishes_and_preserves_session_artifacts(tmp_path, monkeyp
     import cv2
     session = RecordingSession(tmp_path, DetectionSettings(), source_fps=30)
     recorder = BackgroundRecorder(session, device='test', resolution=(8, 8))
-    detection = SpotDetector().detect(np.zeros((8, 8, 3), np.uint8), DetectionSettings())
+    settings = DetectionSettings(white_threshold=100, min_spot_area=1, blur_kernel_size=1, morphology_kernel_size=1)
+    frame = np.full((8, 8, 3), 255, np.uint8)
+    detection = SpotDetector().detect(frame, settings)
+    assert detection.spot_count == 1
     recorder.submit(FramePacket(1, session.started_monotonic, detection.plain_frame, 30, detection), annotated=True)
     monkeypatch.setattr(cv2, 'imwrite', lambda *args: False)
     recorder.start()
@@ -61,3 +64,19 @@ def test_disk_failure_finishes_and_preserves_session_artifacts(tmp_path, monkeyp
     assert recorder.error
     assert recorder.summary.total_frames == 0
     assert json.loads(session.session_path.read_text())['status'] == 'failed'
+
+
+def test_zero_spot_frames_do_not_invoke_jpeg_write(tmp_path, monkeypatch):
+    import cv2
+    session = RecordingSession(tmp_path, DetectionSettings(), source_fps=30)
+    recorder = BackgroundRecorder(session, device='test', resolution=(8, 8))
+    detection = SpotDetector().detect(np.zeros((8, 8, 3), np.uint8), DetectionSettings())
+    assert detection.spot_count == 0
+    monkeypatch.setattr(cv2, 'imwrite', lambda *args: (_ for _ in ()).throw(AssertionError('should not write zero-spot jpg')))
+    recorder.submit(FramePacket(1, session.started_monotonic, detection.plain_frame, 30, detection), annotated=False)
+    recorder.start()
+    recorder.finish()
+    assert recorder.wait(3000)
+    assert recorder.error is None
+    assert recorder.summary.total_frames == 1
+    assert session.records[0].image_path == ''

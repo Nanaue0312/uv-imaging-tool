@@ -63,6 +63,7 @@ from noise_detect.recording.result_loader import (  # type: ignore[import-not-fo
 )
 from noise_detect.recording.session import RecordingSession
 from noise_detect.recording.background import BackgroundRecorder
+from noise_detect.recording.video_encoder import EncodeInfo
 from noise_detect.ui.marker_panel import MarkerPanel
 from noise_detect.ui.dac_panel import DacPanel
 from PySide6.QtMultimedia import QCameraDevice, QMediaDevices
@@ -526,6 +527,11 @@ class MainWindow(QMainWindow):
         self.decode_status_label.setToolTip(
             "显示当前实时视频流的解码器状态；仅在确认启用硬件加速后方会显示已启用"
         )
+        self.encode_status_label = QLabel("编码状态：未录制")
+        set_label_role(self.encode_status_label, "muted")
+        self.encode_status_label.setToolTip(
+            "显示当前录像编码器状态（仅在经 1 帧探针实测通过后报告硬件编码）"
+        )
         self.setMinimumSize(760, 0)
 
         for group in (device_group, task_group, status_group, settings_group,
@@ -538,6 +544,7 @@ class MainWindow(QMainWindow):
         self.usb_pu_controls_group.adjustSize()
 
         self.setCentralWidget(central)
+        self.statusBar().addPermanentWidget(self.encode_status_label)
         self.statusBar().addPermanentWidget(self.decode_status_label)
         self.statusBar().showMessage("就绪")
 
@@ -1010,6 +1017,19 @@ class MainWindow(QMainWindow):
         if isinstance(info, DecodeInfo):
             self.decode_status_label.setText(info.label)
 
+    def _update_encode_status_label(self, info: object) -> None:
+        if isinstance(info, EncodeInfo):
+            self.encode_status_label.setText(info.display_text())
+            self.encode_status_label.setToolTip(
+                f"编码后端：{info.backend or '未知'}；编解码器：{info.codec or '未知'}"
+                + (f"；说明：{info.reason}" if info.reason else "")
+            )
+        elif self.recorder is None:
+            self.encode_status_label.setText("编码状态：未录制")
+            self.encode_status_label.setToolTip(
+                "显示当前录像编码器状态（仅在经 1 帧探针实测通过后报告硬件编码）"
+            )
+
     def _set_usb_pu_spin_value(self, key: str, value: float) -> None:
         spin = self.usb_pu_control_spins.get(key)
         if spin is None or not spin.isEnabled():
@@ -1205,7 +1225,7 @@ class MainWindow(QMainWindow):
             height,
             bytes_per_line,
             QImage.Format.Format_RGB888,
-        ).copy()
+        )
         return QPixmap.fromImage(image)
 
     @Slot(object, object, int, float, object)
@@ -1298,6 +1318,12 @@ class MainWindow(QMainWindow):
                 export_spot_coordinates=self.export_spot_coordinates_check.isChecked(),
                 record_video=True,
             )
+            if self.resolution is not None:
+                try:
+                    session.prepare_video_writer(*self.resolution)
+                except (OSError, ValueError, RuntimeError):
+                    session.abort()
+                    raise
         except (OSError, ValueError) as error:
             QMessageBox.critical(self, "无法开始记录", str(error))
             return
@@ -1314,6 +1340,10 @@ class MainWindow(QMainWindow):
         self.last_results_path = None
         self.record_status_label.setText("正在记录")
         set_label_role(self.record_status_label, "statusSuccess")
+        if session.encode_info is not None:
+            self._update_encode_status_label(session.encode_info)
+        else:
+            self.encode_status_label.setText("编码状态：正在探测并启动……")
         self.elapsed_label.setText("00:00:00.000")
         self.frame_label.setText("0")
         self.elapsed_timer.start()
@@ -1352,6 +1382,7 @@ class MainWindow(QMainWindow):
             "statusError" if recorder.error else "statusNeutral",
         )
         self.frame_label.setText(str(recorder.written_count))
+        self._update_encode_status_label(recorder.encode_info)
         if summary is not None:
             self.last_results_path = summary.csv_path
             self.elapsed_label.setText(self._format_duration(summary.duration_seconds))
@@ -1430,13 +1461,14 @@ class MainWindow(QMainWindow):
             self.analysis_progress.setFormat(f"已分析 {progress.processed_frames} 帧")
         self.frame_label.setText(str(progress.processed_frames))
         self.elapsed_label.setText(self._format_duration(progress.elapsed_seconds))
-        self._handle_frame(
-            progress.detection.plain_frame,
-            progress.detection.annotated_frame,
-            progress.detection.spot_count,
-            progress.processing_fps,
-            progress.detection.spot_coordinates,
-        )
+        self._display_detection = progress.detection
+        self._display_arrays = None
+        self._render_latest_frame()
+        self.spot_count_label.setText(str(progress.detection.spot_count))
+        self.fps_label.setText(f"{progress.processing_fps:.1f} FPS")
+        if math.isfinite(progress.processing_fps) and progress.processing_fps > 0:
+            self._fps_samples.append(progress.processing_fps)
+            del self._fps_samples[:-30]
 
     @Slot()
     def _handle_analysis_finished(self) -> None:
@@ -1735,6 +1767,8 @@ class MainWindow(QMainWindow):
                 self._update_usb_resolution_status()
         elif self._last_dac_target_resolution is not None:
             self._last_dac_target_resolution = None
+        if self.recorder is not None:
+            self._update_encode_status_label(self.recorder.encode_info)
         if self.analysis_worker is not None:
             progress = self.analysis_worker.take_latest()
             if progress is not None:
@@ -1772,7 +1806,7 @@ class MainWindow(QMainWindow):
         scaled = pixmap.scaled(
             self.video_label.size(),
             Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
+            Qt.TransformationMode.FastTransformation,
         )
         self.video_label.setPixmap(scaled)
 

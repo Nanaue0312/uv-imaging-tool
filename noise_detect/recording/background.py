@@ -14,7 +14,7 @@ from noise_detect.recording.session import RecordingSession
 class BackgroundRecorder(QThread):
     """Bounded frame ownership transfer; only this thread writes the session."""
     def __init__(self, session: RecordingSession, *, device: str,
-                 resolution: tuple[int, int] | None, capacity: int = 8):
+                 resolution: tuple[int, int] | None, capacity: int = 16):
         super().__init__()
         if capacity < 1:
             raise ValueError('记录队列容量必须大于零。')
@@ -32,6 +32,10 @@ class BackgroundRecorder(QThread):
         self.written_count = 0
         self.max_queue_depth = 0
         self._overflow: dict | None = None
+
+    @property
+    def encode_info(self):
+        return getattr(self.session, 'encode_info', None)
 
     def submit(self, packet: FramePacket, *, annotated: bool) -> bool:
         with self._lock:

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
+import cv2  # type: ignore[import-not-found]
 import numpy as np  # type: ignore[import-not-found]
 from matplotlib.backend_bases import MouseEvent  # type: ignore[import-not-found]
 from matplotlib.backends.backend_qt import (  # type: ignore[import-not-found]
@@ -15,7 +17,7 @@ from matplotlib.backends.backend_qtagg import (  # type: ignore[import-not-found
 from matplotlib.figure import Figure  # type: ignore[import-not-found]
 from matplotlib.ticker import MaxNLocator  # type: ignore[import-not-found]
 from PySide6.QtCore import QSize, Qt, QUrl  # type: ignore[import-not-found]
-from PySide6.QtGui import QDesktopServices, QPixmap
+from PySide6.QtGui import QDesktopServices, QImage, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -44,6 +46,56 @@ from noise_detect.ui.theme import (
 )
 
 
+def _resolve_session_video_path(output_directory: Path) -> Path | None:
+    session_path = output_directory / "session.json"
+    if session_path.is_file():
+        try:
+            payload = json.loads(session_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            payload = None
+        if isinstance(payload, dict):
+            files = payload.get("files")
+            if isinstance(files, dict):
+                video_name = files.get("video")
+                if isinstance(video_name, str) and video_name.strip():
+                    candidate = output_directory / video_name
+                    if candidate.is_file():
+                        return candidate
+    for fallback_name in ("recording.mp4", "recording.avi"):
+        candidate = output_directory / fallback_name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _extract_video_frame_rgb(video_path: Path, frame_index: int) -> np.ndarray | None:
+    target_index = max(0, int(frame_index) - 1)
+    capture = cv2.VideoCapture(str(video_path), cv2.CAP_FFMPEG)
+    if not capture.isOpened():
+        capture.release()
+        capture = cv2.VideoCapture(str(video_path))
+    if not capture.isOpened():
+        capture.release()
+        return None
+    try:
+        if target_index > 0:
+            capture.set(cv2.CAP_PROP_POS_FRAMES, float(target_index))
+        ok, frame = capture.read()
+        if not ok or frame is None:
+            return None
+        if frame.ndim == 2:
+            rgb = np.repeat(frame[:, :, np.newaxis], 3, axis=2)
+        elif frame.ndim == 3 and frame.shape[2] == 3:
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        elif frame.ndim == 3 and frame.shape[2] == 4:
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGRA2RGB)
+        else:
+            return None
+        return np.ascontiguousarray(rgb, dtype=np.uint8)
+    finally:
+        capture.release()
+
+
 class ResultsDialog(QDialog):
     """Interactive line chart shown after recording stops."""
 
@@ -62,6 +114,7 @@ class ResultsDialog(QDialog):
         super().__init__(parent)
         self.records = tuple(records)
         self.output_directory = output_directory
+        self._video_path = _resolve_session_video_path(self.output_directory)
         self.window_index = 0
         self.visible_records: tuple[FrameRecord, ...] = ()
         self.hovered_record: FrameRecord | None = None
@@ -386,9 +439,15 @@ class ResultsDialog(QDialog):
             f"帧序号：{record.frame_index}\n光斑数：{record.spot_count}"
         )
         self.annotation.set_visible(True)
+        if record.image_path:
+            hint = "双击查看帧图像"
+        elif self._video_path is not None:
+            hint = "无光斑 · 双击从录像抽帧查看"
+        else:
+            hint = "无光斑 · 未单独保存帧图像"
         self.hover_label.setText(
             f"第 {record.frame_index} 帧 · 检测到 {record.spot_count} 个光斑 · "
-            f"经过时间 {record.elapsed_seconds:.3f} 秒"
+            f"经过时间 {record.elapsed_seconds:.3f} 秒 · {hint}"
         )
         self.canvas.draw_idle()
 
@@ -473,21 +532,48 @@ class ResultsDialog(QDialog):
         self._render_chart()
 
     def _open_record_image(self, record: FrameRecord) -> None:
-        image_path = self.output_directory / record.image_path
-        if not image_path.exists():
-            QMessageBox.warning(
+        if record.image_path:
+            image_path = self.output_directory / record.image_path
+            if not image_path.is_file():
+                QMessageBox.warning(
+                    self,
+                    "图像不存在",
+                    f"未找到第 {record.frame_index} 帧图像：\n{image_path}",
+                )
+                return
+            preview = ImagePreviewDialog(
+                record.frame_index,
+                record.spot_count,
+                image_path,
                 self,
-                "图像不存在",
-                f"未找到第 {record.frame_index} 帧图像：\n{image_path}",
             )
+            preview.exec()
             return
-        preview = ImagePreviewDialog(
-            record.frame_index,
-            record.spot_count,
-            image_path,
+
+        if self._video_path is not None:
+            rgb_frame = _extract_video_frame_rgb(self._video_path, record.frame_index)
+            if rgb_frame is None:
+                QMessageBox.warning(
+                    self,
+                    "无法提取帧图像",
+                    f"无法从录像中读取第 {record.frame_index} 帧：\n{self._video_path}",
+                )
+                return
+            preview = ImagePreviewDialog(
+                record.frame_index,
+                record.spot_count,
+                rgb_frame=rgb_frame,
+                video_path=self._video_path,
+                parent=self,
+            )
+            preview.exec()
+            return
+
+        QMessageBox.information(
             self,
+            "未保存帧图像",
+            f"第 {record.frame_index} 帧未检测到白色光斑，未单独保存帧图像。",
         )
-        preview.exec()
 
 
 class ImagePreviewDialog(QDialog):
@@ -495,11 +581,15 @@ class ImagePreviewDialog(QDialog):
         self,
         frame_index: int,
         spot_count: int,
-        image_path: Path,
+        image_path: Path | None = None,
         parent: QWidget | None = None,
+        *,
+        rgb_frame: np.ndarray | None = None,
+        video_path: Path | None = None,
     ) -> None:
         super().__init__(parent)
         self.image_path = image_path
+        self.video_path = video_path
         self.setWindowTitle(f"第 {frame_index} 帧 · 光斑数 {spot_count}")
         self.resize(960, 700)
         apply_theme(self)
@@ -514,7 +604,20 @@ class ImagePreviewDialog(QDialog):
         image_label = QLabel()
         image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         style_video_placeholder(image_label)
-        pixmap = QPixmap(str(image_path))
+        if rgb_frame is not None:
+            array = np.ascontiguousarray(rgb_frame, dtype=np.uint8)
+            qimage = QImage(
+                array.data,
+                array.shape[1],
+                array.shape[0],
+                array.strides[0],
+                QImage.Format.Format_RGB888,
+            ).copy()
+            pixmap = QPixmap.fromImage(qimage)
+        elif image_path is not None:
+            pixmap = QPixmap(str(image_path))
+        else:
+            pixmap = QPixmap()
         image_label.setPixmap(
             pixmap.scaled(
                 920,
@@ -528,16 +631,24 @@ class ImagePreviewDialog(QDialog):
         buttons = QHBoxLayout()
         buttons.setSpacing(6)
         buttons.addStretch(1)
-        open_file_button = QPushButton("使用系统默认应用打开")
-        open_file_button.setMinimumWidth(148)
+        open_target = self.image_path or self.video_path
+        if open_target is not None:
+            button_label = (
+                "使用系统默认应用打开"
+                if self.image_path is not None
+                else "使用系统默认应用打开录像"
+            )
+            open_file_button = QPushButton(button_label)
+            open_file_button.setMinimumWidth(148)
+            open_file_button.clicked.connect(self._open_file)
+            buttons.addWidget(open_file_button)
         close_button = QPushButton("关闭")
         close_button.setMinimumWidth(76)
-        open_file_button.clicked.connect(self._open_file)
         close_button.clicked.connect(self.accept)
-        buttons.addWidget(open_file_button)
         buttons.addWidget(close_button)
         root.addLayout(buttons)
 
     def _open_file(self) -> None:
-        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.image_path))):
-            QMessageBox.warning(self, "无法打开", f"无法打开图像：\n{self.image_path}")
+        target = self.image_path or self.video_path
+        if target is None or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))):
+            QMessageBox.warning(self, "无法打开", f"无法打开文件：\n{target}")

@@ -9,7 +9,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from noise_detect.camera.capture_worker import CaptureWorker, VideoDevice, VideoSource
-from noise_detect.camera.resolutions import supported_resolutions
+from noise_detect.camera.resolutions import CameraFormatInfo, supported_camera_formats, supported_resolutions
 from noise_detect.config import AppConfig
 from noise_detect.models import DetectionSettings
 from noise_detect.ui.main_window import MainWindow
@@ -466,3 +466,50 @@ def test_received_pixels_override_reported_camera_dimensions(window):
 def test_worker_rejects_invalid_resolution(size):
     with pytest.raises(ValueError):
         CaptureWorker(VideoSource.usb(0), DetectionSettings(), usb_resolution=size)
+
+
+def test_supported_camera_formats_preserves_pixel_format_and_max_fps():
+    @dataclass
+    class DetailedFormat:
+        width: int
+        height: int
+        pixel_format: str
+        max_fps: float
+
+        def resolution(self):
+            return QSize(self.width, self.height)
+
+        def pixelFormat(self):
+            return self.pixel_format
+
+        def maxFrameRate(self):
+            return self.max_fps
+
+    @dataclass
+    class DetailedCamera:
+        identity: str
+        formats: tuple
+
+        def id(self):
+            return self.identity.encode()
+
+        def videoFormats(self):
+            return list(self.formats)
+
+    device = VideoDevice(0, 'Cam', 'cam-id')
+    cameras = [
+        DetailedCamera(
+            'cam-id',
+            (
+                DetailedFormat(1920, 1080, 'Format_YUYV', 5.0),
+                DetailedFormat(1920, 1080, 'Format_NV12', 30.0),
+                DetailedFormat(1280, 720, 'Format_MJPEG', 60.0),
+            ),
+        )
+    ]
+    formats = supported_camera_formats(device, cameras)
+    assert formats == (
+        CameraFormatInfo(1280, 720, 'MJPEG', 60.0),
+        CameraFormatInfo(1920, 1080, 'NV12', 30.0),
+        CameraFormatInfo(1920, 1080, 'YUYV', 5.0),
+    )

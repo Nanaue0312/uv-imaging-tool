@@ -6,7 +6,7 @@ import math
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Sequence, TextIO
+from typing import Any, Callable, Literal, Sequence, TextIO
 
 import cv2  # type: ignore[import-not-found]
 import numpy as np  # type: ignore[import-not-found]
@@ -24,13 +24,14 @@ from noise_detect.recording.performance import RecordingPerformance, recording_s
 from noise_detect.recording.metrics import (  # type: ignore[import-not-found]
     calculate_metrics,
 )
-
-VIDEO_FILENAME_STEM = "recording"
-# Try MP4 first; fall back to MJPG/AVI when the OpenCV build lacks an MP4 encoder.
-VIDEO_CODEC_CANDIDATES: tuple[tuple[str, str], ...] = (
-    ("mp4v", ".mp4"),
-    ("MJPG", ".avi"),
+from noise_detect.recording.video_encoder import (
+    OPENCV_CODEC_CANDIDATES,
+    VIDEO_FILENAME_STEM,
+    open_video_writer,
 )
+
+VIDEO_CODEC_CANDIDATES = OPENCV_CODEC_CANDIDATES
+FrameImagePolicy = Literal["spots_only", "all"]
 
 
 class RecordingSession:
@@ -42,8 +43,12 @@ class RecordingSession:
         source_fps: float = 0.0,
         export_spot_coordinates: bool = False,
         record_video: bool = False,
+        frame_image_policy: FrameImagePolicy = "spots_only",
+        video_encoder_factory: Callable[..., Any] | None = None,
     ) -> None:
         settings.validate()
+        if frame_image_policy not in ("spots_only", "all"):
+            raise ValueError("frame_image_policy 必须是 'spots_only' 或 'all'。")
         now = datetime.now()
         self.source_fps = max(0.0, source_fps)
         csv_filename = build_csv_filename(self.source_fps)
@@ -56,6 +61,8 @@ class RecordingSession:
         self.settings = settings
         self.performance = RecordingPerformance()
         self.export_spot_coordinates = export_spot_coordinates
+        self.frame_image_policy: FrameImagePolicy = frame_image_policy
+        self.saved_frame_images = 0
         self.started_at = now
         self.started_monotonic = time.monotonic()
         self.records: list[FrameRecord] = []
@@ -77,8 +84,10 @@ class RecordingSession:
         self._closed = False
         self.record_video = record_video
         self.video_path: Path | None = None
-        self._video_writer: cv2.VideoWriter | None = None
+        self._video_encoder_factory = video_encoder_factory
+        self._video_writer: Any = None
         self._video_frame_size: tuple[int, int] | None = None
+        self.encode_info: Any = None
 
     @property
     def elapsed_seconds(self) -> float:
@@ -104,8 +113,10 @@ class RecordingSession:
         if self.records and elapsed < self.records[-1].elapsed_seconds:
             raise ValueError("帧时间不能早于上一帧。")
         frame_index = len(self.records) + 1
+        save_image = (self.frame_image_policy == "all") or (spot_count > 0)
         relative_image_path = Path("frames") / f"frame_{frame_index:06d}.jpg"
         image_path = self.output_directory / relative_image_path
+        bgr_frame: np.ndarray | None = None
         with self.performance.measure('prepare'):
             frame_array = np.asarray(frame, dtype=np.uint8)
             if frame_array.ndim != 3 or frame_array.shape[2] != 3:
@@ -120,13 +131,20 @@ class RecordingSession:
                 raise ValueError("设备流编号必须在 1 到 0xffffffffffffffff 之间。")
             if device_frame_seq is not None and not 1 <= device_frame_seq <= 0xFFFFFFFF:
                 raise ValueError("设备帧编号必须在 1 到 0xffffffff 之间。")
-            # OpenCV writes BGR images; the detector/UI frame is RGB.
-            bgr_frame = cv2.cvtColor(frame_array, cv2.COLOR_RGB2BGR)
-        with self.performance.measure('jpeg_write'):
-            if not cv2.imwrite(str(image_path), bgr_frame):
-                raise OSError(f"无法保存检测帧：{image_path}")
+            if save_image:
+                # OpenCV writes BGR images; the detector/UI frame is RGB.
+                bgr_frame = cv2.cvtColor(frame_array, cv2.COLOR_RGB2BGR)
+        if save_image:
+            assert bgr_frame is not None
+            with self.performance.measure('jpeg_write'):
+                if not cv2.imwrite(str(image_path), bgr_frame):
+                    raise OSError(f"无法保存检测帧：{image_path}")
+            self.saved_frame_images += 1
+            record_image_path = relative_image_path.as_posix()
+        else:
+            record_image_path = ""
         if self.record_video:
-            self._write_video_frame(bgr_frame)
+            self._write_video_frame(frame_array, bgr_frame=bgr_frame)
 
         normalized_coordinates = (
             self._normalize_spot_coordinates(spot_coordinates)
@@ -138,7 +156,7 @@ class RecordingSession:
             timestamp=datetime.now().astimezone().isoformat(timespec="milliseconds"),
             elapsed_seconds=elapsed,
             spot_count=spot_count,
-            image_path=relative_image_path.as_posix(),
+            image_path=record_image_path,
             spot_coordinates=normalized_coordinates,
             device_stream_id=device_stream_id,
             device_frame_seq=device_frame_seq,
@@ -172,46 +190,63 @@ class RecordingSession:
         return record
 
     @recording_stage('video_write')
-    def _write_video_frame(self, bgr_frame: np.ndarray) -> None:
-        height, width = bgr_frame.shape[:2]
+    def _write_video_frame(
+        self,
+        rgb_frame: np.ndarray,
+        *,
+        bgr_frame: np.ndarray | None = None,
+    ) -> None:
+        height, width = rgb_frame.shape[:2]
         if self._video_writer is None:
             self._open_video_writer(width, height)
         elif self._video_frame_size != (width, height):
             # VideoWriter requires a fixed frame size; resize to keep the stream valid.
-            bgr_frame = cv2.resize(bgr_frame, self._video_frame_size)
+            rgb_frame = cv2.resize(rgb_frame, self._video_frame_size)
+            bgr_frame = None
         assert self._video_writer is not None
-        self._video_writer.write(bgr_frame)
+        if getattr(self._video_writer, "accepts_rgb", False):
+            self._video_writer.write(rgb_frame)
+        else:
+            if bgr_frame is None:
+                bgr_frame = cv2.cvtColor(rgb_frame, cv2.COLOR_RGB2BGR)
+            self._video_writer.write(bgr_frame)
+
+    def prepare_video_writer(self, width: int, height: int) -> None:
+        """Pre-open the video encoder before frame capture starts."""
+        if self._closed or not self.record_video or self._video_writer is not None:
+            return
+        if width <= 0 or height <= 0:
+            return
+        self._open_video_writer(width, height)
+        if not self.records:
+            self.started_monotonic = time.monotonic()
 
     @recording_stage('video_open')
     def _open_video_writer(self, width: int, height: int) -> None:
         fps = self.source_fps if self.source_fps > 0 else 30.0
-        last_error: str | None = None
-        for codec, suffix in VIDEO_CODEC_CANDIDATES:
-            path = self.output_directory / f"{VIDEO_FILENAME_STEM}{suffix}"
-            writer = cv2.VideoWriter(
-                str(path),
-                cv2.VideoWriter_fourcc(*codec),
-                fps,
-                (width, height),
-            )
-            if writer.isOpened():
-                self._video_writer = writer
-                self._video_frame_size = (width, height)
-                self.video_path = path
-                return
-            writer.release()
-            if path.exists():
-                path.unlink()
-            last_error = f"编码器 {codec} 不可用"
-        raise OSError(f"无法创建录像文件：{last_error}")
+        factory = self._video_encoder_factory or open_video_writer
+        writer = factory(self.output_directory, width, height, fps)
+        self._video_writer = writer
+        self._video_frame_size = (width, height)
+        self.video_path = writer.path
+        self.encode_info = getattr(writer, "encode_info", None)
 
     @recording_stage('video_finalize')
-    def _release_video_writer(self) -> None:
-        if self._video_writer is not None:
+    def _release_video_writer(self, *, finalize_faststart: bool = True) -> None:
+        writer = self._video_writer
+        self._video_writer = None
+        if writer is not None:
             # Releasing finalizes the container so the file is truncated to the
             # frames written so far and is playable.
-            self._video_writer.release()
-            self._video_writer = None
+            if hasattr(writer, "close"):
+                writer.close(finalize_faststart=finalize_faststart)
+            else:
+                writer.release()
+
+    def _close_csv_file(self) -> None:
+        if not self._file.closed:
+            self._file.flush()
+            self._file.close()
 
     @staticmethod
     def _normalize_spot_coordinates(
@@ -251,9 +286,14 @@ class RecordingSession:
         if self.records and duration < self.records[-1].elapsed_seconds:
             raise ValueError("记录时长不能小于最后一帧的时间。")
         ended_at = datetime.now().astimezone()
-        self._file.flush()
-        self._file.close()
-        self._release_video_writer()
+        self._close_csv_file()
+        if status == "failed":
+            try:
+                self._release_video_writer(finalize_faststart=False)
+            except (OSError, RuntimeError, cv2.error):
+                pass
+        else:
+            self._release_video_writer(finalize_faststart=True)
         self._closed = True
 
         metrics = calculate_metrics(
@@ -270,6 +310,8 @@ class RecordingSession:
             "calculation_duration_seconds": round(metrics.duration_seconds, 6),
             "source_fps": round(self.source_fps, 6),
             "total_frames": len(self.records),
+            "frame_image_policy": self.frame_image_policy,
+            "saved_frame_images": self.saved_frame_images,
             "device": device,
             "resolution": list(resolution) if resolution else None,
             "detection": self.settings.to_dict(),
@@ -290,6 +332,12 @@ class RecordingSession:
                 "marker": "lower_left_16x10_crc16_v1",
             },
         }
+        if self.encode_info is not None:
+            payload["encoding"] = (
+                self.encode_info.to_dict()
+                if hasattr(self.encode_info, "to_dict")
+                else self.encode_info
+            )
         if source_metadata is not None:
             payload["source"] = source_metadata
             payload["status"] = status
@@ -308,7 +356,11 @@ class RecordingSession:
 
     def abort(self) -> None:
         if not self._closed:
-            self._file.flush()
-            self._file.close()
-            self._release_video_writer()
-            self._closed = True
+            try:
+                self._close_csv_file()
+            finally:
+                try:
+                    self._release_video_writer(finalize_faststart=False)
+                except (OSError, RuntimeError, cv2.error):
+                    pass
+                self._closed = True

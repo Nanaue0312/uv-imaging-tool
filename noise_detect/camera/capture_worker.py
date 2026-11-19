@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 import json
 import math
 import os
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
 from urllib.parse import urlparse
 
 import cv2  # type: ignore[import-not-found]
+import numpy as np  # type: ignore[import-not-found]
 from PySide6.QtCore import QThread, Signal  # type: ignore[import-not-found]
 
 from noise_detect.camera.frames import FramePacket
@@ -123,6 +125,27 @@ class VideoSource:
         return "未知视频源"
 
 
+def _decode_fourcc(raw_value: object) -> str:
+    try:
+        numeric = float(raw_value)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(numeric) or numeric <= 0:
+        return ""
+    code = int(round(numeric))
+    chars = bytes(
+        (
+            code & 0xFF,
+            (code >> 8) & 0xFF,
+            (code >> 16) & 0xFF,
+            (code >> 24) & 0xFF,
+        )
+    )
+    if all(32 <= b <= 126 for b in chars):
+        return chars.decode("ascii").strip()
+    return ""
+
+
 class CaptureWorker(QThread):
     camera_opened = Signal(int, int, float)
     decode_info_ready = Signal(object)
@@ -137,6 +160,8 @@ class CaptureWorker(QThread):
         settings: DetectionSettings,
         *, preview_only: bool = False,
         usb_resolution: tuple[int, int] | None = None,
+        usb_fourcc: str | None = None,
+        usb_fps: float | None = None,
     ) -> None:
         """Initialize the capture thread for a USB camera or RTSP stream.
 
@@ -154,9 +179,25 @@ class CaptureWorker(QThread):
             or any(type(value) is not int or value <= 0 for value in usb_resolution)
         ):
             raise ValueError('USB 分辨率必须包含两个正整数。')
+        if usb_fourcc is not None and (
+            not isinstance(usb_fourcc, str)
+            or len(usb_fourcc) != 4
+            or not usb_fourcc.isascii()
+        ):
+            raise ValueError('USB FourCC 必须是 4 个 ASCII 字符。')
+        if usb_fps is not None and (
+            isinstance(usb_fps, bool)
+            or not isinstance(usb_fps, (int, float))
+            or not math.isfinite(usb_fps)
+            or usb_fps <= 0
+        ):
+            raise ValueError('USB 帧率必须是正有限数字。')
         self.source = source
         self.preview_only = preview_only
         self.usb_resolution = usb_resolution
+        self.usb_fourcc = usb_fourcc
+        self.usb_fps = float(usb_fps) if usb_fps is not None else None
+        self.actual_fourcc: str = ""
         self._latest_lock = threading.Lock()
         self._latest: FramePacket | None = None
         self._recorder_lock = threading.Lock()
@@ -244,9 +285,22 @@ class CaptureWorker(QThread):
                 if requested_size is not None:
                     capture.set(cv2.CAP_PROP_FRAME_WIDTH, requested_size[0])
                     capture.set(cv2.CAP_PROP_FRAME_HEIGHT, requested_size[1])
+                if self.usb_fourcc is not None:
+                    fourcc_prop = getattr(cv2, "CAP_PROP_FOURCC", None)
+                    if isinstance(fourcc_prop, int):
+                        capture.set(fourcc_prop, cv2.VideoWriter_fourcc(*self.usb_fourcc))
+                if self.usb_fps is not None:
+                    capture.set(cv2.CAP_PROP_FPS, self.usb_fps)
             width = round(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
             height = round(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
             source_fps = resolve_capture_fps(capture)
+            if self.source.kind == 'usb':
+                fourcc_prop = getattr(cv2, "CAP_PROP_FOURCC", None)
+                if isinstance(fourcc_prop, int):
+                    try:
+                        self.actual_fourcc = _decode_fourcc(capture.get(fourcc_prop))
+                    except (TypeError, ValueError, cv2.error):
+                        self.actual_fourcc = ""
             self.camera_opened.emit(width, height, source_fps)
             decode_info = getattr(capture, 'decode_info', None)
             self.decode_info_ready.emit(decode_info if isinstance(decode_info, DecodeInfo) else DecodeInfo())
@@ -254,56 +308,137 @@ class CaptureWorker(QThread):
                 self._initialize_usb_pu_controls()
                 self._read_usb_pu_controls(capture)
 
+            process_cond = threading.Condition()
+            pending_frames: deque[tuple[int, float, float, np.ndarray]] = deque()
+            capture_done = False
+            process_error: str | None = None
+            error_reported = False
+            max_pending = 16
+
+            def _process_loop() -> None:
+                nonlocal process_error
+                while True:
+                    with process_cond:
+                        while not pending_frames and not capture_done:
+                            process_cond.wait(timeout=0.05)
+                        if not pending_frames and capture_done:
+                            return
+                        seq, captured_sec, frame_fps, raw_frame = pending_frames.popleft()
+
+                    with self._settings_lock:
+                        settings = self._settings
+                    try:
+                        if self.preview_only:
+                            result = None
+                            plain = SpotDetector.color_frame(raw_frame)
+                        else:
+                            result = self._detector.detect(raw_frame, settings)
+                            plain = result.plain_frame
+                    except (ValueError, cv2.error):
+                        with process_cond:
+                            process_error = "处理视频画面失败；请检查输入格式。"
+                            pending_frames.clear()
+                            self._stop_event.set()
+                            process_cond.notify_all()
+                        return
+
+                    plain.setflags(write=False)
+                    packet = FramePacket(seq, captured_sec, plain, frame_fps, result)
+                    with self._recorder_lock:
+                        if self._frame_capture is not None:
+                            self._frame_capture.submit(packet)
+                        if self._recorder is not None:
+                            self._recorder.submit(packet, annotated=self._record_annotations)
+                    with self._latest_lock:
+                        self._latest = packet
+
+            process_thread = threading.Thread(
+                target=_process_loop,
+                name="capture-detect-worker",
+                daemon=True,
+            )
+            process_thread.start()
+
+            def _stop_and_drain_processor() -> None:
+                nonlocal capture_done
+                with process_cond:
+                    capture_done = True
+                    process_cond.notify_all()
+                process_thread.join()
+
             last_frame_at: float | None = None
             sequence = 0
             failed_reads = 0
-            while not self._stop_event.is_set():
-                if self.source.kind == "usb":
-                    self._apply_pending_usb_pu_controls(capture)
-                    if self._take_usb_pu_refresh_request():
-                        self._read_usb_pu_controls(capture)
+            overflow_error: str | None = None
+            try:
+                while not self._stop_event.is_set():
+                    if self.source.kind == "usb":
+                        self._apply_pending_usb_pu_controls(capture)
+                        if self._take_usb_pu_refresh_request():
+                            self._read_usb_pu_controls(capture)
 
-                ok, frame = capture.read()
-                captured_at = time.monotonic_ns()
-                if not ok or frame is None:
-                    failed_reads += 1
-                    if failed_reads >= 10:
-                        self._report_error(self._read_error_message())
+                    ok, frame = capture.read()
+                    captured_at = time.monotonic_ns()
+                    if not ok or frame is None:
+                        failed_reads += 1
+                        if failed_reads >= 10:
+                            _stop_and_drain_processor()
+                            self._report_error(self._read_error_message())
+                            error_reported = True
+                            break
+                        self._stop_event.wait(0.02)
+                        continue
+
+                    failed_reads = 0
+                    if sys.getrefcount(frame) > 2 or (
+                        not frame.flags.owndata and frame.flags.writeable
+                    ):
+                        frame = frame.copy()
+
+                    now = captured_at / 1_000_000_000
+                    fps = (
+                        0.0
+                        if last_frame_at is None
+                        else 1.0 / max(now - last_frame_at, 1e-9)
+                    )
+                    last_frame_at = now
+                    sequence += 1
+
+                    with self._recorder_lock:
+                        strict_delivery = (
+                            self._recorder is not None or self._frame_capture is not None
+                        )
+                    overflowed = False
+                    with process_cond:
+                        if process_error is not None:
+                            break
+                        if not strict_delivery:
+                            pending_frames.clear()
+                            pending_frames.append((sequence, now, fps, frame))
+                            process_cond.notify()
+                        elif len(pending_frames) >= max_pending:
+                            overflow_error = (
+                                "采集检测队列已满，已停止接受新帧并保留已接受的记录；本次记录不完整。"
+                            )
+                            overflowed = True
+                        else:
+                            pending_frames.append((sequence, now, fps, frame))
+                            process_cond.notify()
+                    if overflowed:
                         break
-                    self._stop_event.wait(0.02)
-                    continue
-
-                failed_reads = 0
-                with self._settings_lock:
-                    settings = self._settings
-                try:
-                    if self.preview_only:
-                        result = None
-                        plain = SpotDetector.color_frame(frame)
-                    else:
-                        result = self._detector.detect(frame, settings)
-                        plain = result.plain_frame
-                except (ValueError, cv2.error):
-                    self._report_error("处理视频画面失败；请检查输入格式。")
-                    break
-
-                now = captured_at / 1_000_000_000
-                fps = (
-                    0.0
-                    if last_frame_at is None
-                    else 1.0 / max(now - last_frame_at, 1e-9)
-                )
-                last_frame_at = now
-                sequence += 1
-                plain.setflags(write=False)
-                packet = FramePacket(sequence, now, plain, fps, result)
-                with self._recorder_lock:
-                    if self._frame_capture is not None:
-                        self._frame_capture.submit(packet)
-                    if self._recorder is not None:
-                        self._recorder.submit(packet, annotated=self._record_annotations)
-                with self._latest_lock:
-                    self._latest = packet
+            except (OSError, ValueError, RuntimeError, cv2.error):
+                _stop_and_drain_processor()
+                self._report_error('视频源读取失败；已停止采集。')
+                error_reported = True
+                return
+            _stop_and_drain_processor()
+            if not error_reported:
+                if overflow_error is not None:
+                    self._report_error(overflow_error)
+                    error_reported = True
+                elif process_error is not None:
+                    self._report_error(process_error)
+                    error_reported = True
         except (OSError, ValueError, RuntimeError, cv2.error):
             self._report_error('视频源读取失败；已停止采集。')
         finally:

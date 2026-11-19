@@ -1,0 +1,126 @@
+{
+  "platform": "Windows-11-10.0.26200-SP0",
+  "machine": "AMD64",
+  "python": "3.13.9",
+  "opencv": "4.11.0",
+  "opencv_threads": 1,
+  "mode": "record",
+  "record_video": true,
+  "async_recorder": false,
+  "frame_image_policy": "all",
+  "video_encoder": "opencv",
+  "frames": 180,
+  "dimensions": [
+    1920,
+    1080
+  ],
+  "elapsed_seconds": 3.3045343999983743,
+  "throughput_fps": 54.47060862797753,
+  "cpu_percent_one_core": 98.34971002273721,
+  "rss_samples": [
+    {
+      "elapsed_seconds": 0.028165600000647828,
+      "rss_bytes": 80375808
+    },
+    {
+      "elapsed_seconds": 1.0316764000162948,
+      "rss_bytes": 88354816
+    },
+    {
+      "elapsed_seconds": 2.0409690999949817,
+      "rss_bytes": 88440832
+    },
+    {
+      "elapsed_seconds": 3.045294500014279,
+      "rss_bytes": 88477696
+    }
+  ],
+  "stages": {
+    "read": {
+      "samples": 180,
+      "total_seconds": 0.0002289004041813314,
+      "max_seconds": 2.3999891709536314e-06,
+      "mean_ms": 0.0012716689121185078
+    },
+    "detect": {
+      "samples": 180,
+      "total_seconds": 1.6976837002730463,
+      "max_seconds": 0.010438099998282269,
+      "mean_ms": 9.431576112628035
+    },
+    "annotation": {
+      "samples": 180,
+      "total_seconds": 0.0008347998955287039,
+      "max_seconds": 9.199982741847634e-06,
+      "mean_ms": 0.004637777197381688
+    },
+    "jpeg_and_write": {
+      "samples": 180,
+      "total_seconds": 1.5732569999236148,
+      "max_seconds": 0.017694100009975955,
+      "mean_ms": 8.740316666242304
+    }
+  },
+  "recording_performance": {
+    "stages": {
+      "prepare": {
+        "count": 180,
+        "mean_ms": 0.9614233333397553,
+        "max_ms": 1.40310000278987,
+        "total_ms": 173.05620000115596
+      },
+      "jpeg_write": {
+        "count": 180,
+        "mean_ms": 3.266395556177789,
+        "max_ms": 7.844899984775111,
+        "total_ms": 587.951200112002
+      },
+      "video_open": {
+        "count": 1,
+        "mean_ms": 5.562700011068955,
+        "max_ms": 5.562700011068955,
+        "total_ms": 5.562700011068955
+      },
+      "video_write": {
+        "count": 180,
+        "mean_ms": 4.197494999001113,
+        "max_ms": 12.78190000448376,
+        "total_ms": 755.5490998202004
+      },
+      "csv_write": {
+        "count": 180,
+        "mean_ms": 0.028766111386681184,
+        "max_ms": 3.0749999859835953,
+        "total_ms": 5.177900049602613
+      },
+      "append_total": {
+        "count": 180,
+        "mean_ms": 8.726757222191534,
+        "max_ms": 17.677399999229237,
+        "total_ms": 1570.8162999944761
+      },
+      "video_finalize": {
+        "count": 1,
+        "mean_ms": 1.2549000093713403,
+        "max_ms": 1.2549000093713403,
+        "total_ms": 1.2549000093713403
+      }
+    },
+    "active": null,
+    "idle_ms": 157.11049997480586
+  },
+  "encode_info": null,
+  "saved_frame_images": null,
+  "output_bytes": 6522927,
+  "decode_state": "unknown",
+  "limitations": [
+    "Headless: no Qt display/upload timing",
+    "CPU 100% equals one core",
+    "Read includes source pacing; not isolated decode time",
+    "RSS sampling and finalization included in wall time",
+    "No proof of active hardware decode"
+  ],
+  "backend": "synthetic",
+  "source_kind": "synthetic",
+  "reported_source_fps": 30.0
+}

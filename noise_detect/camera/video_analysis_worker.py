@@ -72,6 +72,7 @@ class VideoAnalysisWorker(QThread):
         session = None
         resolution = None
         total_frames = 0
+        frame_count_verified = True
         source_fps = 0.0
         status = "completed"
         last_progress = None
@@ -79,7 +80,10 @@ class VideoAnalysisWorker(QThread):
             self.settings.validate()
             if not self.video_path.is_file():
                 raise ValueError("视频文件不存在，请重新选择。")
-            capture = cv2.VideoCapture(str(self.video_path))
+            capture = cv2.VideoCapture(str(self.video_path), cv2.CAP_FFMPEG)
+            if not capture.isOpened():
+                capture.release()
+                capture = cv2.VideoCapture(str(self.video_path))
             if not capture.isOpened():
                 raise ValueError("无法打开视频文件，请检查文件是否损坏或编码是否受支持。")
             # Never use live-capture FPS probing: it consumes frames and measures
@@ -88,7 +92,10 @@ class VideoAnalysisWorker(QThread):
             if not math.isfinite(source_fps) or source_fps <= 0:
                 raise ValueError("视频未提供有效帧率，无法生成准确的时间记录；请先转码后重试。")
             reported_count = capture.get(cv2.CAP_PROP_FRAME_COUNT)
-            if math.isfinite(reported_count) and reported_count > 0:
+            if not math.isfinite(reported_count) or reported_count < 0:
+                raise ValueError("视频容器元数据异常或文件已截断，请先修复或转码后重试。")
+            frame_count_verified = reported_count > 0
+            if frame_count_verified:
                 total_frames = round(reported_count)
             session = RecordingSession(
                 self.output_root,
@@ -161,6 +168,7 @@ class VideoAnalysisWorker(QThread):
                             "kind": "video_file",
                             "path": str(self.video_path.resolve()),
                             "reported_total_frames": total_frames,
+                            "frame_count_verified": frame_count_verified,
                             "time_basis": "frame_index / source_fps (first frame at 0)",
                             "error": self.error,
                         },
