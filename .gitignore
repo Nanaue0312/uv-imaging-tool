@@ -45,8 +45,3 @@ Thumbs.db
 
 # Logs and local reports
 *.log
-
-# Fetched third-party FFmpeg binaries (staged via tools/fetch_lgpl_ffmpeg.py)
-tools/ffmpeg/win32/
-tools/ffmpeg/linux/
-tools/ffmpeg/darwin/
