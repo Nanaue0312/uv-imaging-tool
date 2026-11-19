@@ -1,260 +1,256 @@
-# UV Image工具集
+# UV Image 工具集
 
-桌面应用通过三个互斥 Tab 提供噪声监测、1080p 人工缺陷标记和双 USB DAC 人工亮度标定。前两个功能支持 USB / RTSP；DAC 标定只支持具备对应控制接口的 USB 设备。噪声监测检测并框选每帧中的白色光斑，记录光斑数量和时长；停止记录后显示交互式折线图，输出 CSV 和会话参数。
+面向紫外（UV）成像相机与采集卡的跨平台桌面工具集（Windows / macOS / Linux），通过三个互斥功能页（Tab）提供**实时噪声光斑监测**、**1080p 画面缺陷人工标记**和**双 USB 相机 DAC 亮度曲线标定**。
 
-## 记录吞吐与队列满诊断
+---
 
-噪声监测默认保存**检测到光斑的帧图片（`spot_count > 0`）**、逐帧 CSV 与同步录像 `recording.mp4`；0 光斑帧不再写入散落 `.jpg`，可在停止后的结果折线图双击直接从录像按需抽帧查看。当前后台记录队列默认容量为 16 帧（约 30 FPS 时可吸收约 0.53 秒写入停顿）；如果持续吞吐不足或短时停顿超出缓冲，明确停止接受新帧并保留此前接受的数据，不静默丢帧或改用无界缓存。取消队列并同步写入会降低实际读取帧率，不能据此承诺满帧率长期记录。
+## 目录
 
-新记录的 `session.json` 包含 `frame_image_policy`、`saved_frame_images`、`encoding`（录像编码器与像素范围状态）及 `performance.stages`，记录图像准备、JPEG、录像、CSV 和整体写入的平均/最大耗时；队列满时，`source.overflow` 还记录采样时写入线程的活动阶段、已耗时、队列占用和帧序号。诊断只保存聚合统计，不保留逐帧耗时列表；墙钟耗时包含系统调度和写入缓存，不代表硬盘物理落盘时间。采集线程与光斑检测线程已通过有界队列解耦，并结合帧标记 ROI 矢量化解码、零光斑帧跳过 JPEG 以及硬件 H.264 异步编码管道降低了主采集与写盘负担；若发生持续磁盘物理带宽不足，仍会按有界策略停止并保留已完成数据。
+1. [核心功能总览](#1-核心功能总览)
+2. [快速开始（运行、测试与打包）](#2-快速开始运行测试与打包)
+3. [功能模块详解](#3-功能模块详解)
+   - [3.1 噪声监测与视频文件分析](#31-噪声监测与视频文件分析)
+   - [3.2 1080p 画面缺陷标记](#32-1080p-画面缺陷标记)
+   - [3.3 双相机 DAC 曲线标定](#33-双相机-dac-曲线标定)
+4. [硬件加速编解码与性能架构](#4-硬件加速编解码与性能架构)
+   - [4.1 实时录像 FFmpeg 硬件编码](#41-实时录像-ffmpeg-硬件编码)
+   - [4.2 RTSP 硬件解码（macOS VideoToolbox）](#42-rtsp-硬件解码macos-videotoolbox)
+   - [4.3 采集-检测-记录流水线与队列过载保护](#43-采集-检测-记录流水线与队列过载保护)
+   - [4.4 命令行基准测试 (`noise_detect.benchmark`)](#44-命令行基准测试-noise_detectbenchmark)
+5. [USB 相机 PU 硬件参数控制](#5-usb-相机-pu-硬件参数控制)
 
-## USB 相机分辨率（仅噪声监测）
+---
 
-1. 在“噪声监测”页，通过顶部“视频源连接”选择 USB 设备及“USB 分辨率（监测）”，然后点击“打开设备”。分辨率列表只包含该设备声明支持的尺寸，默认“设备默认”（不主动指定尺寸）；不提供推测的常用尺寸或自定义宽高。
-2. 分辨率仅在打开设备前可选。连接、预览、关闭设备及记录、后台保存、视频分析期间均禁用；需要修改时先点击“关闭设备”，等待关闭完成后重新选择并打开，不提供预览中应用或自动重连。
-3. 状态显示实际收到的画面尺寸。驱动可能忽略尺寸请求；若未采用所选尺寸会明确提示，程序不会缩放画面冒充设置成功。选择只在当前窗口内按设备保留，不调整帧率或像素格式。
+## 1. 核心功能总览
 
-分辨率列表来自缓存的 Qt 相机格式元数据，通过设备唯一标识关联，不按名称或枚举顺序猜测。Windows 兼容 DirectShow 与 Qt 为同一设备返回不同捕获/视频相机接口类别的情况，仍要求设备实例路径及流后缀一致。无法唯一匹配或设备没有报告格式时，禁用尺寸选择并说明原因，仍可使用设备默认设置打开；插拔相机后请点击“刷新设备”。设备声明的尺寸不等于当前 OpenCV 后端一定能够成功协商，真实相机切换仍需实机验证。RTSP、画面缺陷标记和 DAC 双相机标定不受此设置影响。
+| 功能页（Tab） | 支持视频源 | 核心用途 | 主要输出产物 |
+| :--- | :--- | :--- | :--- |
+| **噪声监测** | USB 相机 / RTSP 流 / 本地视频文件 (`MP4`/`AVI`/`MOV`/`MKV`) | 实时检测并框选画面白色光斑，统计活跃率、分位数、尖峰率与每秒/每分钟光斑数，停止后展示交互式折线图与逐帧回放 | `spot_counts_fps_<N>.csv`、`recording.mp4`、`frames/frame_*.jpg`（默认仅存有光斑帧）、`session.json` |
+| **画面缺陷标记** | USB 相机 / RTSP 流（要求实际尺寸 **1920×1080**） | 抓取 1080p 单帧或连续无损 BMP 帧集，使用画笔/画线/点选标记亮点 `1` 与暗点 `0`，支持多参考图共享标记与撤销重做 | 标记工程 (`project.json` + `frame-<sha256>.png`)、相机端坏点表 (`.cal`)、连续抓帧帧集 (`capture.json` + `*.bmp`) |
+| **DAC 曲线标定** | 双 USB 相机（需固件支持 `dac-mode-v1` XU 接口） | 目标相机临时切入线性模式 `y=x`，与参考相机在 17 个固定参考点人工对齐平均灰度，生成 4096 点单调 LUT | 标定工程 (`project.json`)、LUT 压缩包 (`curve.bin` + `curve.csv` + `curve.json`) |
 
-## 画面缺陷标记
+> **全局交互约束**：记录、连续抓帧或视频分析进行中必须先停止并等待后台排空完成后，才能切换功能页或退出应用；未保存的缺陷标记或 DAC 标定工程在切换、重新采集、加载和退出前均会弹窗提示。
 
-1. 切换到“画面缺陷标记”Tab，选择 USB 或 RTSP，打开视频源。
-2. 实际帧尺寸为 **1920×1080、8-bit RGB** 时可以抓帧。USB 会请求 1080p，但以设备实际返回尺寸为准；软件不会放大 720p 来生成校正坐标。
-3. 点击“抓取 1080p 单帧”，或设置采集时长（默认 10 秒，范围 1–600 秒）后点击“连续抓帧”，选择保存位置。连续抓帧会创建独立的 `capture-*` 子目录，按实际采集到的帧逐张保存，无抽帧，不受界面约 30 Hz 刷新限制。此模式不执行光斑检测。
-4. 连续采集结束、后台保存完成后自动关闭视频源，选择参考图片下拉列表，或点击“上一张 / 下一张”浏览。所有图片共用一套缺陷标记及撤销历史，切换参考图不会清空标记。选择亮点 `1` 或暗点 `0`，使用“涂抹”和画笔半径（0–30 个原图像素，0 表示单像素）拖动标记；一笔可整体撤销。也支持点选、画线、精确删除、重做、标记显隐。滚轮缩放、中键平移，高倍缩放显示像素网格；Shift+点击只删除该像素，不删除邻近点。
-5. 保存工程后可继续编辑；导出 `.cal` 交给相机端。导出文件不等于保存工程。
+---
 
-连续抓帧以**无损 BMP** 保存原始 RGB 图像，`capture.json` 记录图片列表、采集序号、相对时间和不完整原因。“打开帧集”可以重新浏览这些图片；不会一次性将全部图片加载到内存。1080p 30 FPS 约需 178 MiB/秒，10 秒约 1.74 GiB；请使用空间充足、写入速度足够的磁盘。采集线程向后台写入线程提交每个实际收到的帧，队列最多缓存 16 帧；写入跟不上、视频源中断、尺寸改变或提前停止时会明确标记不完整，并保留已保存的图片。帧图片写临时文件后重命名，使用操作系统写入缓存，**不逐张强制 `fsync` 刷盘**；突然断电时最近的图片可能丢失或损坏。工程文件和最终采集清单仍使用同步写入，清单同步不代表所有图片都已抗断电落盘。采集状态显示接收/保存数量、排队帧数、采集 FPS、平均编码及写入耗时，并将这些指标写入 `capture.json` 的 `stats`；其中写入耗时包含系统缓存，不等于硬盘物理落盘耗时。不会补帧，也不能保证相机驱动或网络在到达应用前没有丢帧。采集/排空队列期间需等待保存完成后才能切换 Tab 或退出。
+## 2. 快速开始（运行、测试与打包）
 
-**帧集与标记工程分开保存**：保存工程包含当前选中的参考图和整套共享标记，不会复制整个帧集。加载工程恢复该参考图及标记；如需再次浏览整批图片并沿用已有标记，可先导出 `.cal`，打开帧集后导入该表。打开新的帧集会提示处理当前未保存工程。
+### 2.1 环境准备与运行
 
-工程目录包含 `project.json` 和无标记的 `frame-<sha256>.png`。图像使用内容寻址文件名，最后原子更新清单，避免保存中断破坏原工程。工程记录源类型、可用 USB 标识或脱敏 RTSP 主机标签与快照时间，不保存完整 RTSP URL。旧图像文件可能保留，不会自动删除用户文件。
+项目固定使用 **Python 3.13**（OpenCV 与 PySide6 在三端与该版本兼容稳定），并通过 **Git LFS** 管理 `tools/ffmpeg/<win32|linux|darwin>/` 下的三端官方预编译 FFmpeg 二进制。
 
-校正表格式与 `yuv_bad_pixel_check` 兼容：
-
-```text
-BAD_PIXELS_V1 1920 1080 2
-100 200 1
-500 300 0
-```
-
-坐标为 1080p 输出画面的左上角起始、0-based 像素坐标，不保证等同于 Sensor RAW 坐标。只导出一份 1080p 表；其他输出分辨率如何应用，由相机端负责。画线会展开为像素列表，每个坐标只保留一种类型。
-
-导入时支持显式替换/合并；完全重复记录须确认去重，类型冲突、错误尺寸、数量不符和越界记录均拒绝，不会部分导入。相机端零点表语义未知，因此允许保存空工程，但禁止导出零点 `.cal`。
-
-记录或视频分析进行中必须先结束任务才能切换 Tab。未保存工程在切换、重新采集、加载和退出前会提示。
-
-## 双相机 DAC 曲线标定
-
-第三个 Tab 提供双相机人工标定，不提供旧17节点曲线读写、自动匹配或LUT上传。**两台相机均需支持新的 `dac-mode-v1` XU 模式接口；上位机已接入，固件尚待配套修改，三平台实机验收未完成。** 当前候选 selector 为 `0x0D`，需固件核对无冲突后确认。对接约定见 [固件对接说明](docs/dac-calibration-mode-firmware.md)。
-
-1. 程序启动时获取设备列表；切换到“DAC 曲线标定”只使用缓存，不自动刷新或重置选择。接入/移除设备后，点击顶部“刷新设备”更新当前功能的列表。顶部选目标 USB 设备，本页选另一台参考设备。点击“检测 DAC 控制接口”（只读），再点击顶部“打开设备”打开两路预览。
-2. 画面与控制接口必须通过系统设备标识唯一关联，不按名称猜测。设备下拉框显示短标识，悬停可查看完整标识。无法唯一关联时拒绝打开，不自动选择其他摄像头。
-3. 无需删除 `/userdata/dac_curve.bin` 或重启。固定两台曝光/增益并对准稳定场景，确认无其他程序控制相机后，点击“开始 / 继续人工标定”。程序备份两台输入与模式，仅将目标切入临时线性模式 `y=x` 并读回确认；参考保持正常映射。若检测到残留线性模式，须先点击“恢复正常模式”并确认（保留当前输入，亮度可能改变）。原曲线文件不变，GUI 不读取正常模式的活动 LUT。
-4. 选择固定参考点 `0,256,...,3840,4095`，修改目标 `y` 后点击“应用目标输入”。等待稳定期（默认500ms）和两路新画面，点击“记录 / 覆盖此点”。未应用的数字、超过2秒的画面、输入读回不一致或模式变化不能记录。显示整幅平均灰度与目标减参考的亮度差，不是硬件同步采样或多轮统计。
-5. 活动标定锁定 Tab、设备选择和通用 USB 参数。完成或取消时分别恢复两台原输入与模式并读回确认；初始化部分失败也尝试恢复，恢复步骤独立执行，异常明确报错。断线/预览过期停止标定，不自动重连续标。关闭时先确认取消，等待恢复完成后再次关闭。
-6. 随时保存未完成工程；加载工程后，只有身份严格匹配且重新确认条件才能续标。**缺少唯一序列号的设备仅有本连接身份，重新检测/断开后旧工程只能查看或导出有效结果，不能续标**；两路身份重复也不能开始。工程保存失败不覆盖旧文件。
-7. 17点齐全且单调不减后，点击“完成并恢复”，再“导出 LUT ZIP”。允许平台区与非零端点，不自动修正下降点。图中虚线仅是 `y=x` 参考，不代表读回的设备活动映射。
-
-ZIP 包含 `curve.bin`（4096个uint16小端值，8192字节）、`curve.csv` 和 `curve.json`，保留人工点、设备身份、原输入、模式会话证据、恢复结果及CRC32。工程保存格式为 version 2，兼容读取 version 1；旧工程续标仍须重新验证模式接口。插值使用整数四舍五入，不宣称4096点全部实测，也不宣称文件已部署。手工部署到相机后的效果需要另外验证。
-
-### 平台与运行约束
-
-- macOS：PyUSB/libusb只做枚举与描述符读取，控制走原生IOUSBLib helper，不抢占预览接口。首次使用需要 Xcode Command Line Tools（`clang`），helper编译到用户缓存目录，无需sudo。
-- Windows：KS/VideoProcAmp控制，已在Windows 11 x64上通过自动化测试、原生ABI校验、只读枚举和Release/Debug打包程序的DAC文件IPC测试；该测试机未连接DAC相机，实际标定仍待验证。Linux：V4L2/UVC控制，用户须有对应设备权限，原生运行与实机验证待完成。Windows证据见 `.scratch/dac-calibration/windows-checkpoint.md`。
-- 控制操作在后台串行执行，原生操作隔离在有超时的子进程；窗口版打包通过临时JSON文件通信，不依赖Windows窗口程序不存在的标准输入输出。
-- 双路预览使用Qt Multimedia，各自只有一个最新帧槽；切换功能前关闭预览，不与噪声监测重复打开同一设备。预览的活动硬解状态未验证，不受RTSP解码环境变量控制。
-- 强制终止进程、断电或系统故障不能保证恢复设备输入与模式。v1 无租约 / 心跳；强制退出但 USB 仍连接时可能遗留线性模式，重新连接后应查询并明确恢复正常模式。工程会保留未知恢复状态，不伪报成功。
-
-原标定进度与验收边界见 `.scratch/dac-calibration/`；模式接口方案见 `.scratch/dac-calibration-mode/spec.md`，固件实施约定见 `docs/dac-calibration-mode-firmware.md`。旧版本的打包 / 枚举测试不代表新模式接口已完成实机联调。来源与分发注意事项见 `docs/third-party/dac-native.md`。
-
-## 性能与解码状态
-
-- 实时采集只执行一次；采集读帧与光斑检测在工作线程内双线程流水解耦，检测结果携带采集序号，预览与记录共享结果。
-- 预览使用一个最新结果槽，约 30 Hz 刷新；不会因此减少检测或记录帧。视频文件分析也使用有界最新预览。
-- 仅光斑数 `> 0` 的帧保存独立 JPEG，且与录像编码由后台记录线程（队列容量 16 帧）执行。过载时停止接受新帧，排空已接受帧，并把会话标记为 `failed`，不静默丢弃统计。
-- 停止记录异步排空队列，完成后显示结果。记录期间固定是否保存标记框；开始前设置。
-- 未需要的标记图按需生成，不为每帧同时创建两个显示对象。
-
-**同步录像编码策略（FFmpeg 硬件编码优先，按平台实测探测降级）**：实时录像默认优先通过独立的 `ffmpeg` 子进程进行异步硬件 H.264 编码（Windows：`h264_nvenc → h264_qsv → h264_amf → h264_mf`；macOS：`h264_videotoolbox`；Linux：`h264_vaapi → h264_nvenc → h264_v4l2m2m`），回退顺序为软件编码（`libx264 → libopenh264 → mpeg4`）与 OpenCV `VideoWriter`。启动前必须通过 1 帧纯内存实测探针方会报告硬件编码状态，状态栏与 `session.json` 如实展示；输出锁定 Full Range（`pc`）与无 B 帧短 GOP（`-bf 0`）抗断电碎片化 MP4（正常停止且体积不超 256 MiB 时自动快速 remux 为 `faststart`）。
-
-- 可设置 `NOISE_DETECT_VIDEO_ENCODER` 为 `auto`（默认）、`nvenc`、`qsv`、`amf`、`mf`、`videotoolbox`、`vaapi`、`software` 或 `opencv`。
-- 直接支持官网下载的三端预编译 `ffmpeg` 可执行文件（Windows `BtbN/gyan.dev`、Linux `BtbN`、macOS `martin-riedl.de` Apple Silicon arm64 或系统 `PATH`），也可通过 `NOISE_DETECT_FFMPEG_PATH` 指定路径。
-- 打包通过 `NoiseDetectTool.spec` / `NoiseDetectTool_Debug.spec` 生成 `onedir` 目录分发（含 `tools/ffmpeg/` 与 `licenses/`），可通过 `python tools/fetch_lgpl_ffmpeg.py` 直接拉取并校验官网预编译的完整版（GPL）`ffmpeg` 构建。
-
-**默认自动选择，硬解优先，无需设置环境变量。** macOS RTSP 会尝试独立进程的 PyAV H.264 VideoToolbox 硬解，启动失败则回退 PyAV 软件解码，再失败则回退 OpenCV；其他平台保持 OpenCV。USB 采集不受此策略影响。活动解码证据未知时如实显示“未知”。调试时可设置 `NOISE_DETECT_RTSP_DECODER` 为 `auto`（默认）、`videotoolbox`、`software` 或 `opencv`，覆盖自动策略。硬解仅在禁用隐式软件回退且成功产出首帧后显示已启用，启动失败会显式回退软件解码，再失败则回退 OpenCV。运行中解码失败会停止记录并标记不完整，不静默跳帧或自动重连。
-
-独立进程避免 PyAV/OpenCV 各自 FFmpeg 的 Objective-C 类冲突；URL 经 stdin 传递，不放入子进程命令行。实际 H.264 RTSP 已通过短测，但计入进程间像素传输后的 CPU 收益较小；自动策略是用户选择的硬件优先策略，不是实时性能竞速，不保证最低总 CPU。持续验收见 `.scratch/camera-toolkit/issues/06-hardware-backend.md`。分发注意事项见 `docs/third-party/README.md`。
-
-应用启动时默认限制 OpenCV 为一个工作线程：本机 1080p USB 五分钟对比中，线程调整配合新版链路显著降低 CPU，吞吐接近原版。可设置 `NOISE_DETECT_OPENCV_THREADS` 为正整数覆盖。该结果不是所有设备/分辨率的保证，也不表示已实现满 30 FPS。
-
-### 性能诊断
-
-不接触相机的合成测试：
-
-```bash
-uv run python -m noise_detect.benchmark --synthetic --frames 300 --report /tmp/monitor.json
-```
-
-明确选择设备后进行真实输入测试：
-
-```bash
-uv run python -m noise_detect.benchmark --usb 0 --frames 9000 --mode monitor --report /tmp/usb-monitor.json
-# 在本地安全设置 CAMERA_RTSP_URL；不要将含凭证的 URL 放在命令行参数中。
-uv run python -m noise_detect.benchmark --rtsp-env CAMERA_RTSP_URL --frames 9000 --mode monitor --report /tmp/rtsp-monitor.json
-```
-
-`--mode preview` 只读取并转换颜色，`monitor` 加入检测，`record --output <目录>` 另加入带框 JPEG 与 CSV 写入。报告包含阶段耗时、处理吞吐、进程 CPU（100% 为一个核）与 RSS 采样。它是无界面诊断，不测量 Qt 显示开销，不证明活动硬解，也不能用合成结果替代真实设备收益。
-
-## 功能
-
-- 扫描并打开 UVC USB 相机、USB 视频采集卡，或拉取 RTSP 网络相机画面
-- 实时显示带光斑方框的灰度画面
-- 可配置亮度阈值、面积范围、模糊和形态学核大小
-- 可选将每帧检测到的光斑中心坐标输出到 CSV，便于分析光斑运动规律
-- 显示当前光斑数量、处理帧率和记录时长
-- 逐帧写入 CSV，并保存带检测框的当前帧图片
-- 开始记录时同步录制视频 `recording.mp4`，停止记录时自动截断并封装为可播放文件
-- 停止后弹出交互式折线图，可调整每屏帧数、按分段直接跳转、缩放和平移
-- 鼠标悬停到数据点时显示该帧序号、光斑数和经过时间；双击数据点自动显示对应图片
-- 显示活跃率、非零帧中位数、非零帧 P95、尖峰率（默认阈值 ≥5）
-- 记录相机源帧率，并显示累计光斑数、平均每秒光斑数和平均每分钟光斑数
-- 每秒指标按 FPS 帧切分后统计各秒段光斑总数并取算术平均；每分钟按 FPS × 60 帧切分并取平均
-- 最后不足一秒或一分钟的帧组直接使用该组实际光斑总数参与平均，不按完整时段折算
-- 生成可重新加载的 `session.json` 会话参数
-- 可通过主界面的“加载记录”选择 `session.json` 或 `spot_counts.csv`，恢复交互式折线图
-- 可通过“选择视频并分析”直接导入 MP4、AVI、MOV、MKV 等视频文件，后台逐帧统计光斑并直接输出检测记录；支持停止分析并保留已完成帧
-- 视频分析不按播放速度等待，记录时间使用 `frame_index / 视频源 FPS`，因此结果时间轴与原视频一致
-- 不显示二值图像，不实时绘制曲线
-
-## 运行
-
-项目固定使用 Python 3.13（OpenCV 在 Windows 上与该版本兼容稳定）。首次运行或
-切换过 Python 版本后，请重建虚拟环境：
+首次克隆或切换过 Python 版本后，请按如下步骤初始化环境：
 
 ```powershell
-Remove-Item -Recurse -Force .venv
+# 1. 确保已拉取 Git LFS 二进制文件（含三端 FFmpeg）
+git lfs pull
+
+# 2. 重建并同步 Python 3.13 虚拟环境（Windows PowerShell 示例）
+Remove-Item -Recurse -Force .venv -ErrorAction SilentlyContinue
 uv python install 3.13
 uv sync
+
+# 3. 启动桌面应用
 uv run python main.py
 ```
 
-后续直接运行：
+日常直接启动：
 
-```powershell
+```bash
 uv run python main.py
 ```
 
-开发测试：
+### 2.2 运行自动化测试
 
 ```bash
 uv run pytest
 ```
 
-## USB 相机 PU 参数控制
+### 2.3 三端打包（PyInstaller `onedir`）
 
-- **打开与重新打开设备不自动写入 PU 参数**：只查询支持项和当前值，不自动应用配置中保存的亮度、饱和度等数值。需要修改时，在相机打开后手动调整或勾选“应用”；关闭设备会取消尚未执行的延迟写入。此规则不影响打开前选择的 USB 分辨率，也不改变 DAC 标定的独立流程。
-- **Windows / Linux**：保持使用 OpenCV 的设备后端，不需要安装 `uvc-util`。
-- **macOS**：视频仍由 OpenCV / AVFoundation 采集；亮度、对比度、饱和度、色调、锐度、Gamma、增益、背光补偿和白平衡色温通过外部 `uvc-util` 控制。只提供设备实际报告的控制项，界面使用设备范围和步长，写入后回读验证。
-- **RTSP / 视频文件**：不调用 UVC 控制。
-
-### macOS 内置 uvc-util
-
-项目在 `tools/macos/uvc-util` 附带工具，直接运行 `uv run python main.py` 即可，无需额外安装或设置 PATH。工具按应用目录定位，与启动时的工作目录无关。两个 PyInstaller spec 在 macOS 打包时也会带上工具和许可证；Windows/Linux 不会携带或使用它。
-
-**当前附带文件的兼容性：arm64，二进制声明最低 macOS 27.0。** 它复制自本机已编译文件，不适用于 Intel Mac 或更早的 macOS。发布到不同机器前，需要使用兼容目标系统和架构的构建替换此文件，并验证实际运行。保留可执行权限，第三方许可证位于 `tools/macos/uvc-util.LICENSE`。
-
-查找顺序为：`NOISE_DETECT_UVC_UTIL` 显式指定 → 应用内 `tools/macos/uvc-util` → `PATH` 中的 `uvc-util`。如果之前设置的环境变量已失效，执行 `unset NOISE_DETECT_UVC_UTIL` 后重新启动应用；显式指定错误时不会偷偷改用其他文件。
-
-### 手动编译或替换工具
-
-`uvc-util` 不是 pip 依赖。缺失或控制失败会在 PU 面板中提示，不会因此关闭视频源。需要重新编译时，可以使用下面已核对 CLI 格式的上游版本；首次编译需安装 Xcode Command Line Tools（`xcode-select --install`）。编译产物的架构及最低系统版本取决于编译选项和工具链。
+项目采用 `onedir` 目录分发模式（禁用 UPX），打包时会自动将当前平台的 `tools/ffmpeg/<platform>/` 打入发行包 `tools/ffmpeg/`，并将 `docs/third-party/` 打入 `licenses/`（macOS 还会额外打入 `tools/macos/uvc-util`）：
 
 ```bash
-# 在项目目录之外下载、编译；无需 sudo。
-mkdir -p "$HOME/.local/src" "$HOME/.local/bin"
-git clone https://github.com/jtfrey/uvc-util.git "$HOME/.local/src/uvc-util"
-git -C "$HOME/.local/src/uvc-util" checkout 8110da7025c95eea3096a7181af9a46c0cc7ac37
-(
-  cd "$HOME/.local/src/uvc-util/src"
-  clang -o "$HOME/.local/bin/uvc-util" -framework IOKit -framework Foundation \
-    uvc-util.m UVCController.m UVCType.m UVCValue.m
-)
-export NOISE_DETECT_UVC_UTIL="$HOME/.local/bin/uvc-util"
-"$NOISE_DETECT_UVC_UTIL" --list-devices
+# 构建正式窗口版（输出至 dist/NoiseDetectTool/）
+uv run pyinstaller --noconfirm NoiseDetectTool.spec
 
-# 回到本应用项目目录运行
-uv run python main.py
+# 构建带控制台的调试版（输出至 dist/NoiseDetectTool_Debug/）
+uv run pyinstaller --noconfirm NoiseDetectTool_Debug.spec
 ```
 
-也可以将编译产物复制到本项目的 `tools/macos/uvc-util` 替换内置版本，保留执行权限；使用内置版本时不依赖 Finder/IDE 是否继承终端环境。Windows/Linux 会忽略这些 UVC 环境变量。
-
-### 设备匹配与限制
-
-macOS 设备扫描会保留 `system_profiler` 返回的 `spcamera_unique-id`，并随当前视频源传入 UVC 控制层。对于已识别的 USB 摄像头十六进制标识，按 `LocationID（32 位）+ VID（16 位）+ PID（16 位）` 解析，与 `uvc-util --list-devices` 三项联合匹配。例如 `0x113000022070016` 对应 LocationID `0x01130000`、VID `0x2207`、PID `0x0016`；视频名称 `UV CAM-EC50C064` 与 USB 名称 `UVC` 不同也能匹配，同型号设备则通过位置区分。
-
-后续命令使用 USB **LocationID**，不会把 OpenCV 的设备索引直接传给 `uvc-util`。标识存在但格式未知、设备已断开或匹配不唯一时拒绝自动控制，不退回名称猜测（例如 iPhone 连续互通相机的 UUID 不是 USB 标识）。只有系统未提供标识时，才尝试唯一同名匹配。此解析针对已识别的 USB 标识格式，不假定所有 macOS 摄像头都采用相同格式。
-
-一般不再需要手动指定 LocationID；如果之前设置过，可以执行 `unset NOISE_DETECT_UVC_LOCATION_ID` 后重启应用。换 USB 插口后点击“刷新设备”重新扫描，再打开设备即可。确实需要手动指定控制对象时，请核对列表后设置：
+如需单独更新或重新校验三端官方预编译 FFmpeg 二进制：
 
 ```bash
-# 示例值，必须替换为你正在采集的那台设备的 LocationID。
-export NOISE_DETECT_UVC_LOCATION_ID=0x00100000
-uv run python main.py
+uv run python tools/fetch_lgpl_ffmpeg.py --platform win32
+uv run python tools/fetch_lgpl_ffmpeg.py --platform linux
+uv run python tools/fetch_lgpl_ffmpeg.py --platform darwin
 ```
 
-该变量是显式覆盖：请确保与界面所选视频源一致；切换视频源、USB 插口或重新连接后应重新核对。如果所选源提供了可识别的 USB 标识，应用还会校验手动目标是否与标识一致，不一致时提示取消旧的环境变量。未找到设备或匹配有歧义时拒绝调参，不会猜测目标。
+---
 
-macOS 参数使用设备的原始整数，不使用 0～1 归一化比例；不支持的参数会禁用，越界、非整数或不符合步长的设置会被拒绝。已有配置包含无效项时，本批次不写入，请调整或“清空应用”后重试。开启自动白平衡的设备可能拒绝或覆盖手动色温，本应用不会自动改变其自动模式。
+## 3. 功能模块详解
 
-硬件未实现对应 UVC 控制时无法调节，也不会用软件滤镜伪装成硬件参数。系统版本、设备驱动及预览期间的 USB 访问兼容性仍需实机验证。可先用 `uvc-util -L <LocationID> -S saturation` 查看能力，用 `-g saturation` 读取当前值；测试写入时记录原值，使用范围内的整数，并在测试后恢复。
+### 3.1 噪声监测与视频文件分析
 
-## 输出
+#### 主要特性
+- **多源采集与灰度优先处理**：支持 UVC USB 相机、USB 视频采集卡、RTSP 网络流与本地视频文件导入。算法优先按单通道灰度帧处理；当驱动返回三通道重复灰度时直接取首通道运算。
+- **可调检测参数**：支持实时配置亮度阈值、光斑面积上下限、高斯模糊核大小和形态学开运算核大小（不显示二值化中间图，不在录制中实时重绘折线图以降低 UI 开销）。
+- **可选光斑中心坐标导出**：开启“检测参数 → 光斑坐标”开关后，CSV 额外输出 `spot_coordinates` JSON 数组（如 `[[22.0,12.0],[73.5,53.5]]`，左上角为原点，`x` 向右、`y` 向下），并持久化到 `session.json`。
+- **交互式结果折线图**：停止记录或加载历史记录后弹出折线图，支持调整每屏帧数、分段跳转、缩放平移、悬停查看帧详情；**双击任意数据点即可预览该帧画面**（有光斑帧直接读取保存的 `.jpg`，0 光斑帧自动从 `recording.mp4` 按帧号实时抽取）。
 
-每次记录会创建独立目录：
+#### 视频源连接与 USB 分辨率选择
+- **USB 视频设备**：
+  1. 在“噪声监测”页顶部选择 USB 设备及“USB 分辨率（监测）”，再点击“打开设备”。
+  2. 分辨率下拉框**仅列出设备声明支持的真实尺寸**（来自缓存的 Qt 相机格式元数据，通过设备唯一标识严格关联，不按名称或顺序猜测），默认“设备默认”。
+  3. 分辨率仅在打开设备前可选；连接中、预览中、记录中或视频分析期间均锁定。
+  4. 状态栏如实展示相机实际返回的画面尺寸；若驱动忽略了所选尺寸会明确提示，**程序绝不通过软件缩放画面来伪装分辨率设置成功**。
+- **RTSP 网络流**：
+  - 输入 `rtsp://` 地址后打开，固定采用低延迟 UDP 采集策略。
+  - **凭证安全保护**：完整 RTSP URL 仅保留在当前进程内存中，**绝不写入配置文件、CSV、命令行参数或 `session.json`**；记录中的设备名称仅保留脱敏后的 `主机:端口`。
+- **本地视频文件分析**：
+  - 点击“选择视频并分析”可导入 `MP4`、`AVI`、`MOV`、`MKV` 等文件，后台按最高吞吐逐帧检测（不按原片播放速度等待），时间戳严格按 `frame_index / 视频源 FPS` 计算，且不会重复生成 `recording.mp4`。
+  - 视频文件必须具备有效的 FPS 元数据；分析中途可点击“停止分析并保存”，已完成帧会完整保留并在 `session.json` 中标记为 `cancelled`。
+
+#### 输出目录结构与数据格式
+每次实时记录或视频分析均在 `output/` 下创建独立时间戳目录：
 
 ```text
 output/YYYYMMDD_HHMMSS_microseconds/
 ├── frames/
-│   ├── frame_000001.jpg   # 仅包含 spot_count > 0 的帧（默认策略 spots_only）
+│   ├── frame_000001.jpg      # 默认仅保存检测到光斑（spot_count > 0）的帧图片
 │   └── ...
-├── spot_counts_fps_30.csv
-├── recording.mp4
-└── session.json
+├── spot_counts_fps_30.csv    # 文件名携带四舍五入后的源帧率整数
+├── recording.mp4             # 实时记录同步录制的视频（视频文件分析不生成）
+└── session.json              # 会话元数据、检测参数、编码状态与性能统计
 ```
 
-`recording.mp4` 是实时记录期间同步录制的视频，内容与保存的帧图片一致（随“显示标记框”开关决定是否带检测框），帧率使用相机源帧率，默认优先由随包 FFmpeg 硬件 H.264 编码并采用短 GOP 抗断电封装；若不可用则逐级回退至软件编码（`libx264` 等）或 OpenCV `recording.mp4`/`recording.avi`（MJPG）。在结果折线图双击 0 光斑帧时会自动从 `recording.mp4` 按帧号抽取画面预览。视频文件分析不会重复生成视频。
+- **帧率测定与恢复**：CSV 文件名携带四舍五入后的整数源帧率（如 `30.00003 FPS` 保存为 `spot_counts_fps_30.csv`）。若驱动未报告 FPS，程序在打开视频源时通过连续采样帧间隔测算；开始记录前仍不可用时采用界面最近 30 帧间隔中位数。通过“加载记录”打开历史 `session.json` 或 `spot_counts_fps_*.csv` 时，严格从 CSV 文件名恢复帧率。
+- **统计指标口径**：
+  - 展示指标包括：活跃率、非零帧中位数、非零帧 P95、尖峰率（默认阈值 `≥ 5`）、累计光斑数、平均每秒光斑数、平均每分钟光斑数。
+  - 每秒/每分钟指标分别按 `FPS` 帧与 `FPS × 60` 帧切分时间段，统计各段光斑总数后取算术平均；**末尾不足 1 秒或 1 分钟的帧组直接使用该组实际光斑总数参与平均，不按完整时段放大折算**。
 
-CSV 文件名包含相机源帧率四舍五入后的整数，例如相机报告
-`30.00003 FPS` 时保存为 `spot_counts_fps_30.csv`。如果 USB/视频后端未提供
-有效帧率，软件会在打开视频源时通过连续采样帧的到达间隔估算帧率；开始记录前
-仍不可用时，会使用界面最近 30 帧处理间隔的中位数。软件加载 CSV 时严格从
-文件名读取帧率，不使用写死的默认值。
+---
 
-默认 CSV 字段为：`frame_index,timestamp,elapsed_seconds,spot_count,image_path`。
-在主界面的“检测参数 → 光斑坐标”开关打开后，会额外增加
-`spot_coordinates` 字段。该字段是 JSON 数组，按检测顺序保存每帧光斑的像素中心坐标，
-例如 `[[22.0,12.0],[73.5,53.5]]`；没有检测到光斑时为 `[]`。坐标原点在画面左上角，
-`x` 向右、`y` 向下。开关状态会随参数保存，并记录在 `session.json` 中。
+### 3.2 1080p 画面缺陷标记
 
-`image_path` 是相对于本次记录目录的图片路径，例如
-`frames/frame_000001.jpg`。图片包含算法绘制的光斑方框和编号，可以用来逐帧核对统计结果。
+1. **打开 1080p 视频源**：切换到“画面缺陷标记”Tab，打开 USB 或 RTSP 视频源。USB 默认请求 `1920×1080`，但仅在实际返回帧为 **1920×1080、8-bit RGB** 时允许抓帧（绝不放大 720p 伪造校正坐标）。
+2. **单帧或连续无损抓帧**：
+   - 点击“抓取 1080p 单帧”，或设置采集时长（默认 10 秒，范围 1–600 秒）后点击“连续抓帧”。
+   - 连续抓帧在独立 `capture-*` 子目录下以**无损 BMP** 逐帧保存实际采集到的所有原始 RGB 画面（不受界面 30 Hz 预览刷新率限制，不执行光斑检测），并在 `capture.json` 中记录帧列表、序号、相对时间及 `stats` 吞吐指标。
+   - **磁盘带宽提示**：1080p @ 30 FPS 无损 BMP 约需 `178 MiB/s`（10 秒约 `1.74 GiB`），请确保磁盘空间与写入带宽充足。采集线程向后台写盘线程通过容量为 16 帧的有界队列提交，写盘采用临时文件原子重命名（利用系统页缓存，不逐张强制 `fsync`）。若磁盘持续跟不上、信号中断或提前停止，会明确标记不完整并保留已落盘图片。
+3. **多参考图共享标记与编辑**：
+   - 采集结束后自动关闭视频源（也可通过“打开帧集”按需浏览历史抓帧目录，不会一次性将全部 BMP 读入内存）。
+   - 同一帧集的所有参考图**共用同一套缺陷标记与撤销/重做历史**，切换参考图不会清空标记。
+   - 支持标记**亮点 `1`** 或**暗点 `0`**：提供“涂抹”（画笔半径 `0–30` 像素，`0` 为单像素，一笔可整体撤销）、点选、画线（自动展开为像素列表）、精确删除（`Shift + 点击`仅删除单个像素）、滚轮高倍缩放（自动显示像素网格）与中键平移。
+4. **工程保存与 `.cal` 坏点校正表导入/导出**：
+   - **标记工程与帧集解耦**：保存工程仅保存当前选中参考图（内容寻址 `frame-<sha256>.png`）和整套共享标记到 `project.json`（原子更新），不复制整个 BMP 帧集。
+   - **`.cal` 校正表格式**（兼容相机端 `yuv_bad_pixel_check`，左上角起始 0-based 1080p 坐标）：
+     ```text
+     BAD_PIXELS_V1 1920 1080 2
+     100 200 1
+     500 300 0
+     ```
+   - 导入 `.cal` 支持替换或合并；类型冲突、尺寸不符、数量不符或越界记录均严格拒绝。允许保存空工程，但禁止导出 0 个坏点的空 `.cal` 文件。
 
-`session.json` 会保存检测参数、文件位置以及统计指标。要恢复记录，点击软件主界面的
-“加载记录”，选择本次目录中的 `session.json` 或 `spot_counts_fps_*.csv`，软件会从 CSV 文件名恢复帧率，重新计算指标并显示同样的交互式折线图。
+---
 
-## 视频源说明
+### 3.3 双相机 DAC 曲线标定
 
-除实时 USB/RTSP 采集外，主界面的“视频文件分析”会在输出目录创建同样的独立记录目录。视频文件记录的 `session.json` 会额外保存 `source.kind=video_file`、源文件名、报告总帧数和时间基准。视频必须能提供有效源帧率；若文件的 FPS 元数据缺失，请先使用 FFmpeg 等工具补齐或转码。
+> **状态说明**：本功能面向支持 `dac-mode-v1` XU 模式接口（当前候选 selector `0x0D`）的双 USB 相机，提供 17 节点人工对齐标定与 4096 点 LUT 导出（不提供旧版 17 节点曲线直接读写、自动匹配或直接上传相机）。固件对接规范详见 [docs/dac-calibration-mode-firmware.md](docs/dac-calibration-mode-firmware.md)。
 
-视频分析过程中可以点击“停止分析并保存”，程序会完成当前已读取帧的 CSV 与图片导出，并标记会话状态为 `cancelled`。解码失败时已完成的记录同样会保留，错误信息会显示在提示框中。
+#### 标定流程
+1. **设备选择与唯一关联**：顶部选择目标 USB 相机，本页选择参考 USB 相机（设备列表缓存自启动或手动点击“刷新设备”）。画面与底层控制接口必须通过系统级设备唯一标识严格匹配，无法唯一关联或两路身份重复时拒绝打开。
+2. **接口检测与开启预览**：点击“检测 DAC 控制接口”（只读），通过后点击顶部“打开设备”启动双路 Qt Multimedia 预览。
+3. **切入临时线性模式**：固定两台相机曝光/增益并对准稳定均匀场景，点击“开始 / 继续人工标定”。程序自动备份两台相机的原始输入与模式，仅将**目标相机切入临时线性模式 `y=x`** 并读回确认（无需删除相机内 `/userdata/dac_curve.bin` 或重启），参考相机保持正常映射。若检测到上次异常退出残留的线性模式，须先点击“恢复正常模式”并确认。
+4. **17 点人工对齐采样**：依次选择固定参考点 `0, 256, ..., 3840, 4095`，调整目标 `y` 后点击“应用目标输入”；等待稳定期（默认 500 ms）及两路新画面到达后，参考整幅平均灰度差点击“记录 / 覆盖此点”（未应用的值、超过 2 秒的陈旧画面、读回不一致或模式变化均禁止记录）。
+5. **完成恢复与导出 LUT ZIP**：17 个节点全部记录且满足**单调不减**（允许平台区与非零端点）后，点击“完成并恢复”（自动恢复两台相机原输入与模式并读回校验），随后点击“导出 LUT ZIP”。
 
+#### 导出产物与跨平台约束
+- **LUT ZIP 内容**：包含 `curve.bin`（4096 个 `uint16` 小端值，共 8192 字节，整数四舍五入线性插值）、`curve.csv` 与 `curve.json`（完整记录人工采样点、设备身份、原输入、模式会话证据、恢复结果及 CRC32）。
+- **断点续标约束**：随时可保存未完成工程（version 2 格式，兼容读取 version 1）。仅当设备具备唯一硬件序列号且身份严格匹配时才允许跨插拔续标；无唯一序列号的设备断开重连后，旧工程仅支持查看或导出已有结果。
+- **各平台原生控制后端**：
+  - **Windows**：基于 KS / `VideoProcAmp` 原生控制，隔离在带超时的独立子进程中并通过临时 JSON 文件 IPC 通信（兼容无标准输入输出的窗口版 `.exe`）。
+  - **macOS**：PyUSB / `libusb` 仅负责枚举与描述符读取，控制指令走原生 `IOUSBLib` helper（首次运行需 Xcode Command Line Tools 的 `clang` 自动编译至用户缓存目录，无需 `sudo`，不抢占预览接口）。
+  - **Linux**：基于 V4L2 / UVC 控制（需当前用户具备对应 `/dev/video*` 设备读写权限）。
+  - 来源与许可证说明详见 [docs/third-party/dac-native.md](docs/third-party/dac-native.md)。
 
-可在主界面的“来源”中选择 USB 视频设备或 RTSP 流：
+---
 
-- **USB 视频设备**：扫描系统中的 UVC 相机和 USB 视频采集卡。macOS 下会显示系统报告的设备名称，例如 `AFN_Cap video（设备 0）`，选择后即可打开；采集卡需要先接入有效的视频信号。
-- **RTSP 流**：输入以 `rtsp://` 开头的地址后打开。地址仅在本次运行期间保留，不会写入应用配置、CSV 或 `session.json`；记录的设备名称只会保存不含认证信息的主机与端口。
+## 4. 硬件加速编解码与性能架构
 
-RTSP 使用固定的低延时采集策略；该策略不在界面中展示或配置。网络流首次连接失败或播放中断时会停止采集；若正在记录，已采集帧和 CSV 会保留并自动打开结果窗口。
+### 4.1 实时录像 FFmpeg 硬件编码
 
-算法优先按单通道灰度帧处理；部分驱动即使连接灰度传感器也会返回三个重复通道，程序会取第一个通道作为灰度数据。
+实时监测录制 `recording.mp4` 时，默认由 `noise_detect/recording/video_encoder.py` 启动独立 `ffmpeg` 子进程执行异步硬件 H.264 编码：
+
+| 平台 | 随包二进制路径（Git LFS 管理） | 硬件编码探测优先级 | 软件与兜底回退链 |
+| :--- | :--- | :--- | :--- |
+| **Windows** | `tools/ffmpeg/win32/ffmpeg.exe` | `h264_nvenc → h264_qsv → h264_amf → h264_mf` | `libx264 → libopenh264 → mpeg4 → OpenCV` |
+| **macOS** | `tools/ffmpeg/darwin/ffmpeg` | `h264_videotoolbox` | `libx264 → libopenh264 → mpeg4 → OpenCV` |
+| **Linux** | `tools/ffmpeg/linux/ffmpeg` | `h264_vaapi → h264_nvenc → h264_v4l2m2m` | `libx264 → libopenh264 → mpeg4 → OpenCV` |
+
+- **真实验证门禁**：启动前必须通过 **1 帧纯内存实测探针**（并在录制启动前预先热身打开编码器，避免首帧阻塞实时采集队列），通过后才在底部状态栏与 `session.json` 的 `encoding` 字段中报告“硬件编码”。
+- **灰度保真与抗断电封装**：
+  - 统一锁定 **Full Range (`0–255`)** 色彩空间（`-vf scale=in_range=full:out_range=full,format=nv12 -color_range pc` + `-bsf:v h264_metadata=video_full_range_flag=1`），防止硬件编码器默认按 Limited Range (`16–235`) 压缩导致暗部微弱紫外光斑丢失或帧序号水印（`frame_marker`）损坏。
+  - 采用无 B 帧短 GOP（`-bf 0 -g <FPS>`）与 **Fragmented MP4 (`frag_keyframe+empty_moov+default_base_moof`)** 实时刷盘；即使录制中途意外断电或进程被强杀，已落盘片段依然可读可分析。正常停止且文件不超过 `256 MiB` 时，自动快速 remux 为 `+faststart` 标准 MP4。
+- **相关环境变量**：
+  - `NOISE_DETECT_VIDEO_ENCODER`：覆盖编码器策略，可选 `auto`（默认）、`nvenc`、`qsv`、`amf`、`mf`、`videotoolbox`、`vaapi`、`software`、`opencv`。
+  - `NOISE_DETECT_FFMPEG_PATH`：显式指定自定义 `ffmpeg` 可执行文件路径。
+
+### 4.2 RTSP 硬件解码（macOS VideoToolbox）
+
+- **macOS 自动硬解优先**：macOS 拉取 H.264 RTSP 流时，默认在独立子进程中优先启用 PyAV `h264_videotoolbox` 硬件解码（隔离进程可避免 PyAV 与 OpenCV 各自内置 FFmpeg 的 Objective-C 运行时冲突，RTSP URL 经 `stdin` 传入而不暴露在进程命令行中）。
+- **显式分级回退**：仅在禁用隐式软解回退且成功产出首帧后才报告“硬件解码”；启动失败则依次回退至 PyAV 软件解码、OpenCV `CAP_FFMPEG`。Windows / Linux 默认保持 OpenCV 解码。
+- **调试环境变量**：可设置 `NOISE_DETECT_RTSP_DECODER` 为 `auto`（默认）、`videotoolbox`、`software` 或 `opencv`。
+
+### 4.3 采集-检测-记录流水线与队列过载保护
+
+- **采集与检测双线程解耦**：`CaptureWorker` 内部将相机 `capture.read()` 读帧线程与 `SpotDetector.detect()` 检测线程通过有界队列解耦（预览模式保持单槽最新帧零积压，录制模式缓冲上限 16 帧），预览 UI 以约 30 Hz 刷新最新帧槽，绝不拖慢后台满帧率检测与记录。
+- **仅存有光斑帧 JPEG（`spots_only`）**：默认仅当该帧检测到光斑（`spot_count > 0`）时才编码并保存 `frames/frame_*.jpg`；0 光斑帧跳过 JPEG 编码与磁盘 I/O，直接由硬件编码写入 `recording.mp4`。
+- **后台记录有界队列（容量 16 帧）与诊断**：后台写盘线程若遇到持续磁盘带宽不足导致 16 帧队列满，会明确停止接受新帧、排空已接收数据并将 `session.json` 标记为 `failed`（同时在 `source.overflow` 与 `performance.stages` 中记录各阶段平均/最大耗时与阻塞点），绝不静默丢帧或无限占用内存。
+- **OpenCV 线程数控制**：启动时默认限制 OpenCV 为 `1` 个工作线程以显著降低 1080p 监测时的多核争用 CPU 占用；可通过 `NOISE_DETECT_OPENCV_THREADS=<正整数>` 覆盖。
+
+### 4.4 命令行基准测试 (`noise_detect.benchmark`)
+
+可在无 GUI 环境下运行合成基准或真实相机基准，量化各阶段耗时、FPS、CPU 占用（100% 为单核）与内存 RSS：
+
+```bash
+# 1. 不接触相机的 1080p 合成基准测试（含硬件编码录像与后台异步记录）
+uv run python -m noise_detect.benchmark --synthetic --frames 300 --mode record --record-video --async-recorder --output /tmp/bench-record --report /tmp/bench.json
+
+# 2. 真实 USB 相机监测基准测试
+uv run python -m noise_detect.benchmark --usb 0 --frames 9000 --mode monitor --report /tmp/usb-monitor.json
+
+# 3. 真实 RTSP 流监测基准测试（从环境变量读取地址，避免命令行泄露凭证）
+uv run python -m noise_detect.benchmark --rtsp-env CAMERA_RTSP_URL --frames 9000 --mode monitor --report /tmp/rtsp-monitor.json
+```
+
+---
+
+## 5. USB 相机 PU 硬件参数控制
+
+- **只读打开原则**：打开或重新打开 USB 相机时，**仅查询设备支持的控制项范围与当前硬件值，绝不自动写入配置文件中保存的亮度、对比度等历史数值**。需修改时可在打开设备后手动调节或勾选“应用”；关闭设备会自动取消尚未触发的延迟写入。
+- **各平台实现方式**：
+  - **Windows / Linux**：直接通过系统 DirectShow / V4L2 与 OpenCV 后端读取控制项范围并读写参数，无需 `uvc-util`。
+  - **macOS**：视频流由 OpenCV / AVFoundation 采集；亮度、对比度、饱和度、色调、锐度、Gamma、增益、背光补偿和白平衡色温通过内置的 `tools/macos/uvc-util` 按硬件原始整数范围读写并回读校验（开启自动白平衡的相机可能拒绝手动色温写入，程序不会强行改写其自动模式，也不会用软件滤镜伪装硬件调节）。
+
+### 5.1 macOS 内置 `uvc-util` 与设备 LocationID 匹配
+
+- **查找优先级**：`NOISE_DETECT_UVC_UTIL` 环境变量显式路径 → 应用内置 `tools/macos/uvc-util` → 系统 `PATH`。
+- **设备三元组精确匹配**：macOS 扫描相机时解析 `system_profiler` 的 `spcamera_unique-id`（按 `32 位 LocationID + 16 位 VID + 16 位 PID` 拆解），与 `uvc-util --list-devices` 联合匹配，后续控制直接指定 USB `LocationID`，绝不把 OpenCV 顺序索引盲传给 `uvc-util`。如遇特殊设备需人工指定目标 LocationID，可核对后设置：
+  ```bash
+  export NOISE_DETECT_UVC_LOCATION_ID=0x00100000
+  uv run python main.py
+  ```
+- **手动编译或替换 `uvc-util`**：当前仓库内置的 `tools/macos/uvc-util` 为 `arm64` 构建（最低系统声明 macOS 27.0，许可证位于 `tools/macos/uvc-util.LICENSE`）。如需在 Intel Mac 或旧版 macOS 上重新编译替换：
+  ```bash
+  mkdir -p "$HOME/.local/src" "$HOME/.local/bin"
+  git clone https://github.com/jtfrey/uvc-util.git "$HOME/.local/src/uvc-util"
+  git -C "$HOME/.local/src/uvc-util" checkout 8110da7025c95eea3096a7181af9a46c0cc7ac37
+  (
+    cd "$HOME/.local/src/uvc-util/src"
+    clang -o "$HOME/.local/bin/uvc-util" -framework IOKit -framework Foundation \
+      uvc-util.m UVCController.m UVCType.m UVCValue.m
+  )
+  cp "$HOME/.local/bin/uvc-util" tools/macos/uvc-util
+  chmod +x tools/macos/uvc-util
+  ```
