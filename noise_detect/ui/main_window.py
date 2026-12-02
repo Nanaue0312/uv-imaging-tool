@@ -451,23 +451,38 @@ class MainWindow(QMainWindow):
             "仅适用于 USB 视频设备（RTSP 与离线视频不适用）。打开设备时仅读取支持项与当前硬件值，"
             "不会自动写入已保存数值；仅勾选“应用”且手动修改后方会写入设备。"
         )
-        usb_pu_form = QFormLayout(self.usb_pu_controls_group)
-        for key, label, tip in USB_PU_CONTROL_UI_SPECS:
+        usb_pu_layout = QVBoxLayout(self.usb_pu_controls_group)
+        usb_pu_grid = QGridLayout()
+        usb_pu_grid.setContentsMargins(0, 0, 0, 0)
+        usb_pu_grid.setHorizontalSpacing(10)
+        usb_pu_grid.setVerticalSpacing(6)
+        usb_pu_grid.setColumnStretch(0, 0)
+        usb_pu_grid.setColumnStretch(1, 0)
+        usb_pu_grid.setColumnStretch(2, 1)
+        for row_idx, (key, label, tip) in enumerate(USB_PU_CONTROL_UI_SPECS):
+            name_label = QLabel(f"{label}：")
+            name_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             apply_check = QCheckBox("应用")
+            apply_check.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            apply_check.setMinimumWidth(max(apply_check.sizeHint().width() + 6, 54))
             apply_check.setToolTip(f"勾选后允许将右侧“{label}”数值写入 USB 相机")
             value_spin = self._make_control_spin(0, 0, 1, 0)
+            value_spin.setMinimumWidth(96)
             value_spin.setToolTip(tip)
-            row = QHBoxLayout()
-            row.setContentsMargins(0, 0, 0, 0)
-            row.setSpacing(6)
-            row.addWidget(apply_check)
-            row.addWidget(value_spin, 1)
-            usb_pu_form.addRow(f"{label}：", row)
+            usb_pu_grid.addWidget(name_label, row_idx, 0)
+            usb_pu_grid.addWidget(
+                apply_check,
+                row_idx,
+                1,
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            )
+            usb_pu_grid.addWidget(value_spin, row_idx, 2)
             self.usb_pu_control_checks[key] = apply_check
             self.usb_pu_control_spins[key] = value_spin
+        usb_pu_layout.addLayout(usb_pu_grid)
         usb_pu_buttons = QHBoxLayout()
-        usb_pu_buttons.setContentsMargins(0, 2, 0, 0)
-        usb_pu_buttons.setSpacing(6)
+        usb_pu_buttons.setContentsMargins(0, 4, 0, 0)
+        usb_pu_buttons.setSpacing(8)
         self.refresh_usb_pu_button = QPushButton("读取当前值")
         self.refresh_usb_pu_button.setToolTip("从已打开的 USB 相机重新读取各 PU 控制项的当前硬件值")
         self.clear_usb_pu_button = QPushButton("清空应用项")
@@ -475,11 +490,11 @@ class MainWindow(QMainWindow):
         self.clear_usb_pu_button.setToolTip("取消全部“应用”勾选并清除待执行的写入请求，不更改相机当前值")
         usb_pu_buttons.addWidget(self.refresh_usb_pu_button, 1)
         usb_pu_buttons.addWidget(self.clear_usb_pu_button, 1)
-        usb_pu_form.addRow(usb_pu_buttons)
+        usb_pu_layout.addLayout(usb_pu_buttons)
         self.usb_pu_status_label = QLabel()
         set_label_role(self.usb_pu_status_label, "muted")
         self.usb_pu_status_label.setWordWrap(True)
-        usb_pu_form.addRow(self.usb_pu_status_label)
+        usb_pu_layout.addWidget(self.usb_pu_status_label)
 
         self.tabs = QTabWidget()
         self.tabs.addTab(monitor, "噪声监测")
@@ -517,8 +532,8 @@ class MainWindow(QMainWindow):
         usb_scroll.setStyleSheet("QScrollArea { background-color: #f1f5f9; border: none; }")
         usb_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         usb_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        usb_scroll.setMinimumWidth(305)
-        usb_scroll.setMaximumWidth(315)
+        usb_scroll.setMinimumWidth(310)
+        usb_scroll.setMaximumWidth(325)
         shared.addWidget(usb_scroll)
         root.addLayout(shared, 1)
 
@@ -537,10 +552,6 @@ class MainWindow(QMainWindow):
         for group in (device_group, task_group, status_group, settings_group,
                       self.usb_pu_controls_group):
             configure_group_box(group)
-        usb_pu_form.setFormAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        usb_pu_form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        usb_pu_form.setVerticalSpacing(4)
-        usb_pu_form.setHorizontalSpacing(8)
         self.usb_pu_controls_group.adjustSize()
 
         self.setCentralWidget(central)
