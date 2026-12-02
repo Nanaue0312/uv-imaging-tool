@@ -221,7 +221,7 @@ class MainWindow(QMainWindow):
         self.close_button.setToolTip("断开当前视频源并释放硬件或网络资源")
         self.output_button = QPushButton("选择输出目录")
         self.output_button.setToolTip(
-            "选择监测记录与离线视频分析结果的保存根目录（每次任务将新建独立时间子目录）"
+            "选择监测记录与离线视频分析结果的保存根目录（每次任务将新建以设备名称与时间命名的独立子目录）"
         )
         self.output_path_label = QLabel()
         set_label_role(self.output_path_label, "pathBadge")
@@ -1311,12 +1311,14 @@ class MainWindow(QMainWindow):
                         sorted_samples[middle - 1] + sorted_samples[middle]
                     ) / 2
                 self.source_fps = source_fps
+            device_label = self.active_source.label if self.active_source else '相机'
             session = RecordingSession(
                 self.config.output_directory,
                 settings,
                 source_fps=source_fps,
                 export_spot_coordinates=self.export_spot_coordinates_check.isChecked(),
                 record_video=True,
+                device_name=device_label,
             )
             if self.resolution is not None:
                 try:
@@ -1330,7 +1332,7 @@ class MainWindow(QMainWindow):
         self.session = session
         self._recording_stopping = False
         self.recorder = BackgroundRecorder(
-            session, device=self.active_source.label if self.active_source else '相机',
+            session, device=device_label,
             resolution=self.resolution,
         )
         self.recorder.finished.connect(self._recording_finished)

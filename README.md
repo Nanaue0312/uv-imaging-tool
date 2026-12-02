@@ -112,10 +112,10 @@ uv run python tools/fetch_lgpl_ffmpeg.py --platform darwin
   - 视频文件必须具备有效的 FPS 元数据；分析中途可点击“停止分析并保存”，已完成帧会完整保留并在 `session.json` 中标记为 `cancelled`。
 
 #### 输出目录结构与数据格式
-每次实时记录或视频分析均在 `output/` 下创建独立时间戳目录：
+每次实时记录或视频分析均在 `output/` 下创建以设备名称与时间戳命名的独立子目录：
 
 ```text
-output/YYYYMMDD_HHMMSS_microseconds/
+output/<设备名称>_YYYYMMDD_HHMMSS_microseconds/
 ├── frames/
 │   ├── frame_000001.jpg      # 默认仅保存检测到光斑（spot_count > 0）的帧图片
 │   └── ...

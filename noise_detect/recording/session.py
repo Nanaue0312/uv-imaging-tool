@@ -19,6 +19,7 @@ from noise_detect.models import (
 )
 from noise_detect.recording.file_naming import (  # type: ignore[import-not-found]
     build_csv_filename,
+    build_session_directory_name,
 )
 from noise_detect.recording.performance import RecordingPerformance, recording_stage
 from noise_detect.recording.metrics import (  # type: ignore[import-not-found]
@@ -45,6 +46,7 @@ class RecordingSession:
         record_video: bool = False,
         frame_image_policy: FrameImagePolicy = "spots_only",
         video_encoder_factory: Callable[..., Any] | None = None,
+        device_name: str | None = None,
     ) -> None:
         settings.validate()
         if frame_image_policy not in ("spots_only", "all"):
@@ -52,7 +54,9 @@ class RecordingSession:
         now = datetime.now()
         self.source_fps = max(0.0, source_fps)
         csv_filename = build_csv_filename(self.source_fps)
-        self.output_directory = output_root / now.strftime("%Y%m%d_%H%M%S_%f")
+        self.output_directory = output_root / build_session_directory_name(
+            now, device_name=device_name
+        )
         self.output_directory.mkdir(parents=True, exist_ok=False)
         self.csv_path = self.output_directory / csv_filename
         self.frames_directory = self.output_directory / "frames"

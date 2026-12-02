@@ -1,12 +1,19 @@
 import csv
 import json
+import re
 from pathlib import Path
+from unittest.mock import patch
 
 import cv2  # type: ignore[import-not-found]
 import numpy as np  # type: ignore[import-not-found]
+from PySide6.QtWidgets import QApplication
 
+from noise_detect.camera.capture_worker import VideoSource
+from noise_detect.config import AppConfig
 from noise_detect.models import DetectionSettings
+from noise_detect.recording.result_loader import load_recording
 from noise_detect.recording.session import RecordingSession
+from noise_detect.ui.main_window import MainWindow
 
 
 def test_recording_exports_csv_chart_and_metadata(tmp_path: Path) -> None:
@@ -112,3 +119,86 @@ def test_recording_all_policy_saves_zero_spot_jpegs(tmp_path: Path) -> None:
     metadata = json.loads(summary.session_path.read_text(encoding="utf-8"))
     assert metadata["frame_image_policy"] == "all"
     assert metadata["saved_frame_images"] == 1
+
+
+def test_recording_session_names_directory_with_device_name_and_time(
+    tmp_path: Path,
+) -> None:
+    session = RecordingSession(
+        tmp_path,
+        DetectionSettings(),
+        source_fps=30.0,
+        device_name="UV CAM-01",
+    )
+    frame = np.zeros((24, 32, 3), dtype=np.uint8)
+    session.append(1, frame)
+    summary = session.stop(device="UV CAM-01", resolution=(32, 24))
+
+    assert re.fullmatch(r"UV_CAM-01_\d{8}_\d{6}_\d{6}", summary.output_directory.name)
+    records, directory, _, source_fps = load_recording(summary.output_directory)
+    assert directory == summary.output_directory.resolve()
+    assert len(records) == 1
+    assert source_fps == 30.0
+
+
+def test_recording_session_without_device_name_uses_timestamp(tmp_path: Path) -> None:
+    session = RecordingSession(tmp_path, DetectionSettings(), source_fps=30.0)
+    summary = session.stop(device="相机 0", resolution=(32, 24))
+
+    assert re.fullmatch(r"\d{8}_\d{6}_\d{6}", summary.output_directory.name)
+
+
+def test_main_window_start_recording_uses_device_name_and_strips_rtsp_credentials(
+    tmp_path: Path,
+) -> None:
+    class FakeWorker:
+        def __init__(self) -> None:
+            self.recorder = None
+
+        def isRunning(self) -> bool:
+            return True
+
+        def set_recorder(self, recorder, *, annotated: bool = True) -> None:
+            self.recorder = recorder
+
+    application = QApplication.instance() or QApplication([])
+    assert application is not None
+
+    with (
+        patch.object(
+            AppConfig, "load", return_value=AppConfig(output_directory=tmp_path)
+        ),
+        patch.object(AppConfig, "save"),
+        patch.object(MainWindow, "_refresh_devices"),
+    ):
+        window = MainWindow()
+        try:
+            for source, expected_pattern in (
+                (
+                    VideoSource.usb(0, "UV CAM-7B6B7A49"),
+                    r"UV_CAM-7B6B7A49_\d{8}_\d{6}_\d{6}",
+                ),
+                (
+                    VideoSource.rtsp("rtsp://user:secret@192.168.1.10:554/live"),
+                    r"RTSP_192\.168\.1\.10_554_\d{8}_\d{6}_\d{6}",
+                ),
+            ):
+                window.worker = FakeWorker()  # type: ignore[assignment]
+                window.active_source = source
+                window.source_fps = 30.0
+                window.resolution = None
+                window._start_recording()
+                assert window.session is not None
+                folder_name = window.session.output_directory.name
+                assert re.fullmatch(expected_pattern, folder_name)
+                assert "secret" not in folder_name
+                assert "user" not in folder_name
+                recorder = window.recorder
+                assert recorder is not None
+                window._stop_recording()
+                assert recorder.wait(5000)
+                window._recording_finished()
+        finally:
+            window.worker = None
+            window.close()
+            application.processEvents()

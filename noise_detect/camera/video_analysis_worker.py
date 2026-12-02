@@ -102,6 +102,7 @@ class VideoAnalysisWorker(QThread):
                 self.settings,
                 source_fps=source_fps,
                 export_spot_coordinates=self.export_spot_coordinates,
+                device_name=f"视频文件_{self.video_path.stem or self.video_path.name}",
             )
             detector = SpotDetector()
             started = time.monotonic()

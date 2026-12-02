@@ -142,6 +142,8 @@ def benchmark_frames(
     session_params = inspect.signature(RecordingSession.__init__).parameters
     if 'frame_image_policy' in session_params:
         session_kwargs['frame_image_policy'] = frame_image_policy
+    if 'device_name' in session_params:
+        session_kwargs['device_name'] = 'benchmark'
 
     def measure(name, action):
         before = time.perf_counter()

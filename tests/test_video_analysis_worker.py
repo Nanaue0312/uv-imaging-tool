@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 
 import cv2
 import numpy as np
@@ -36,6 +37,9 @@ def test_video_analysis_writes_frame_time_axis_and_metadata(tmp_path: Path) -> N
     assert [record.frame_index for record in result.records] == [1, 2, 3]
     assert result.records[0].elapsed_seconds == 0.0
     assert result.records[-1].elapsed_seconds == 0.2
+    assert re.fullmatch(
+        r"视频文件_spots_\d{8}_\d{6}_\d{6}", result.summary.output_directory.name
+    )
     assert result.summary.csv_path.exists()
     metadata = (result.summary.output_directory / "session.json").read_text(
         encoding="utf-8"
