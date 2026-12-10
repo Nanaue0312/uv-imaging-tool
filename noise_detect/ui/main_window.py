@@ -64,7 +64,7 @@ from noise_detect.recording.result_loader import (  # type: ignore[import-not-fo
 from noise_detect.recording.session import RecordingSession
 from noise_detect.recording.background import BackgroundRecorder
 from noise_detect.recording.video_encoder import EncodeInfo
-from noise_detect.ui.marker_panel import MarkerPanel
+from noise_detect.ui.dataset_panel import DatasetPanel
 from noise_detect.ui.dac_panel import DacPanel
 from PySide6.QtMultimedia import QCameraDevice, QMediaDevices
 from noise_detect.ui.results_dialog import ResultsDialog  # type: ignore[import-not-found]
@@ -135,6 +135,8 @@ class MainWindow(QMainWindow):
         self.session: RecordingSession | None = None
         self.recorder: BackgroundRecorder | None = None
         self._recording_stopping = False
+        self._reload_handoff = False
+        self._reload_expected = None
         self._closing_window = False
         self._display_detection = None
         self._display_arrays = None
@@ -264,7 +266,7 @@ class MainWindow(QMainWindow):
         self.usb_resolution_combo.addItem('设备默认', None)
         self.usb_resolution_combo.setMinimumWidth(120)
         self.usb_resolution_combo.setToolTip(
-            '列出当前所选 USB 设备声明支持的视频分辨率；适用于“噪声监测”“人工缺陷标记”及“DAC 曲线标定”目标设备，须在打开设备前设定。'
+            '列出当前所选 USB 设备声明支持的视频分辨率；适用于“噪声监测”“画面采集与校正”及“DAC 曲线标定”目标设备，须在打开设备前设定。'
         )
         self.usb_resolution_status = QLabel()
         set_label_role(self.usb_resolution_status, "muted")
@@ -502,8 +504,10 @@ class MainWindow(QMainWindow):
             0,
             "对连续实时画面或离线视频中的白色光斑进行检测、数量统计并生成交互式结果折线图",
         )
-        self.marker_panel = MarkerPanel()
-        self.tabs.addTab(self.marker_panel, "人工缺陷标记")
+        self.marker_panel = DatasetPanel(output_root=self.config.output_directory)
+        self.marker_panel.reload_preview_hooks = (self._prepare_reload_preview, self._restore_reload_preview,
+                                                 self._end_reload_handoff)
+        self.tabs.addTab(self.marker_panel, "画面采集与校正")
         self.tabs.setTabToolTip(
             1,
             "按所选分辨率预览视频画面，抓取 1920×1080 单帧或连续无损帧集，人工标记亮点与暗点并导出相机端 .cal 缺陷校正表",
@@ -582,11 +586,9 @@ class MainWindow(QMainWindow):
 
     def _connect_signals(self) -> None:
         self.tabs.currentChanged.connect(self._tab_changed)
-        self.marker_panel.frozen.connect(self._close_camera)
-        self.marker_panel.recapture_requested.connect(self._open_camera)
         self.marker_panel.capture_changed.connect(self._set_marker_capture)
         self.source_combo.currentIndexChanged.connect(self._source_changed)
-        self.rtsp_url_edit.textChanged.connect(self._update_controls)
+        self.rtsp_url_edit.textChanged.connect(self._source_changed)
         self.device_combo.currentIndexChanged.connect(self._refresh_usb_resolutions)
         self.usb_resolution_combo.currentIndexChanged.connect(self._usb_resolution_selected)
         self.refresh_button.clicked.connect(self._refresh_devices)
@@ -634,7 +636,22 @@ class MainWindow(QMainWindow):
         self.rtsp_url_edit.setVisible(is_rtsp)
         if self.worker is None:
             self.video_label.setText(self._video_prompt())
+        self._sync_marker_source()
         self._update_controls()
+
+    def _sync_marker_source(self):
+        if self._active_tab != 1 or self.worker is not None or self.marker_panel.frame_capture is not None:
+            return
+        try:
+            source = self._selected_source()
+        except ValueError:
+            self.marker_panel.set_source('rtsp' if self._is_rtsp_source() else 'usb', None, '未连接设备')
+            return
+        # Never persist RTSP paths/credentials. The ephemeral key distinguishes
+        # two streams on the same host; the displayed identity stays redacted.
+        mode = (source.device_index, self.usb_resolution_combo.currentData()) if source.kind == 'usb' else hash(source.rtsp_url)
+        identity = source.device_unique_id if source.kind == 'usb' else source.label
+        self.marker_panel.set_source(source.kind, identity, source.label, mode=mode)
 
     def _is_rtsp_source(self) -> bool:
         return self.source_combo.currentData() == "rtsp"
@@ -649,6 +666,7 @@ class MainWindow(QMainWindow):
     def _can_refresh_devices(self) -> bool:
         return not (
             self._is_rtsp_source()
+            or self._reload_handoff
             or self.worker is not None
             or self.analysis_worker is not None
             or self.recorder is not None
@@ -711,6 +729,8 @@ class MainWindow(QMainWindow):
         selected_id = (bytes(selected.id()).decode() if isinstance(selected, QCameraDevice)
                        else getattr(selected, 'unique_id', None))
         normalized_selected_id = _identity(selected_id) if selected_id is not None else None
+        # Repopulating an unchanged selection must not invalidate a scan task.
+        blocked = self.device_combo.blockSignals(True)
         self.device_combo.clear()
         matched = False
         if dac:
@@ -735,6 +755,7 @@ class MainWindow(QMainWindow):
                 self.device_combo.addItem('未发现 USB 视频设备', None)
             elif not matched:
                 self.device_combo.setCurrentIndex(0)
+        self.device_combo.blockSignals(blocked)
         self._refresh_usb_resolutions()
 
     @staticmethod
@@ -783,6 +804,7 @@ class MainWindow(QMainWindow):
         key = self._selected_device_resolution_key(self.device_combo.currentData())
         if key is not None:
             self._usb_resolution_selections[key] = self.usb_resolution_combo.currentData()
+        self._sync_marker_source()
         self._update_controls()
 
     def _can_change_usb_resolution(self) -> bool:
@@ -882,7 +904,7 @@ class MainWindow(QMainWindow):
             if mismatch:
                 text += f'；相机未采用所选 {requested[0]} × {requested[1]}，请改选其他分辨率或检查驱动'
             if non_1080p_marker:
-                text += '；当前非 1920 × 1080，仅支持预览（抓取单帧与连续抓帧须为 1920 × 1080）'
+                text += '；当前非 1920 × 1080，仅支持预览（数据集采集须为 1920 × 1080）'
             text += '；关闭设备后可更改。'
             if self._usb_resolution_error:
                 text += f' {self._usb_resolution_error}'
@@ -903,7 +925,7 @@ class MainWindow(QMainWindow):
             )
         elif self._active_tab == 1:
             self.usb_resolution_status.setText(
-                '可在打开设备前选择视频分辨率（选“设备默认”时将优先请求 1920 × 1080；抓取单帧与连续抓帧须为实际 1920 × 1080）。'
+                '可在打开设备前选择视频分辨率（选“设备默认”时将优先请求 1920 × 1080；数据集采集须为实际 1920 × 1080）。'
             )
             set_label_role(self.usb_resolution_status, "muted")
         else:
@@ -929,8 +951,6 @@ class MainWindow(QMainWindow):
             return
         if self.worker is not None or self.analysis_worker is not None or self.session is not None:
             return
-        if self._active_tab == 1 and not self.marker_panel.begin_preview():
-            return
         try:
             settings = self._current_settings() if self._active_tab == 0 else DetectionSettings()
             source = self._selected_source()
@@ -938,15 +958,20 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "参数错误", str(error))
             return
 
+        if self._active_tab == 1:
+            self._sync_marker_source()
+            if not self.marker_panel.begin_preview():
+                return
+        self._start_capture_worker(source, settings, self.usb_resolution_combo.currentData()
+                                   if source.kind == 'usb' else None)
+
+    def _start_capture_worker(self, source, settings, resolution):
         self.usb_pu_apply_timer.stop()
         self._reset_usb_pu_capabilities()
         worker = CaptureWorker(
             source, settings, preview_only=self._active_tab == 1,
-            usb_resolution=(self.usb_resolution_combo.currentData()
-                            if source.kind == 'usb' else None),
+            usb_resolution=resolution,
         )
-        self.marker_panel.source_kind = source.kind
-        self.marker_panel.source_identity = (source.device_unique_id if source.kind == 'usb' else source.label)
         worker.camera_opened.connect(self._handle_camera_opened)
         worker.decode_info_ready.connect(self._handle_decode_info)
         worker.usb_pu_controls_ready.connect(self._handle_usb_pu_controls_ready)
@@ -966,6 +991,43 @@ class MainWindow(QMainWindow):
         )
         self.statusBar().showMessage(status_message)
         self._update_controls()
+
+    def _prepare_reload_preview(self, identity):
+        if (self._active_tab != 1 or self._closing_window or self._recording_stopping
+                or self.session is not None or self.analysis_worker is not None or self.recorder is not None
+                or self.marker_panel.frame_capture is not None
+                or self.dac_panel.active
+                or self.dac_panel.connected or self.dac_panel.busy):
+            raise ValueError('录像、采集、验证或标定中，不能打断当前任务。')
+        token = None
+        if self.worker is not None:
+            source = self.active_source
+            if (not identity or not source or source.kind != 'usb' or source.device_unique_id != identity
+                    or not self.resolution or not self.worker.isRunning()):
+                raise ValueError('无法核实当前预览的来源及实际分辨率，请先手动关闭预览。')
+            token = source, self.resolution
+        self._reload_handoff = True  # hotplug refresh must not reset a frozen task during maintenance
+        if token is not None:
+            self._close_camera()
+            if self.worker is not None:
+                self._reload_handoff = False
+                raise ValueError('预览句柄尚未释放，未重启相机。')
+        return token
+
+    def _end_reload_handoff(self):
+        self._reload_handoff = False
+
+    def _restore_reload_preview(self, token):
+        source, resolution = token
+        if (self.worker is not None or self._active_tab != 1 or self._selected_source() != source):
+            raise ValueError('预览来源已经改变，请手动选择原设备。')
+        matches = [d for d in probe_video_devices() if d.unique_id == source.device_unique_id]
+        if len(matches) != 1 or matches[0].index != source.device_index:
+            raise ValueError('原 USB 设备缺失、重复或枚举顺序改变；不会打开其他设备。')
+        # Reopen the verified source at its previous actual resolution.
+        self._reload_expected = resolution
+        self._start_capture_worker(source, DetectionSettings(), resolution)
+        return ' 已请求恢复原设备和分辨率，等待首帧。'
 
     def _set_marker_capture(self, capture) -> None:
         if self.worker is not None:
@@ -1286,6 +1348,9 @@ class MainWindow(QMainWindow):
         self._reset_usb_pu_capabilities()
         worker = self.worker
         self.worker = None
+        if self._reload_expected is not None:
+            self.marker_panel.reload_preview_feedback.emit('预览已关闭，未收到可核对的新帧。')
+        self._reload_expected = None
         if worker is not None:
             worker.deleteLater()
         self.resolution = None
@@ -1607,6 +1672,11 @@ class MainWindow(QMainWindow):
             str(self.config.output_directory),
         )
         if selected:
+            try:
+                self.marker_panel.set_output_root(Path(selected))
+            except ValueError as error:
+                QMessageBox.warning(self, '无法切换输出目录', str(error))
+                return
             self.config.output_directory = Path(selected)
             self.output_path_label.setText(selected)
             self.output_path_label.setToolTip(f"当前输出根目录：{selected}")
@@ -1715,7 +1785,6 @@ class MainWindow(QMainWindow):
         self.output_button.setEnabled(not recording)
         self.start_button.setEnabled(camera_running and not recording and self._active_tab == 0)
         self.analyze_video_button.setEnabled(not source_busy and self._active_tab == 0)
-        self.marker_panel.recapture_button.setEnabled(not source_busy)
         self.stop_button.setEnabled(self.session is not None and not self._recording_stopping)
         self.show_marker_boxes_check.setEnabled(not recording)
         self.view_results_button.setEnabled(not recording)
@@ -1762,6 +1831,7 @@ class MainWindow(QMainWindow):
                         )
                 if index == 2 or previous == 2:
                     self._populate_cached_devices()
+                self._sync_marker_source()
                 self._update_controls()
                 return
         self.tabs.blockSignals(True)
@@ -1792,10 +1862,21 @@ class MainWindow(QMainWindow):
         if packet is None:
             return
         actual_resolution = (packet.plain_frame.shape[1], packet.plain_frame.shape[0])
+        if self._reload_expected is not None:
+            expected, self._reload_expected = self._reload_expected, None
+            if actual_resolution != expected:
+                self._close_camera()
+                message = '恢复预览时实际分辨率改变，已停止预览，请手动核对。'
+                self.marker_panel.reload_preview_feedback.emit(message)
+                self.statusBar().showMessage(message)
+                return
+            message = '已收到原分辨率的新帧，视频恢复；校正效果仍待核验。'
+            self.marker_panel.reload_preview_feedback.emit(message)
+            self.statusBar().showMessage(message)
         if actual_resolution != self.resolution:
             self._show_camera_resolution(*actual_resolution)
         if self._active_tab == 1:
-            self.marker_panel.set_preview(packet.plain_frame)
+            self.marker_panel.set_preview(packet.plain_frame, captured_at=packet.captured_at)
         elif packet.detection is not None:
             self._display_detection = packet.detection
             self._display_arrays = None

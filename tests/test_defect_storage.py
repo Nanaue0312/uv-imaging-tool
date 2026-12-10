@@ -6,7 +6,7 @@ from noise_detect.defects.storage import atomic_write
 def test_atomic_write_syncs_by_default(tmp_path, monkeypatch):
     synced = []
     monkeypatch.setattr('noise_detect.defects.storage.os.fsync', synced.append)
-    target = tmp_path / 'project.json'
+    target = tmp_path / 'capture.json'
     atomic_write(target, b'complete manifest')
     assert target.read_bytes() == b'complete manifest'
     assert len(synced) == 1

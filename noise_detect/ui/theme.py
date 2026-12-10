@@ -368,6 +368,15 @@ QComboBox::down-arrow:disabled {
     image: url(ndtheme:chevron-down-disabled.svg);
 }
 
+QListWidget#datasetList, QListWidget#datasetFindings {
+    background-color: #ffffff;
+    color: #0f172a;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    selection-background-color: #dbeafe;
+    selection-color: #0f172a;
+}
+
 QComboBox QAbstractItemView {
     background-color: #ffffff;
     color: #0f172a;

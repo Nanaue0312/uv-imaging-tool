@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import math
 
+import cv2
+import numpy as np
+
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QGraphicsScene, QGraphicsView
 
 from noise_detect.defects.document import HEIGHT, WIDTH, line_pixels
-from noise_detect.defects.project import MarkerProject
+from noise_detect.defects.marking import MarkerProject
 
 
 class MarkerCanvas(QGraphicsView):
@@ -176,3 +179,73 @@ class MarkerCanvas(QGraphicsView):
             painter.setPen(pen)
             painter.drawRect(QRectF(x, y, 1, 1))
         painter.restore()
+
+
+class ScanCanvas(MarkerCanvas):
+    """Read-only review scene; no event can reach the editable mark document."""
+    candidate_clicked = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        self._centers = np.empty((0, 2))
+        self._press = QPoint()
+        self._selected_item = None
+
+    def set_result(self, rgb, result, *, exact_points=False):
+        scene = self.scene()
+        self._selected_item = None
+        scene.clear()
+        h, w = rgb.shape[:2]
+        image = QImage(rgb.data, w, h, rgb.strides[0], QImage.Format.Format_RGB888)
+        scene.addPixmap(QPixmap.fromImage(image.copy()))
+        self.setSceneRect(0, 0, w, h)
+        self._centers = np.array([(c.x + .5, c.y + .5) for c in result.candidates]).reshape(-1, 2)
+        colors = {'bright': 'red', 'dark': 'cyan', 'soft': 'lime', 'review': 'orange'}
+        for kind, color in colors.items():
+            path = QPainterPath()
+            for c in result.candidates:
+                if c.kind != kind:
+                    continue
+                x, y = c.x + .5, c.y + .5
+                path.moveTo(x - 5, y); path.lineTo(x + 5, y)
+                path.moveTo(x, y - 5); path.lineTo(x, y + 5)
+                if not exact_points and kind in ('bright', 'dark'):
+                    # Firmware clips its centered 5×5 footprint at image boundaries.
+                    path.addRect(QRectF(c.x - 2, c.y - 2, 5, 5).intersected(self.sceneRect()))
+            if kind == 'soft' and result.asset is not None:
+                mask = np.zeros((h, w), np.uint8)
+                mask[result.asset.y, result.asset.x] = 255
+                contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+                for contour in contours:
+                    points = contour[:, 0, :]
+                    path.moveTo(float(points[0, 0]) + .5, float(points[0, 1]) + .5)
+                    for px, py in points[1:]:
+                        path.lineTo(float(px) + .5, float(py) + .5)
+                    path.closeSubpath()
+            scene.addPath(path, QPen(QColor(color), 0))
+        self._selected_item = scene.addEllipse(-7, -7, 14, 14, QPen(QColor('yellow'), 0))
+        self._selected_item.hide()
+        self.fit_image()
+
+    def highlight(self, index):
+        if self._selected_item is not None and 0 <= index < len(self._centers):
+            x, y = self._centers[index]
+            self._selected_item.setPos(x, y)
+            self._selected_item.show()
+            self.ensureVisible(self._selected_item)
+
+    def mousePressEvent(self, event):
+        self._press = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        pos = event.position().toPoint()
+        if (event.button() == Qt.MouseButton.LeftButton and (pos - self._press).manhattanLength() < 5
+                and len(self._centers)):
+            point = self.mapToScene(pos)
+            distance = np.linalg.norm(self._centers - [point.x(), point.y()], axis=1)
+            index = int(distance.argmin())
+            if distance[index] * self.transform().m11() <= 10:
+                self.candidate_clicked.emit(index)
+        super().mouseReleaseEvent(event)

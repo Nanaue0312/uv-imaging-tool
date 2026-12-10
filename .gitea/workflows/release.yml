@@ -1,0 +1,249 @@
+name: Build and Publish Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "要创建/更新的 Gitea Release 标签名（留空则仅打包并上传到 Actions 构件，不创建 Release）"
+        required: false
+        default: ""
+      enable_windows_wine:
+        description: "是否在 Linux Runner 上通过 Wine 跨平台打包 Windows (.exe) 发行版"
+        required: false
+        default: "true"
+
+jobs:
+  build-linux:
+    name: Build Linux x86_64 (onedir)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Install Linux system dependencies & Git LFS
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl git git-lfs tar xz-utils \
+            libgl1 libegl1 libglib2.0-0 libxkbcommon-x11-0 \
+            libdbus-1-3 libxcb-cursor0 libxcb-icccm4 libxcb-image0 \
+            libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 \
+            libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libusb-1.0-0
+
+      - name: Ensure Linux FFmpeg binary is materialized (LFS or fallback fetch)
+        run: |
+          git lfs install --local || true
+          git lfs pull --include="tools/ffmpeg/linux/*" || true
+          FFMPEG_BIN="tools/ffmpeg/linux/ffmpeg"
+          if [ ! -f "$FFMPEG_BIN" ] || [ "$(wc -c < "$FFMPEG_BIN")" -lt 1000000 ]; then
+            echo "LFS object not materialized; fetching official Linux FFmpeg binary..."
+            python3 tools/fetch_lgpl_ffmpeg.py --platform linux
+          fi
+          chmod +x "$FFMPEG_BIN"
+          "$FFMPEG_BIN" -version | head -n 2
+
+      - name: Install uv and build Linux distribution
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          uv python install 3.13
+          uv sync
+          uv run pyinstaller --noconfirm NoiseDetectTool.spec
+
+      - name: Package Linux release archive
+        run: |
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${{ github.event.inputs.tag_name }}" ]; then
+            VERSION="${{ github.event.inputs.tag_name }}"
+          fi
+          mkdir -p release-assets
+          ARCHIVE="NoiseDetectTool-${VERSION}-linux-x86_64.tar.gz"
+          tar -C dist -czf "release-assets/${ARCHIVE}" NoiseDetectTool
+          (cd release-assets && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          ls -lh release-assets/
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v3
+        with:
+          name: release-linux-x86_64
+          path: release-assets/*
+
+  build-windows:
+    name: Build Windows x86_64 via Wine on Linux
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.enable_windows_wine != 'false' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Install Wine (win64), Xvfb and Git LFS
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl git git-lfs unzip zip xvfb \
+            wine64 wine32:i386 winbind
+
+      - name: Ensure Windows FFmpeg binaries are materialized (LFS or fallback fetch)
+        run: |
+          git lfs install --local || true
+          git lfs pull --include="tools/ffmpeg/win32/*" || true
+          AVCODEC_DLL="tools/ffmpeg/win32/avcodec-62.dll"
+          if [ ! -f "$AVCODEC_DLL" ] || [ "$(wc -c < "$AVCODEC_DLL")" -lt 1000000 ]; then
+            echo "LFS object not materialized; fetching official Windows FFmpeg binaries..."
+            python3 tools/fetch_lgpl_ffmpeg.py --platform win32
+          fi
+          ls -lh tools/ffmpeg/win32/
+
+      - name: Setup Windows CPython 3.12 x64 in Wine & build Windows distribution
+        env:
+          WINEARCH: win64
+          WINEDEBUG: -all
+        run: |
+          export WINEPREFIX="${RUNNER_TEMP:-/tmp}/wineprefix"
+          mkdir -p "$WINEPREFIX"
+          xvfb-run -a wineboot --init
+
+          # Use official PSF NuGet Windows x64 package (pure zip extraction, no GUI MSI hang)
+          WINPY_DIR="${RUNNER_TEMP:-/tmp}/winpython"
+          mkdir -p "$WINPY_DIR"
+          curl -L -o "$WINPY_DIR/python.nupkg" "https://www.nuget.org/api/v2/package/python/3.12.9"
+          unzip -q "$WINPY_DIR/python.nupkg" -d "$WINPY_DIR"
+          WIN_PYTHON="$WINPY_DIR/tools/python.exe"
+
+          xvfb-run -a wine "$WIN_PYTHON" -m ensurepip --upgrade
+          xvfb-run -a wine "$WIN_PYTHON" -m pip install --upgrade pip
+          xvfb-run -a wine "$WIN_PYTHON" -m pip install \
+            "libusb-package>=1.0,<2" \
+            "matplotlib>=3.8" \
+            "numpy>=1.26" \
+            "opencv-python>=4.9,<4.12" \
+            "PySide6>=6.7" \
+            "pyusb>=1.3,<2" \
+            "pyinstaller>=6.21.0"
+
+          xvfb-run -a wine "$WIN_PYTHON" -m PyInstaller --noconfirm NoiseDetectTool.spec
+
+      - name: Package Windows release archive
+        run: |
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${{ github.event.inputs.tag_name }}" ]; then
+            VERSION="${{ github.event.inputs.tag_name }}"
+          fi
+          mkdir -p release-assets
+          ARCHIVE="NoiseDetectTool-${VERSION}-windows-x86_64.zip"
+          (cd dist && zip -qr "../release-assets/${ARCHIVE}" NoiseDetectTool)
+          (cd release-assets && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          ls -lh release-assets/
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v3
+        with:
+          name: release-windows-x86_64
+          path: release-assets/*
+
+  publish-release:
+    name: Publish to Gitea Releases
+    needs:
+      - build-linux
+      - build-windows
+    if: ${{ always() && (needs.build-linux.result == 'success') && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.tag_name != '')) }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v3
+        with:
+          path: artifacts
+
+      - name: Create or update Gitea Release and upload assets
+        env:
+          GITEA_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          GITEA_API_URL: ${{ github.api_url }}
+          GITEA_REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ github.event.inputs.tag_name }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          api_url = os.environ["GITEA_API_URL"].rstrip("/")
+          repo = os.environ["GITEA_REPO"]
+          token = os.environ["GITEA_TOKEN"]
+          tag = os.environ.get("INPUT_TAG", "").strip() or os.environ.get("GITHUB_REF_NAME", "").strip()
+          if not tag:
+              raise SystemExit("No release tag specified.")
+
+          headers = {
+              "Authorization": f"token {token}",
+              "Accept": "application/json",
+              "User-Agent": "gitea-release-publisher/1.0",
+          }
+
+          def api_request(method: str, url: str, data: bytes | None = None, content_type: str = "application/json"):
+              req_headers = dict(headers)
+              if data is not None:
+                  req_headers["Content-Type"] = content_type
+              req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+              with urllib.request.urlopen(req, timeout=120) as resp:
+                  body = resp.read().decode("utf-8", errors="replace")
+                  return json.loads(body) if body.strip() else {}
+
+          release_url = f"{api_url}/repos/{repo}/releases/tags/{urllib.parse.quote(tag)}"
+          try:
+              release = api_request("GET", release_url)
+              print(f"Found existing Gitea release id={release['id']} for tag {tag}")
+          except urllib.error.HTTPError as err:
+              if err.code != 404:
+                  raise
+              payload = json.dumps({
+                  "tag_name": tag,
+                  "name": f"UV Image 工具集 {tag}",
+                  "body": f"自动构建发行版 `{tag}`（包含内置 FFmpeg 硬件加速编解码组件）。",
+                  "draft": False,
+                  "prerelease": "-" in tag,
+              }).encode("utf-8")
+              release = api_request("POST", f"{api_url}/repos/{repo}/releases", data=payload)
+              print(f"Created Gitea release id={release['id']} for tag {tag}")
+
+          release_id = release["id"]
+          existing_assets = {asset["name"]: asset["id"] for asset in release.get("assets", [])}
+
+          for asset_path in sorted(Path("artifacts").rglob("*")):
+              if not asset_path.is_file():
+                  continue
+              name = asset_path.name
+              if name in existing_assets:
+                  del_url = f"{api_url}/repos/{repo}/releases/{release_id}/assets/{existing_assets[name]}"
+                  api_request("DELETE", del_url)
+                  print(f"Replaced existing asset: {name}")
+
+              boundary = "----GiteaReleaseBoundary7MA4YWxkTrZu0gW"
+              file_bytes = asset_path.read_bytes()
+              body_parts = [
+                  f"--{boundary}\r\n"
+                  f'Content-Disposition: form-data; name="attachment"; filename="{name}"\r\n'
+                  f"Content-Type: application/octet-stream\r\n\r\n".encode("utf-8"),
+                  file_bytes,
+                  f"\r\n--{boundary}--\r\n".encode("utf-8"),
+              ]
+              multipart_body = b"".join(body_parts)
+              upload_url = f"{api_url}/repos/{repo}/releases/{release_id}/assets?name={urllib.parse.quote(name)}"
+              api_request(
+                  "POST",
+                  upload_url,
+                  data=multipart_body,
+                  content_type=f"multipart/form-data; boundary={boundary}",
+              )
+              print(f"Uploaded release asset: {name} ({len(file_bytes)} bytes)")
+          PY
