@@ -11,6 +11,21 @@ from .flatfield_scan_dialog import JobDialog, KINDS, NATIVE_TEXT, reference_fram
 from .marker_canvas import ScanCanvas
 
 
+def discover_datasets(directory: Path) -> list[Path]:
+    """Accept a frame set, its task directory, or the output root."""
+    if (directory / 'capture.json').is_file():
+        return [directory]
+    paths = []
+    for child in directory.iterdir():
+        if not child.is_dir() or child.is_symlink():
+            continue
+        if (child / 'capture.json').is_file():
+            paths.append(child)
+        else:
+            paths.extend(p.parent for p in child.glob('*/capture.json') if p.is_file())
+    return sorted(paths)
+
+
 class DatasetAnalysis(JobDialog):
     def __init__(self, panel):
         super().__init__(panel)
@@ -23,6 +38,9 @@ class DatasetAnalysis(JobDialog):
         self.input = QWidget()
         inputs = QVBoxLayout(self.input)
         self.dirs = QListWidget()
+        self.dirs.setObjectName('datasetList')
+        self.dirs.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        self.dirs.setTextElideMode(Qt.TextElideMode.ElideLeft)
         self.dirs.setMaximumHeight(110)
         inputs.addWidget(self.dirs)
         row = QHBoxLayout()
@@ -36,6 +54,7 @@ class DatasetAnalysis(JobDialog):
         row.addWidget(self.run_button); inputs.addLayout(row); layout.addWidget(self.input)
         split = QSplitter(Qt.Orientation.Horizontal)
         self.canvas = ScanCanvas(); self.items = QListWidget()
+        self.items.setObjectName('datasetFindings')
         split.addWidget(self.canvas); split.addWidget(self.items); split.setSizes([650, 270]); layout.addWidget(split, 1)
         self.items.currentRowChanged.connect(self.canvas.highlight)
         self.canvas.candidate_clicked.connect(self.items.setCurrentRow)
@@ -63,16 +82,26 @@ class DatasetAnalysis(JobDialog):
         self.invalidate()
 
     def browse(self):
-        directory = QFileDialog.getExistingDirectory(self, '选择一组数据集，或包含多组数据集的上级目录')
-        if directory:
-            directory = Path(directory)
-            paths = [directory] if (directory/'capture.json').is_file() else sorted(p.parent for p in directory.glob('*/capture.json'))
-            if paths: self.add_paths(paths)
-            else: self.status.setText('没有找到 capture.json。请选择帧集目录或其直接上级目录。')
+        directory = QFileDialog.getExistingDirectory(
+            self, '选择帧集目录、任务目录或输出根目录', str(self.panel.output_root.resolve()))
+        if not directory:
+            return
+        try:
+            paths = discover_datasets(Path(directory))
+        except OSError as exc:
+            self.status.setText(f'无法读取目录：{exc}')
+            return
+        if paths:
+            self.add_paths(paths)
+        else:
+            self.status.setText('未找到平场帧集（capture.json）。请选择「画面采集与校正」的帧集、任务或输出根目录；噪声监测记录不能用于此分析。')
 
     def remove(self):
-        if self.dirs.currentRow() >= 0:
-            self.dirs.takeItem(self.dirs.currentRow()); self.invalidate()
+        selected = self.dirs.selectedItems()
+        if selected:
+            for item in selected:
+                self.dirs.takeItem(self.dirs.row(item))
+            self.invalidate()
 
     def invalidate(self):
         self.result = self.saved = None

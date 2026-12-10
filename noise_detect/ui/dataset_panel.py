@@ -6,10 +6,11 @@ from uuid import uuid4
 import numpy as np
 from PySide6.QtCore import Qt, Signal, QTimer
 from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QMessageBox, QPushButton, QSizePolicy, QSpinBox, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QSizePolicy, QSpinBox, QVBoxLayout, QWidget
 
 from noise_detect.defects.frame_capture import FrameCapture
 from noise_detect.defects.scan_files import new_task
+from noise_detect.recording.file_naming import sanitize_device_name
 from .dataset_analysis import DatasetAnalysis
 from .theme import set_button_role, style_video_placeholder
 
@@ -29,6 +30,12 @@ class DatasetPanel(QWidget):
         row.addWidget(QLabel('采集时长'))
         self.duration_spin = QSpinBox(); self.duration_spin.setRange(1, 600)
         self.duration_spin.setValue(10); self.duration_spin.setSuffix(' 秒'); row.addWidget(self.duration_spin)
+        row.addWidget(QLabel('采集状态'))
+        self.capture_name = QLineEdit()
+        self.capture_name.setMaxLength(48)
+        self.capture_name.setPlaceholderText('选填，如：低亮度_增益4')
+        self.capture_name.setToolTip('写入本组帧集的目录名；留空则自动命名。')
+        row.addWidget(self.capture_name)
         self.capture_button = QPushButton('采集'); set_button_role(self.capture_button, 'primary')
         self.capture_button.clicked.connect(self.toggle_capture); row.addWidget(self.capture_button)
         self.scan_button = QPushButton('多数据集分析…'); self.scan_button.clicked.connect(self.analyze)
@@ -45,6 +52,7 @@ class DatasetPanel(QWidget):
 
     def controls(self):
         busy = self.frame_capture is not None
+        self.capture_name.setEnabled(not busy)
         self.capture_button.setEnabled(busy or self._native)
         self.capture_button.setText('停止采集' if busy else '采集')
         self.duration_spin.setEnabled(not busy); self.scan_button.setEnabled(not busy)
@@ -82,8 +90,13 @@ class DatasetPanel(QWidget):
         if self.frame_capture is not None:
             self.stop_capture(); return
         try:
+            state = self.capture_name.text().strip()
+            label = sanitize_device_name(state)
+            if state and not label:
+                raise ValueError('采集状态不能只包含空格或路径符号；也可以留空以自动命名。')
+            prefix = f'capture-{label}' if label else 'capture'
             if self._directory is None: self._directory = new_task(self.output_root, self.device_name)
-            self.start_capture(self._directory / f'capture-{uuid4().hex[:12]}')
+            self.start_capture(self._directory / f'{prefix}-{uuid4().hex[:12]}')
         except (ValueError, OSError) as exc:
             QMessageBox.warning(self, '无法采集', str(exc))
 

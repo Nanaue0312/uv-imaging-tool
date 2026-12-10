@@ -1,5 +1,6 @@
 """Default acquisition page and multi-recording analysis, without hardware."""
 import json
+import re
 import time
 
 import cv2
@@ -15,6 +16,36 @@ from noise_detect.ui.dataset_analysis import DatasetAnalysis
 from test_flatfield import make_capture
 
 
+def test_capture_state_names_each_saved_dataset(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    panel = DatasetPanel(output_root=tmp_path)
+    panel.set_preview(np.zeros((1080, 1920, 3), np.uint8))
+    warnings = []
+    monkeypatch.setattr('noise_detect.ui.dataset_panel.QMessageBox.warning',
+                        lambda parent, title, message: warnings.append(message))
+    panel.capture_name.setText('../')
+    panel.capture_button.click()
+    assert warnings and not list(tmp_path.iterdir())
+
+    directories = []
+    for state in ('  ', '低亮度/增益4', '低亮度/增益4'):
+        panel.capture_name.setText(state)
+        panel.capture_button.click()
+        cap = panel.frame_capture
+        assert not panel.capture_name.isEnabled()
+        directories.append(cap.directory)
+        panel.capture_button.click()
+        assert cap.wait(5000)
+        app.processEvents()
+        assert panel.capture_name.isEnabled() and (cap.directory / 'capture.json').is_file()
+
+    task, = tmp_path.iterdir()
+    assert all(d.parent == task for d in directories) and len(set(directories)) == 3
+    assert re.fullmatch(r'capture-[0-9a-f]{12}', directories[0].name)
+    assert all(re.fullmatch(r'capture-低亮度_增益4-[0-9a-f]{12}', d.name) for d in directories[1:])
+    panel.close()
+
+
 def test_all_datasets_sorted_not_just_first_three(tmp_path):
     paths = [make_capture(tmp_path/str(i), v) for i,v in enumerate([211,44,105,106,152])]
     result, ordered, levels = scan_datasets(paths)
@@ -26,6 +57,33 @@ def test_all_datasets_sorted_not_just_first_three(tmp_path):
     with pytest.raises(ValueError): scan_datasets([*paths, paths[0]])
     p = paths[-1]/'capture.json'; d=json.loads(p.read_text()); d['source_identity']='wrong'; p.write_text(json.dumps(d))
     with pytest.raises(ValueError, match='设备'): scan_datasets(paths)
+
+
+def test_browse_frame_task_and_output_directories(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    groups = [tmp_path / task / group for task, group in
+              [('任务A', 'capture-低'), ('任务A', 'capture-中'), ('任务B', 'capture-高')]]
+    for group in groups:
+        group.mkdir(parents=True)
+        (group / 'capture.json').write_text('{}')
+    recording = tmp_path / '噪声监测'
+    recording.mkdir(); (recording / 'session.json').write_text('{}')
+    panel = DatasetPanel(output_root=tmp_path)
+    dlg = DatasetAnalysis(panel)
+    for choice, expected in [(recording, 0), (groups[0], 1), (groups[0].parent, 2), (tmp_path, 3)]:
+        def choose(parent, title, start):
+            assert start == str(tmp_path.resolve())
+            return str(choice)
+        monkeypatch.setattr('noise_detect.ui.dataset_analysis.QFileDialog.getExistingDirectory', choose)
+        dlg.browse()
+        assert dlg.dirs.count() == expected and dlg.run_button.isEnabled() == (expected == 3)
+        if choice == recording:
+            assert '未找到平场帧集' in dlg.status.text()
+    assert {dlg.dirs.item(i).text() for i in range(3)} == {str(p.resolve()) for p in groups}
+    dlg.dirs.item(0).setSelected(True); dlg.dirs.item(1).setSelected(True)
+    dlg.remove()
+    assert dlg.dirs.count() == 1 and not dlg.run_button.isEnabled()
+    dlg.close(); panel.close()
 
 
 def test_insufficient_brightness_is_preview_only(tmp_path):
