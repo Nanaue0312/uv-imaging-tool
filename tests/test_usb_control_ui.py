@@ -86,7 +86,7 @@ def test_polished_ui_titles_and_glossary_terminology(window):
     assert window.windowTitle() == "UV Image 工具集"
     assert [window.tabs.tabText(i) for i in range(window.tabs.count())] == [
         "噪声监测",
-        "人工缺陷标记",
+        "画面采集与校正",
         "DAC 曲线标定",
     ]
     assert "缺陷校正表" in window.tabs.tabToolTip(1)

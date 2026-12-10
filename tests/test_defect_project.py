@@ -1,74 +1,47 @@
-import json
-import os
-
 import numpy as np
 import pytest
 
-from noise_detect.defects.project import MarkerProject, load_project, save_project
+from noise_detect.defects.marking import MarkerProject, ScanRecord
 
 
-def test_project_roundtrip_preserves_independent_snapshot_and_marks(tmp_path):
-    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+def test_snapshot_is_an_independent_immutable_reference_for_marks():
+    frame = np.zeros((1080, 1920, 3), np.uint8)
     frame[10, 20] = [1, 2, 3]
     project = MarkerProject(frame, source_kind='rtsp', source_identity='RTSP camera.example.test:8554')
-    project.document.mark([(20, 10)], 0)
     frame[:] = 255
-    save_project(tmp_path, project)
-    restored = load_project(tmp_path)
-    assert restored.frame[10, 20].tolist() == [1, 2, 3]
-    assert restored.frame[0, 0].tolist() == [0, 0, 0]
-    assert restored.document.marks == {(20, 10): 0}
-    assert restored.source_kind == 'rtsp'
-    assert restored.source_identity == 'RTSP camera.example.test:8554'
-    assert restored.dirty is False
-    assert project.dirty is False
-
-
-def test_failed_manifest_publication_preserves_previous_project(tmp_path, monkeypatch):
-    old = MarkerProject(np.zeros((1080, 1920, 3), np.uint8))
-    save_project(tmp_path, old)
-    replacement = MarkerProject(np.full((1080, 1920, 3), 77, np.uint8))
-    replace = os.replace
-    def fail_manifest(source, target):
-        if target.name == 'project.json':
-            raise OSError('full disk')
-        return replace(source, target)
-    monkeypatch.setattr(os, 'replace', fail_manifest)
-    with pytest.raises(OSError):
-        save_project(tmp_path, replacement)
-    assert replacement.dirty
-    assert load_project(tmp_path).frame[0, 0].tolist() == [0, 0, 0]
-
-
-@pytest.mark.parametrize('shape,dtype', [((720, 1280, 3), np.uint8), ((1080, 1920, 3), np.uint16)])
-def test_snapshot_rejects_non_1080p_or_non_8bit(shape, dtype):
-    with pytest.raises(ValueError):
-        MarkerProject(np.zeros(shape, dtype))
-
-
-@pytest.mark.parametrize('change', [
-    {'version': 2}, {'width': 1280}, {'frame': '../frame.png'},
-    {'marks': [[0, 0, 0], [0, 0, 1]]}, {'marks': [[1920, 0, 1]]},
-    {'source_kind': 'rtsp://user:password@camera/live'},
-])
-def test_corrupt_project_rejected(tmp_path, change):
-    save_project(tmp_path, MarkerProject(np.zeros((1080, 1920, 3), np.uint8)))
-    manifest = tmp_path / 'project.json'
-    payload = json.loads(manifest.read_text())
-    payload.update(change)
-    manifest.write_text(json.dumps(payload))
-    with pytest.raises(ValueError):
-        load_project(tmp_path)
-
-
-def test_saved_project_tracks_undo_dirty_state_and_immutable_pixels(tmp_path):
-    project = MarkerProject(np.zeros((1080, 1920, 3), np.uint8))
-    save_project(tmp_path, project)
-    project.document.mark([(2, 3)], 1)
-    assert project.dirty
-    project.document.undo()
-    assert not project.dirty
+    project.document.mark([(20, 10)], 0)
+    assert project.frame[10, 20].tolist() == [1, 2, 3]
+    assert project.frame[0, 0].tolist() == [0, 0, 0]
+    assert project.document.marks == {(20, 10): 0}
+    assert project.source_kind == 'rtsp'
+    assert project.source_identity == 'RTSP camera.example.test:8554'
+    assert project.scan is None and not project.native_confirmed
     with pytest.raises(ValueError):
         project.frame[0, 0] = 1
     with pytest.raises(ValueError):
         project.frame.setflags(write=True)
+    project.document.undo()
+    assert not project.document.marks
+
+
+@pytest.mark.parametrize('shape,dtype', [((720, 1280, 3), np.uint8), ((1080, 1920, 3), np.uint16),
+                                         ((1080, 1920), np.uint8)])
+def test_snapshot_rejects_non_native_rgb(shape, dtype):
+    with pytest.raises(ValueError):
+        MarkerProject(np.zeros(shape, dtype))
+
+
+@pytest.mark.parametrize('kwargs', [{'source_kind': 'file'}, {'source_identity': 'rtsp://user:secret@cam/live'},
+                                     {'source_identity': 'camera\n1'}, {'source_identity': 'x' * 257}])
+def test_snapshot_rejects_invalid_source(kwargs):
+    with pytest.raises(ValueError):
+        MarkerProject(np.zeros((1080, 1920, 3), np.uint8), **kwargs)
+
+
+def test_keep_fitted_frame_sets_separate_from_latest_scan():
+    project = MarkerProject(np.zeros((1080, 1920, 3), np.uint8))
+    project.scan = ScanRecord(('d', 'e', 'f'), b'previous fit', asset_directories=('a', 'b', 'c'))
+    assert project.scan.asset_directories == ('a', 'b', 'c')
+    assert project.scan.directories == ('d', 'e', 'f')
+    with pytest.raises(ValueError):
+        ScanRecord(('d', 'e', 'f'), asset_directories=('a', '', 'c'))

@@ -3,20 +3,26 @@ from __future__ import annotations
 import json
 import re
 import time
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
+import cv2
 import numpy as np
-from PySide6.QtCore import Qt, Signal, QTimer
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtCore import Qt, Signal, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QImage, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QGroupBox, QHBoxLayout, QLabel, QMessageBox,
+    QCheckBox, QComboBox, QDialog, QFileDialog, QGroupBox, QHBoxLayout, QLabel, QMessageBox,
     QPushButton, QSizePolicy, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from noise_detect.defects.cal import parse_cal, save_cal
 from noise_detect.defects.frame_capture import FrameCapture, read_frame
-from noise_detect.defects.project import MarkerProject, load_project, save_project
+from noise_detect.defects import flatfield as ff, scan_files
+from noise_detect.defects.marking import MarkerProject, ScanRecord
+from noise_detect.defects.storage import atomic_write
+from noise_detect.ui.flatfield_scan_dialog import NATIVE_TEXT, ScanDialog
+from noise_detect.ui.flatfield_replay_dialog import ReplayDialog, validate_replay_asset
 from noise_detect.ui.marker_canvas import MarkerCanvas
 from noise_detect.ui.theme import (
     apply_theme,
@@ -27,15 +33,45 @@ from noise_detect.ui.theme import (
 )
 
 
+def prepare_table_export(path: Path, suffix: str) -> Path | None:
+    """Reject accidental image/blob replacement and preserve a previous external table."""
+    if (path.suffix.lower() != suffix or path.is_symlink()
+            or re.fullmatch(r'flatfield-[0-9a-f]{64}\.npz', path.name)):
+        raise ValueError(f'请选择独立的 {suffix} 输出文件，不要覆盖输入图像或工程资源。')
+    if path.exists():
+        backup = path.with_name(f'{path.name}.{uuid4().hex[:12]}.bak')
+        atomic_write(backup, path.read_bytes())
+        return backup
+    return None
+
+
 class MarkerPanel(QWidget):
     frozen = Signal()
     recapture_requested = Signal()
     capture_changed = Signal(object)
+    reload_preview_feedback = Signal(str)
 
-    def __init__(self, parent=None):
+    output_requested = Signal()
+    LEVELS = {'low': '低', 'mid': '中', 'high': '高'}
+
+    def __init__(self, parent=None, *, output_root: Path = Path('output')):
         super().__init__(parent)
         self.project: MarkerProject | None = None
-        self.project_path: Path | None = None
+        self._exported_marks = {}
+        self.output_root = Path(output_root)
+        self.device_name = '相机'
+        self.task_directory: Path | None = None
+        self._task_origin = None
+        self.level_paths: dict[str, Path] = {}
+        self._capture_level: str | None = None
+        self.current_asset: ff.FlatfieldAsset | None = None
+        self.current_asset_path: Path | None = None
+        self._current_bytes: bytes | None = None
+        self._fitted_dirs = ()
+        self._verification_confirmed = False
+        self._verify_after: float | None = None
+        self.verification_path: Path | None = None
+        self.verification_frames: tuple[np.ndarray, np.ndarray] | None = None
         self.source_kind = 'usb'
         self.source_identity: str | None = None
         self._preview: np.ndarray | None = None
@@ -52,15 +88,14 @@ class MarkerPanel(QWidget):
         root.setContentsMargins(0, 8, 0, 0)
         root.setSpacing(8)
 
-        source_group = QGroupBox("画面采集与标记工程")
+        source_group = QGroupBox("画面采集与校正")
         source_card_layout = QVBoxLayout(source_group)
 
         capture_row = QHBoxLayout()
         capture_row.setSpacing(6)
         capture_tag = QLabel("画面采集：")
         set_label_role(capture_tag, "statusNeutral")
-        self.freeze_button = QPushButton('抓取单帧')
-        set_button_role(self.freeze_button, "primary")
+        self.freeze_button = QPushButton('抓取单帧（手工标记）')
         self.freeze_button.setToolTip(
             '抓取当前 1920×1080 实时帧作为参考画面并自动释放视频源，随后可开展人工缺陷标记（非 1920×1080 分辨率仅支持预览）'
         )
@@ -90,54 +125,110 @@ class MarkerPanel(QWidget):
             capture_tag,
             self.freeze_button,
             self.recapture_button,
-            QLabel('时长：'),
-            self.duration_spin,
             self.capture_button,
-            self.stop_capture_button,
             self.open_capture_button,
         ):
             capture_row.addWidget(widget)
         capture_row.addStretch(1)
-        source_card_layout.addLayout(capture_row)
 
         project_row = QHBoxLayout()
         project_row.setSpacing(6)
-        project_tag = QLabel("工程与校正表：")
+        project_tag = QLabel("硬点校正表：")
         set_label_role(project_tag, "statusNeutral")
-        self.save_button = QPushButton('保存工程')
-        self.save_button.setToolTip(
-            '将当前参考画面、人工缺陷标记及撤销历史保存至标记工程目录，以便后续继续编辑'
-        )
-        self.load_button = QPushButton('加载工程')
-        self.load_button.setToolTip('从已保存的标记工程目录恢复参考画面与人工缺陷标记')
         self.import_button = QPushButton('导入 .cal')
         self.import_button.setToolTip(
             '导入 1920×1080 缺陷校正表（BAD_PIXELS_V1），支持替换或合并当前缺陷标记'
         )
         self.export_button = QPushButton('导出 .cal')
-        set_button_role(self.export_button, "primary")
         self.export_button.setToolTip(
-            '将当前非空缺陷标记导出为相机端协议兼容的 1920×1080 缺陷校正表（.cal）；导出操作不会改变标记工程的保存状态'
+            '导出非空硬点中心至 BAD_PIXELS_V1 文件。不上传，区域掩膜不进入此表。'
         )
         self.capture_status = QLabel('连续抓帧仅支持 1920×1080 无损 BMP 帧集；30 FPS 约占 178 MiB/s，请预留充足磁盘空间。')
         set_label_role(self.capture_status, "muted")
         self.capture_status.setWordWrap(True)
         for widget in (
             project_tag,
-            self.save_button,
-            self.load_button,
             self.import_button,
             self.export_button,
         ):
             project_row.addWidget(widget)
+        self.deploy_button = QPushButton('通过 ADB 部署校正表…')
+        project_row.addWidget(self.deploy_button)
+        self.deploy_button.clicked.connect(self.deploy_interactive)
         project_row.addStretch(1)
-        source_card_layout.addLayout(project_row)
+
+        task_row = QHBoxLayout()
+        self.output_button = QPushButton('选择输出目录…')
+        self.output_button.clicked.connect(self.output_requested)
+        self.new_task_button = QPushButton('新建扫描任务')
+        self.new_task_button.clicked.connect(self.start_new_task)
+        self.open_task_button = QPushButton('打开任务目录')
+        self.open_task_button.clicked.connect(self.open_task_directory)
+        self.task_label = QLabel()
+        self.task_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.task_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        for button in (self.output_button, self.new_task_button, self.open_task_button):
+            task_row.addWidget(button)
+        task_row.addWidget(self.task_label, 1)
+        source_card_layout.addLayout(task_row)
+
+        levels_row = QHBoxLayout()
+        levels_row.addWidget(QLabel('均匀屏采集：'))
+        self.level_buttons = {}
+        self.level_labels = {}
+        for level, text in self.LEVELS.items():
+            button = QPushButton(f'采集{text}亮度')
+            button.clicked.connect(lambda checked=False, key=level: self.start_level_capture(key))
+            label = QLabel('未采集')
+            label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            self.level_buttons[level] = button
+            self.level_labels[level] = label
+            levels_row.addWidget(button)
+            levels_row.addWidget(label, 1)
+        levels_row.addWidget(QLabel('时长：'))
+        levels_row.addWidget(self.duration_spin)
+        levels_row.addWidget(self.stop_capture_button)
+        source_card_layout.addLayout(levels_row)
+        scan_row = QHBoxLayout()
+        scan_row.addWidget(QLabel('平场标定：'))
+        self.scan_button = QPushButton('扫描低 / 中 / 高帧集…')
+        self.asset_button = QPushButton('选择外部 NPZ…')
+        self.verify_button = QPushButton('抓取独立验证帧')
+        set_button_role(self.scan_button, 'primary')
+        set_button_role(self.verify_button, 'primary')
+        self.replay_button = QPushButton('离线预览 / 批处理…')
+        for button, slot in ((self.scan_button, self.scan_interactive), (self.asset_button, self.choose_external_asset),
+                             (self.verify_button, self.request_verification), (self.replay_button, self.replay_interactive)):
+            button.clicked.connect(slot)
+            scan_row.addWidget(button)
+        scan_row.addStretch(1)
+        source_card_layout.addLayout(scan_row)
+        self.verification_tools = QWidget()
+        self.verification_tools.hide()
+        compare_row = QHBoxLayout(self.verification_tools)
+        compare_row.setContentsMargins(0, 0, 0, 0)
+        self.verification_toggle = QCheckBox('显示校正图（取消勾选查看原图）')
+        self.verification_toggle.toggled.connect(self.render_verification)
+        self.save_corrected_button = QPushButton('另存校正结果')
+        self.save_corrected_button.clicked.connect(self.save_corrected_result)
+        self.continue_button = QPushButton('继续实时预览')
+        self.continue_button.clicked.connect(self.continue_preview)
+        for widget in (self.verification_toggle, self.save_corrected_button, self.continue_button):
+            compare_row.addWidget(widget)
+        compare_row.addStretch(1)
+        source_card_layout.addWidget(self.verification_tools)
         source_card_layout.addWidget(self.capture_status)
         configure_group_box(source_group)
         root.addWidget(source_group)
 
-        tools_group = QGroupBox("参考帧与标记工具")
+        self.manual_toggle = QCheckBox('人工标记、离线帧集与校正表部署')
+        root.addWidget(self.manual_toggle)
+        tools_group = QGroupBox('人工标记工具')
+        self.manual_toggle.toggled.connect(tools_group.setVisible)
+        tools_group.hide()
         tools_card_layout = QVBoxLayout(tools_group)
+        tools_card_layout.addLayout(capture_row)
+        tools_card_layout.addLayout(project_row)
 
         gallery = QHBoxLayout()
         gallery.setSpacing(6)
@@ -220,7 +311,7 @@ class MarkerPanel(QWidget):
         self.preview_label = QLabel(
             '请在顶部选择 USB / RTSP 视频源并点击“打开设备”以预览实时画面；\n'
             '如需“抓取单帧”或“连续抓帧”，须输出 1920×1080 画面（选“设备默认”时将优先请求 1920×1080）。\n'
-            '亦可直接点击“加载工程”或“打开帧集”继续编辑。'
+            '也可点击“打开帧集”离线标记，或选择三组已有帧集进行扫描。'
         )
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_label.setMinimumSize(480, 260)
@@ -234,13 +325,14 @@ class MarkerPanel(QWidget):
         footer = QHBoxLayout()
         footer.setSpacing(10)
         self.status_label = QLabel(
-            '支持任意所选分辨率预览；抓取单帧、连续抓帧及导出缺陷校正表（.cal）均要求实际 1920×1080 画面与原始像素坐标（不作缩放转换）。'
+            '采集低、中、高三档 → 扫描复核 → 抓取独立验证帧。原图保存在本轮任务的 verify 目录。'
         )
         set_label_role(self.status_label, "statusNeutral")
         self.pixel_label = QLabel('操作：滚轮缩放 · 中键平移 · Shift+左键精确删除')
         set_label_role(self.pixel_label, "metricValue")
+        self.status_label.setWordWrap(True)
         footer.addWidget(self.status_label, 1)
-        footer.addWidget(self.pixel_label)
+        tools_card_layout.addWidget(self.pixel_label)
         root.addLayout(footer)
         self.capture_button.clicked.connect(self.start_capture_interactive)
         self.stop_capture_button.clicked.connect(self.stop_capture)
@@ -251,8 +343,6 @@ class MarkerPanel(QWidget):
         self.brush_spin.valueChanged.connect(self._tool_changed)
         self.freeze_button.clicked.connect(self.freeze)
         self.recapture_button.clicked.connect(self.recapture_requested)
-        self.save_button.clicked.connect(self.save_interactive)
-        self.load_button.clicked.connect(self.load_interactive)
         self.import_button.clicked.connect(self.import_interactive)
         self.export_button.clicked.connect(self.export_interactive)
         self.undo_button.clicked.connect(lambda: self.edit_history(False))
@@ -265,6 +355,98 @@ class MarkerPanel(QWidget):
         self.canvas.hovered.connect(self.pixel_label.setText)
         self.canvas.changed.connect(self.update_status)
         self.update_status()
+
+    def _clear_verification(self) -> None:
+        self._verify_after = None
+        self.verification_path = None
+        self.verification_frames = None
+        self.verification_tools.hide()
+        self.stack.setCurrentWidget(self.preview_label if self._previewing else self.canvas)
+
+    def _reset_task(self) -> None:
+        self.task_directory = None
+        self._task_origin = None
+        self.level_paths.clear()
+        self.current_asset_path = self.current_asset = self._current_bytes = None
+        self._fitted_dirs = ()
+        self._verification_confirmed = False
+        self._clear_verification()
+        if self.project is not None:
+            self.project.scan = None
+        self.capture_status.setText('尚未生成当前区域校正包。')
+        self.update_status()
+
+    def set_output_root(self, root: Path) -> None:
+        root = Path(root)
+        if root != self.output_root:
+            if self.frame_capture is not None:
+                raise ValueError('请等待采集写入结束后更改输出目录。')
+            self.output_root = root
+            self._reset_task()
+
+    def set_source(self, kind: str, identity: str | None, device_name: str, *, mode=None) -> None:
+        key = (kind, identity, device_name, mode)
+        if key != getattr(self, '_source_key', None):
+            if self.frame_capture is not None:
+                raise ValueError('请等待采集写入结束后切换来源。')
+            # A locally selected NPZ can precede the first selection of its USB
+            # camera. Keep that run only, never a previous live acquisition.
+            attach_external = (self._preview is None and not self.source_identity and not self.level_paths
+                               and self.current_asset is not None and self._task_origin == (kind, identity))
+            self._preview = None
+            self.source_kind, self.source_identity, self.device_name = kind, identity, device_name
+            self._source_key = key
+            if attach_external:
+                self._verification_confirmed = False
+                self._clear_verification()
+                self.update_status()
+            else:
+                self._reset_task()
+
+    def _ensure_task(self, origin, name: str) -> Path:
+        if self.task_directory is None or self._task_origin != origin:
+            directory = scan_files.new_task(self.output_root, name)
+            self._reset_task()
+            self.task_directory = directory
+            self._task_origin = origin
+            self.update_status()
+        return self.task_directory
+
+    def start_new_task(self) -> None:
+        if not self.confirm_discard():
+            return
+        try:
+            directory = scan_files.new_task(self.output_root, self.device_name)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, '无法新建任务', str(error))
+            return
+        self._reset_task()
+        self.task_directory = directory
+        self._task_origin = (self.source_kind, self.source_identity)
+        self._clear_gallery()
+        self.project = None
+        self._exported_marks = {}
+        self._previewing = True
+        self.stack.setCurrentWidget(self.preview_label)
+        self.update_status()
+
+    def open_task_directory(self) -> None:
+        if self.task_directory and not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.task_directory.resolve()))):
+            QMessageBox.warning(self, '无法打开任务目录', str(self.task_directory))
+
+    def start_level_capture(self, level: str) -> None:
+        if not self.level_buttons[level].isEnabled():
+            return
+        try:
+            task = self._ensure_task((self.source_kind, self.source_identity), self.device_name)
+            directory = task / level
+            index = 1
+            while directory.exists():
+                index += 1
+                directory = task / f'{level}-{index:03d}'
+            self.start_capture(directory, level=level)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, '无法开始采集', str(error))
 
     def _clear_gallery(self) -> None:
         self.frame_combo.blockSignals(True)
@@ -284,18 +466,19 @@ class MarkerPanel(QWidget):
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, '无法开始采集', str(error))
 
-    def start_capture(self, directory: Path) -> None:
-        if self.frame_capture is not None or not self.capture_button.isEnabled():
+    def start_capture(self, directory: Path, *, level: str | None = None) -> None:
+        if self.frame_capture is not None or not self._live_ready():
             return
         capture = FrameCapture(directory, self.duration_spin.value(),
                                source_kind=self.source_kind, source_identity=self.source_identity)
-        self._clear_gallery()
+        self._capture_level = level
+        if level is None:
+            self._clear_gallery()
         self.frame_capture = capture
         self.freeze_button.setEnabled(False)
         self.capture_button.setEnabled(False)
         self.stop_capture_button.setEnabled(True)
         self.duration_spin.setEnabled(False)
-        self.load_button.setEnabled(False)
         self.open_capture_button.setEnabled(False)
         capture.finished.connect(self._capture_finished)
         self.capture_changed.emit(capture)
@@ -335,12 +518,12 @@ class MarkerPanel(QWidget):
         self.capture_changed.emit(None)
         self.stop_capture_button.setEnabled(False)
         self.duration_spin.setEnabled(True)
-        self.load_button.setEnabled(True)
         self.open_capture_button.setEnabled(True)
-        self.capture_status.setText(
-            f'{capture.error or "采集完成"} · {len(capture.frames)} 张 · {capture.directory}'
-        )
-        if capture.frames:
+        level, self._capture_level = self._capture_level, None
+        if level is not None:
+            if capture.frames and not capture.error:
+                self.level_paths[level] = capture.directory
+        elif capture.frames:
             try:
                 self.open_capture(capture.directory)
             except (OSError, ValueError) as error:
@@ -387,8 +570,9 @@ class MarkerPanel(QWidget):
             raise ValueError('帧集清单格式无效。') from error
         self._clear_gallery()
         self._frame_paths = paths
+        self._reset_task()
         self.project = project
-        self.project_path = None
+        self._exported_marks = {}
         self.frame_combo.blockSignals(True)
         for index, entry in enumerate(payload['frames']):
             self.frame_combo.addItem(f'{index + 1}/{len(paths)} · {entry["file"]}')
@@ -414,6 +598,8 @@ class MarkerPanel(QWidget):
             return
         # Keep the exact document (including undo/redo) when changing the reference image.
         replacement.document = self.project.document
+        replacement.scan = self.project.scan
+        replacement.native_confirmed = self.project.native_confirmed
         self.project = replacement
         self._selected_frame = index
         transform = self.canvas.transform()
@@ -434,26 +620,43 @@ class MarkerPanel(QWidget):
         if not self.confirm_discard():
             return False
         self._clear_gallery()
+        self.project = None
+        self._exported_marks = {}
         self._previewing = True
         self._preview = None
-        self.freeze_button.setEnabled(False)
-        self.capture_button.setEnabled(False)
+        self._clear_verification()
         self.stack.setCurrentWidget(self.preview_label)
+        self.update_status()
         return True
 
-    def set_preview(self, frame: np.ndarray) -> None:
-        if not self._previewing:
-            return
-        self._preview = frame
+    def _live_ready(self) -> bool:
+        return (self._preview is not None and self._preview.dtype == np.uint8
+                and self._preview.shape == (1080, 1920, 3))
+
+    def _render_rgb(self, frame: np.ndarray) -> None:
         height, width = frame.shape[:2]
-        valid = frame.dtype == np.uint8 and frame.shape == (1080, 1920, 3)
-        self.freeze_button.setEnabled(valid and self.frame_capture is None)
-        self.capture_button.setEnabled(valid and self.frame_capture is None)
         image = QImage(frame.data, width, height, frame.strides[0], QImage.Format.Format_RGB888)
         self.preview_label.setPixmap(QPixmap.fromImage(image).scaled(
             self.preview_label.size(), Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.FastTransformation,
         ))
+
+    def set_preview(self, frame: np.ndarray, *, captured_at: float | None = None) -> None:
+        was_ready = self._live_ready()
+        self._preview = frame
+        valid = self._live_ready()
+        if valid != was_ready:
+            self._verification_confirmed = False
+            if not valid and self.verification_frames is not None:
+                self._clear_verification()
+                self.capture_status.setText('实时画面几何已改变，验证对照已结束。')
+            self.update_status()
+        if self._verify_after is not None and (captured_at if captured_at is not None else time.monotonic()) > self._verify_after:
+            self._complete_verification(frame)
+        if self.verification_frames is not None or not self._previewing:
+            return
+        height, width = frame.shape[:2]
+        self._render_rgb(frame)
         self.status_label.setText(
             f'当前预览：{width} × {height}'
             + ('（符合 1920 × 1080，可执行抓帧与缺陷标记）'
@@ -464,19 +667,24 @@ class MarkerPanel(QWidget):
 
     def clear_preview(self) -> None:
         self._preview = None
+        self._verification_confirmed = False
+        if self._verify_after is not None or self.verification_frames is not None:
+            self.capture_status.setText('设备已断开，实时验证已结束。')
         self.freeze_button.setEnabled(False)
         self.capture_button.setEnabled(False)
         if self.frame_capture is not None:
             self.frame_capture.finish(error='视频源已关闭，连续抓帧已提前终止。')
+        self._clear_verification()
         if self._previewing:
             self.preview_label.setText('视频源已关闭，请重新打开设备。')
+        self.update_status()
 
     def freeze(self) -> None:
-        if self._preview is None or not self.freeze_button.isEnabled():
+        if self._preview is None or not self.freeze_button.isEnabled() or not self.confirm_discard():
             return
         self.project = MarkerProject(self._preview, source_kind=self.source_kind,
                                      source_identity=self.source_identity)
-        self.project_path = None
+        self._exported_marks = {}
         self._show_project()
         self.frozen.emit()
 
@@ -491,86 +699,62 @@ class MarkerPanel(QWidget):
         self.update_status()
 
     def update_status(self) -> None:
-        available = self.project is not None and self.frame_capture is None
-        for widget in (self.save_button, self.import_button, self.export_button, self.undo_button, self.redo_button):
-            widget.setEnabled(available)
-        if available:
+        idle = self.frame_capture is None and self._verify_after is None and self.verification_frames is None
+        available = self.project is not None and idle
+        live = self._live_ready() and idle
+        self.freeze_button.setEnabled(live)
+        self.capture_button.setEnabled(live)
+        self.open_capture_button.setEnabled(idle)
+        for level, button in self.level_buttons.items():
+            button.setEnabled(live)
+            path = self.level_paths.get(level)
+            self.level_labels[level].setText(path.name if path else '未采集')
+            self.level_labels[level].setToolTip(str(path) if path else '尚无完整帧集')
+        location = (f'任务：{self.task_directory}' if self.task_directory else f'输出根目录：{self.output_root}')
+        self.task_label.setText(location)
+        self.task_label.setToolTip(location)
+        self.open_task_button.setEnabled(self.task_directory is not None)
+        for button in (self.output_button, self.new_task_button, self.scan_button, self.replay_button, self.asset_button):
+            button.setEnabled(idle)
+        self.verify_button.setEnabled(self._live_ready() and self.current_asset is not None
+                                      and self.frame_capture is None and self._verify_after is None)
+        self.verify_button.setText('抓取下一张验证帧' if self.verification_frames is not None else '抓取独立验证帧')
+        self.verify_button.setToolTip(str(self.current_asset_path or '先生成或选择 PC 区域校正包'))
+        native_source = bool(available and self.project.source_kind == 'usb' and self.project.source_identity)
+        self.deploy_button.setEnabled(idle and (native_source or self.project is None))
+        self.export_button.setEnabled(bool(available and self.project.document.marks))
+        for widget in (self.import_button, self.undo_button, self.redo_button):
+            widget.setEnabled(available and not self._previewing)
+        self.verification_tools.setVisible(self.verification_frames is not None)
+        if available and not self._previewing:
             marks = self.project.document.marks
             bright = sum(kind == 1 for kind in marks.values())
             self.status_label.setText(
                 f'1920 × 1080 · 已标记 {len(marks)} 处（亮点 {bright} / 暗点 {len(marks) - bright}）'
-                + (' · 标记工程未保存' if self.project.dirty else ' · 标记工程已保存')
+                + (' · 硬点未导出' if self.has_unexported_marks() else '')
             )
-            set_label_role(
-                self.status_label,
-                "statusWarning" if self.project.dirty else "statusSuccess",
-            )
+            set_label_role(self.status_label, 'statusWarning' if self.has_unexported_marks() else 'statusSuccess')
 
     def edit_history(self, redo: bool) -> None:
         if self.project is not None:
             (self.project.document.redo if redo else self.project.document.undo)()
             self.canvas.refresh_marks()
 
-    def save_to(self, path: Path) -> None:
-        if self.project is None:
-            raise ValueError('请先抓取参考画面或加载标记工程。')
-        save_project(path, self.project)
-        self.project_path = path
-        self.update_status()
-
-    def load_from(self, path: Path) -> None:
-        project = load_project(path)
-        self._clear_gallery()
-        self.project = project
-        self.project_path = path
-        self._show_project()
-        self.frozen.emit()
-
-    def save_interactive(self) -> bool:
-        if self.project is None:
-            return False
-        path = self.project_path
-        if path is None:
-            selected = QFileDialog.getExistingDirectory(self, '选择标记工程保存目录（建议新建独立目录）')
-            if not selected:
-                return False
-            path = Path(selected)
-            if (path / 'project.json').exists() and QMessageBox.question(
-                self, '覆盖标记工程', '目标目录已存在标记工程，是否确认覆盖？'
-            ) != QMessageBox.StandardButton.Yes:
-                return False
-        try:
-            self.save_to(path)
-            return True
-        except (OSError, ValueError) as error:
-            QMessageBox.warning(self, '保存失败', str(error))
-            return False
+    def has_unexported_marks(self) -> bool:
+        return bool(self.project and self.project.document.marks != self._exported_marks)
 
     def confirm_discard(self) -> bool:
         if self.frame_capture is not None:
             QMessageBox.information(self, '采集进行中', '请先停止连续抓帧，并等待图像写入完成。')
             return False
-        if self.project is None or not self.project.dirty:
+        if not self.has_unexported_marks():
             return True
         answer = QMessageBox.question(
-            self, '未保存标记工程', '当前标记工程尚未保存，是否先保存后再继续？',
-            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+            self, '硬点未导出', '当前硬点与最近导出的 .cal 不同。仍要继续吗？取消后可先导出 .cal。',
+            QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
         )
-        if answer == QMessageBox.StandardButton.Save:
-            return self.save_interactive()
         return answer == QMessageBox.StandardButton.Discard
-
-    def load_interactive(self):
-        if not self.confirm_discard():
-            return
-        selected = QFileDialog.getExistingDirectory(self, '选择标记工程目录')
-        if not selected:
-            return
-        try:
-            self.load_from(Path(selected))
-        except (OSError, ValueError) as error:
-            QMessageBox.warning(self, '加载失败', str(error))
 
     def import_interactive(self):
         if self.project is None:
@@ -598,14 +782,225 @@ class MarkerPanel(QWidget):
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, '导入失败', str(error))
 
+    def scan_interactive(self):
+        if not self.scan_button.isEnabled():
+            return
+        current = self.project
+        previous = current.scan if current else None
+        dialog = ScanDialog(self, current)
+        if all(key in self.level_paths for key in self.LEVELS):
+            for field, key in zip(dialog.paths, self.LEVELS):
+                field.setText(str(self.level_paths[key]))
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            reviewed = dialog.project
+            if reviewed is None or reviewed.scan is None:
+                return
+            record: ScanRecord = reviewed.scan
+            origin = reviewed.source_kind, reviewed.source_identity
+            if self._preview is not None and origin != (self.source_kind, self.source_identity):
+                raise ValueError('帧集与当前视频源设备不匹配，未采用本次结果。')
+            if current is None:
+                self._clear_gallery()
+                self._exported_marks = {}
+            self.project = reviewed
+            # Hard-only merges deliberately retain the old bytes object. Such a
+            # merge is not a new soft fit, even when it used the same directories.
+            if record.asset is not None and (previous is None or record.asset is not previous.asset):
+                try:
+                    name = self.device_name if self._preview is not None else reviewed.source_identity or '离线帧集'
+                    self._publish_run(record.asset, record.asset_directories or record.directories, origin, name)
+                    reviewed.scan = replace(record, soft_export=str(self.current_asset_path))
+                except (OSError, ValueError):
+                    reviewed.scan = previous
+                    raise
+                self.capture_status.setText(f'新区域包已保存：{self.current_asset_path}')
+            else:
+                if self._task_origin is not None and self._task_origin != origin:
+                    self._reset_task()
+                    reviewed.scan = record
+                self.capture_status.setText('本次仅保留硬点，未生成新的区域校正包。')
+            self._show_review()
+        except (OSError, ValueError) as error:
+            if self.project is not None:
+                self._show_review()
+            QMessageBox.warning(self, '扫描结果未发布', str(error))
+        finally:
+            dialog.deleteLater()
+
+    def _show_review(self):
+        # Keep receiving original frames for the next independent verification;
+        # the editable reference itself stays frozen and the camera stays open.
+        self._previewing = False
+        self.canvas.set_project(self.project)
+        self.stack.setCurrentWidget(self.canvas)
+        self.canvas.fit_image()
+        self.update_status()
+
+    def _publish_run(self, data, fitted_dirs, origin, name):
+        task = self.task_directory if self._task_origin == origin else None
+        if task is None:
+            task = scan_files.new_task(self.output_root, name)
+        path, asset = scan_files.new_run(task, data)
+        validate_replay_asset(asset)
+        if (asset.source_kind, asset.source_identity) != origin:
+            raise ValueError('区域校正包来源与当前任务不匹配。')
+        if task != self.task_directory:
+            self._reset_task()
+            self.task_directory, self._task_origin = task, origin
+        self._verification_confirmed = False
+        self._clear_verification()
+        self.current_asset_path, self.current_asset = path, asset
+        self._current_bytes = data
+        self._fitted_dirs = tuple(fitted_dirs)
+        self.update_status()
+
+    def load_external_asset(self, path: Path):
+        path = Path(path)
+        asset = ff.load_asset(path)
+        validate_replay_asset(asset)
+        origin = asset.source_kind, asset.source_identity
+        if self._preview is not None and origin != (self.source_kind, self.source_identity):
+            raise ValueError('区域校正包与实时设备不匹配。')
+        if self.project and origin != (self.project.source_kind, self.project.source_identity):
+            raise ValueError('区域校正包与当前标记来源不匹配。')
+        name = self.device_name if self._preview is not None else asset.source_identity
+        self._publish_run(path.read_bytes(), (), origin, name)
+        self.capture_status.setText(f'已选择外部包：{path} · 本次验证使用 {self.current_asset_path}')
+
+    def choose_external_asset(self):
+        name, _ = QFileDialog.getOpenFileName(self, '选择 PC 区域校正包', '', '区域校正包 (*.npz)')
+        if name:
+            try:
+                self.load_external_asset(Path(name))
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(self, '无法使用区域包', str(error))
+
+    def _check_verification(self):
+        asset = self.current_asset
+        if asset is None or self.current_asset_path is None:
+            raise ValueError('请先生成或选择 PC 区域校正包。')
+        if (not self._live_ready() or self.source_kind != 'usb' or not self.source_identity
+                or (self.source_kind, self.source_identity) != (asset.source_kind, asset.source_identity)):
+            raise ValueError('验证需要同一可识别 USB 设备的原生 1920×1080 RGB 实时画面。')
+
+    def request_verification(self):
+        if self.frame_capture is not None or self._verify_after is not None:
+            return
+        try:
+            self._check_verification()
+            if not self._verification_confirmed and QMessageBox.question(self, '确认独立验证帧', f'当前 USB 设备：{self.source_identity}\n{NATIVE_TEXT}\n'
+                                    '已移除拟合用画面，并确认当前 RGB 解码条件相同？',
+                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+            self._check_verification()  # The source may have closed during the confirmation.
+            self._verification_confirmed = True
+            self._clear_verification()
+            self._verify_after = time.monotonic()
+            self.capture_status.setText('等待请求之后到达的下一张原始帧……')
+            self.update_status()
+        except ValueError as error:
+            QMessageBox.warning(self, '无法验证', str(error))
+
+    def _complete_verification(self, frame):
+        self._verify_after = None
+        self.verification_path = None
+        try:
+            self._check_verification()
+            original = frame.copy()
+            path = scan_files.save_verification(self.current_asset_path.parent, original)
+            self.verification_path = path
+            corrected = ff.apply_asset(original, self.current_asset, source_identity=self.source_identity)
+            self.verification_frames = original, corrected
+            self.stack.setCurrentWidget(self.preview_label)
+            self.verification_toggle.setChecked(False)
+            self.render_verification()
+            self.capture_status.setText(f'独立原图已保存：{path} · 设备仍连接。')
+        except (OSError, ValueError, RuntimeError, cv2.error) as error:
+            note = f'原图已保留：{self.verification_path}。' if self.verification_path else '未保存原图。'
+            self.capture_status.setText(f'独立帧验证失败：{error} · {note}可重新抓取。')
+            QMessageBox.warning(self, '独立帧验证失败', f'{error}\n{note}')
+        self.update_status()
+
+    def render_verification(self):
+        if self.verification_frames is not None:
+            self._render_rgb(self.verification_frames[int(self.verification_toggle.isChecked())])
+
+    def save_corrected_result(self):
+        if self.verification_frames is not None and self.verification_path is not None:
+            try:
+                path = scan_files.save_corrected(self.verification_path, self.verification_frames[1])
+                self.capture_status.setText(f'校正副本已保存：{path} · 原图未修改。')
+                return path
+            except (ValueError, OSError, cv2.error) as error:
+                QMessageBox.warning(self, '校正副本保存失败', str(error))
+
+    def continue_preview(self):
+        self._previewing = True
+        self._clear_verification()
+        if self._preview is not None:
+            self.set_preview(self._preview)
+        self.update_status()
+
+    def replay_interactive(self):
+        dialog = ReplayDialog(self, self.current_asset, self._fitted_dirs)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
+    def confirm_native(self, *, local_export=False):
+        project = self.project
+        if not project or not project.document.marks:
+            QMessageBox.warning(self, '无法导出 / 部署', '需要已冻结的参考帧和非空的硬坏点表。')
+            return False
+        if project.source_kind != 'usb' or not project.source_identity:
+            if local_export and not project.scan:
+                return QMessageBox.question(
+                    self, '仅导出本地人工表', '未知设备或 RTSP 来源不能验证设备，不可通过本工具部署。\n'
+                    + NATIVE_TEXT + '\n仅在能人工确认时继续将手工标记另存为本地 V1 表；截图、几何未知时请取消。',
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+                ) == QMessageBox.StandardButton.Yes
+            QMessageBox.warning(self, '仅限预览', '需要可识别的原生 USB 采集设备；未知来源或截图不能生成可部署表。')
+            return False
+        if not project.native_confirmed:
+            answer = QMessageBox.question(self, '确认原始像素坐标', f'设备：{project.source_identity}\n{NATIVE_TEXT}\n是否确认？不确定请选“否”。',
+                                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+            project.native_confirmed = True
+            self.update_status()
+        return True
+
+    def deploy_interactive(self):
+        from noise_detect.ui.adb_deploy_dialog import open_deploy_dialog
+        if not self.deploy_button.isEnabled():
+            return
+        marks = self.project.document.marks if self.project else {}
+        identity = (self.project.source_identity if self.project else
+                    self.current_asset.source_identity if self.current_asset else None)
+        if marks and not self.confirm_native():
+            return
+        if self._current_bytes is None:
+            open_deploy_dialog(self, marks, identity)
+        elif self.current_asset.source_identity == identity:
+            open_deploy_dialog(self, marks, identity, self._current_bytes)
+
     def export_interactive(self):
-        if self.project is None:
+        if not self.confirm_native(local_export=True):
             return
         selected, _ = QFileDialog.getSaveFileName(self, '导出缺陷校正表（1920×1080）', 'bad_pixels_1920x1080.cal', '缺陷校正表 (*.cal)')
         if not selected:
             return
         try:
+            backup = prepare_table_export(Path(selected), '.cal')
             save_cal(Path(selected), self.project.document.marks)
-            self.status_label.setText('缺陷校正表已导出；当前标记工程的保存状态未发生变化。')
+            self._exported_marks = self.project.document.marks.copy()
+            if self.project.scan:
+                self.project.scan = replace(self.project.scan, cal_export=str(Path(selected).resolve()))
+            self.update_status()
+            self.capture_status.setText(f'硬坏点表已导出：{selected}；未部署。' + (f' · 原表备份：{backup}' if backup else ''))
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, '导出失败', str(error))

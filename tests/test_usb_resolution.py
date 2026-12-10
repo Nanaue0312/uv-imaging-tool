@@ -353,7 +353,6 @@ def test_marker_tab_uses_selected_usb_resolution_and_gates_capture_on_1080p(wind
     wait_for(lambda: instance.source_fps > 0 and instance.resolution == (1280, 720))
     assert captures[0].requests[:2] == [(cv2.CAP_PROP_FRAME_WIDTH, 1280), (cv2.CAP_PROP_FRAME_HEIGHT, 720)]
     assert not instance.usb_resolution_combo.isEnabled()
-    assert not instance.marker_panel.freeze_button.isEnabled()
     assert not instance.marker_panel.capture_button.isEnabled()
     assert '1920 × 1080' in instance.usb_resolution_status.text()
 
@@ -362,7 +361,7 @@ def test_marker_tab_uses_selected_usb_resolution_and_gates_capture_on_1080p(wind
     assert instance.usb_resolution_combo.isEnabled()
     select_size(instance.usb_resolution_combo, None)
     instance.open_button.click()
-    wait_for(lambda: instance.marker_panel.freeze_button.isEnabled())
+    wait_for(lambda: instance.marker_panel.capture_button.isEnabled())
     assert captures[1].requests[:2] == [(cv2.CAP_PROP_FRAME_WIDTH, 1920), (cv2.CAP_PROP_FRAME_HEIGHT, 1080)]
     assert instance.resolution == (1920, 1080)
     assert instance.marker_panel.capture_button.isEnabled()

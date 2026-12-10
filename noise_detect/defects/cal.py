@@ -18,7 +18,7 @@ class CalImport:
 def serialize_cal(marks: Mapping[Point, int]) -> str:
     validated = validate_marks(marks)
     if not validated:
-        raise ValueError("零点校正表的相机端语义尚未确认，不能导出；可以保存空工程。")
+        raise ValueError("零点校正表的相机端语义尚未确认，不能导出。")
     return f"BAD_PIXELS_V1 1920 1080 {len(validated)}\n" + ''.join(
         f"{x} {y} {kind}\n" for (x, y), kind in sorted(validated.items())
     )
