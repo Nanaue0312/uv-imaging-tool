@@ -13,7 +13,7 @@ import uuid
 from .cal import serialize_cal
 from .document import Point
 from .flatfield import FlatfieldAsset
-from .region_table import compile_region_table
+from .region_table import compile_region_table, parse_region_table
 
 DIRECTORY = '/oem/usr/share'
 TARGET = f'{DIRECTORY}/bad_pixels_1920x1080.cal'
@@ -101,6 +101,32 @@ class Adb:
                                        board_y_domain=board_y_domain)
         return self._publish(payload, REGION_TARGET, device, source_identity, confirmed_serial, native_geometry_confirmed)
 
+    def deploy_region_binary(self, payload: bytes, device: Device) -> Receipt:
+        """Validate a compiled UVCRGN1 .bin payload, verify serial match, and publish via ADB."""
+        try:
+            info = parse_region_table(payload)
+        except ValueError as exc:
+            raise DeployError(str(exc)) from exc
+        if info.serial != device.serial:
+            raise DeployError(f'区域表绑定序列号（{info.serial}）与所选设备（{device.serial}）不一致，不允许上传。')
+        return self._publish_bytes(payload, REGION_TARGET, device)
+
+    def deploy_npz(self, asset: FlatfieldAsset, device: Device, *, board_y_domain: str = 'decoded-full') -> Receipt:
+        """Compile an arbitrary 1920x1080 NPZ asset for ``device`` and publish via ADB."""
+        try:
+            payload = compile_region_table(
+                asset,
+                {},
+                source_identity=asset.source_identity or device.serial,
+                confirmed_serial=device.serial,
+                native_geometry_confirmed=True,
+                board_y_domain=board_y_domain,
+                strict_source=False,
+            )
+        except ValueError as exc:
+            raise DeployError(str(exc)) from exc
+        return self._publish_bytes(payload, REGION_TARGET, device, source_identity=asset.source_identity)
+
     def _camera_service(self, device: Device, receipt: Receipt, *, restart: bool) -> None:
         # Bind the mutating command to the original transport, not a replacement
         # which happens to enumerate with the same serial after unplug/replug.
@@ -122,12 +148,17 @@ class Adb:
                   f'[ "${{sum%% *}}" = "{receipt.sha256}" ] || {{ echo TABLE_CHANGED; exit; }}; ')
         action = 'echo READY'
         if restart:
-            # shell-v1 may not return a remote exit status. Require a positive
-            # acknowledgement after the new process is up, not just init exit 0.
-            action = ('old=$(pidof rk_mpi_uvc); /etc/init.d/S21appinit restart && { '
+            # shell-v1 may not return a remote exit status. Detach with setsid so
+            # closing the ADB PTY does not send SIGHUP to the restarted service,
+            # and verify the new PID remains alive after a 1s settle window.
+            action = ('old=$(pidof rk_mpi_uvc); '
+                      'if command -v setsid >/dev/null 2>&1; then '
+                      'setsid /etc/init.d/S21appinit restart </dev/null >/dev/null 2>&1; '
+                      'else /etc/init.d/S21appinit restart; fi && { '
                       'n=0; while [ "$n" -lt 10 ]; do new=$(pidof rk_mpi_uvc); '
                       'if [ -f /tmp/uvc_app_ready ] && [ -n "$new" ] && [ "$old" != "$new" ]; then '
-                      'echo CAMERA_UP; exit; fi; n=$((n+1)); sleep 1; done; }')
+                      'sleep 1; [ "$(pidof rk_mpi_uvc)" = "$new" ] && { echo CAMERA_UP; exit; }; fi; '
+                      'n=$((n+1)); sleep 1; done; }')
         reply = self._command('-t', match[1], 'shell', guard + action).splitlines()
         result = reply[-1] if reply else ''
         if result == 'SHADOWED':
@@ -149,6 +180,9 @@ class Adb:
         if (not isinstance(source_identity, str) or not source_identity.strip()
                 or confirmed_serial != device.serial or native_geometry_confirmed is not True):
             raise DeployError('请核对采集来源、目标设备序列号和原生几何。')
+        return self._publish_bytes(payload, target, device, source_identity=source_identity)
+
+    def _publish_bytes(self, payload: bytes, target: str, device: Device, *, source_identity: str | None = None) -> Receipt:
         serial = device.serial
         if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]*', serial):
             raise DeployError('无效的 ADB 序列号。')
@@ -159,7 +193,8 @@ class Adb:
                 raise DeployError('目标设备已离线或连接已改变；请刷新并重新核对。')
             # UVC identifiers usually aren't ADB serials; don't guess by substring.
             # If the capture does name another online serial exactly, fail closed.
-            if any(d.serial == source_identity.strip() and d.serial != serial for d in online):
+            if (isinstance(source_identity, str) and source_identity.strip()
+                    and any(d.serial == source_identity.strip() and d.serial != serial for d in online)):
                 raise DeployError('采集来源标识匹配另一台在线设备，不能部署。')
 
         def shell(script):

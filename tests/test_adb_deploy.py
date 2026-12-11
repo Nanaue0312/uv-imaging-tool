@@ -209,6 +209,33 @@ def test_first_region_publish_keeps_cal_and_reports_region_only_rollback():
     assert receipt.backup is None and receipt.recovery().endswith(f'rm -f {REGION_TARGET}')
 
 
+def test_deploy_npz_and_region_binary_streamlined():
+    from dataclasses import replace
+    from test_region_table import sample_asset
+    from noise_detect.defects.adb_deploy import REGION_TARGET
+    from noise_detect.defects.region_table import compile_region_table
+
+    fake = FakeAdb(REGION_TARGET)
+    arbitrary = replace(sample_asset(sparse=True), source_kind=None, source_identity=None, geometry_confirmed=False)
+    receipt = Adb(fake).deploy_npz(arbitrary, BOARD, board_y_domain='y-limited')
+    assert receipt.target == REGION_TARGET
+    assert fake.files[REGION_TARGET].startswith(b'UVCRGN1\0')
+
+    wrong_serial_blob = compile_region_table(
+        arbitrary, {}, source_identity=None, confirmed_serial='board-1',
+        native_geometry_confirmed=True, board_y_domain='decoded-full', strict_source=False,
+    )
+    with pytest.raises(DeployError, match='不一致'):
+        Adb(fake).deploy_region_binary(wrong_serial_blob, BOARD)
+
+    matching_blob = compile_region_table(
+        arbitrary, {}, source_identity=None, confirmed_serial=BOARD.serial,
+        native_geometry_confirmed=True, board_y_domain='decoded-full', strict_source=False,
+    )
+    receipt2 = Adb(fake).deploy_region_binary(matching_blob, BOARD)
+    assert receipt2.backup is not None and fake.files[REGION_TARGET] == matching_blob
+
+
 def test_region_mismatches_stop_before_remote_io():
     from test_region_table import sample_asset
     fake = FakeAdb()

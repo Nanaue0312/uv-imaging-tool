@@ -299,7 +299,7 @@ QPushButton[buttonRole="danger"]:disabled {
     border-color: #e2e8f0;
 }
 
-QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit {
+QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit, QPlainTextEdit {
     background-color: #ffffff;
     color: #0f172a;
     border: 1px solid #cbd5e1;
@@ -368,13 +368,23 @@ QComboBox::down-arrow:disabled {
     image: url(ndtheme:chevron-down-disabled.svg);
 }
 
-QListWidget#datasetList, QListWidget#datasetFindings {
+QListWidget#datasetList, QListWidget#datasetFindings, QTableWidget#datasetList {
     background-color: #ffffff;
     color: #0f172a;
     border: 1px solid #cbd5e1;
     border-radius: 6px;
     selection-background-color: #dbeafe;
     selection-color: #0f172a;
+}
+
+QTabWidget#calibrationWorkflowTabs::pane {
+    border-top: 1px solid #cbd5e1;
+    background-color: transparent;
+}
+
+QTabWidget#calibrationWorkflowTabs > QTabBar::tab {
+    padding: 4px 14px;
+    font-size: 12px;
 }
 
 QComboBox QAbstractItemView {

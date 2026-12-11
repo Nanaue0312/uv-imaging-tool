@@ -12,7 +12,9 @@ import re
 import struct
 import zipfile
 import zlib
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
+from tempfile import TemporaryFile
 from pathlib import Path
 from typing import Callable
 
@@ -22,8 +24,10 @@ import numpy as np
 from .storage import atomic_write
 
 _DOMAINS = {'decoded-full': (0, 255), 'y-limited': (16, 235)}
+IMAGE_EXTENSIONS = frozenset({'.bmp', '.png', '.jpg', '.jpeg', '.tif', '.tiff'})
 _MAX_PIXELS = 4096 * 4096
 _MIN_FRAMES, _MAX_FRAMES = 5, 64
+_SUMMARY_RAM_BYTES = 96 * 1024**2
 Cancel = Callable[[], bool] | None
 
 
@@ -72,6 +76,34 @@ class ScanResult:
     source_identity: str | None
 
 
+@dataclass(frozen=True)
+class DatasetInfo:
+    path: Path
+    frame_count: int
+    width: int
+    height: int
+    has_manifest: bool
+    source_kind: str | None
+    source_identity: str | None
+    manifest_error: str | None
+
+
+@dataclass(frozen=True)
+class AssetSummary:
+    width: int
+    height: int
+    domain: str
+    pixel_count: int
+    region_count: int
+    affine_count: int
+    interpolate_count: int
+    source_kind: str | None
+    source_identity: str | None
+    geometry_confirmed: bool
+    board_compatible: bool
+    board_blocker: str | None
+
+
 @dataclass
 class _Level:
     f: np.ndarray
@@ -99,7 +131,7 @@ def _gray(frame, domain):
     return frame
 
 
-def _summarize(frames, domain, shape, cancel):
+def _summarize(frames, domain, shape, cancel, planes=None):
     images, levels = [], []
     for frame in frames:
         _check(cancel)
@@ -115,7 +147,7 @@ def _summarize(frames, domain, shape, cancel):
     n = len(images)
     if n < _MIN_FRAMES:
         raise ValueError(f'每档至少需要 {_MIN_FRAMES} 个不同帧。')
-    f, mad, low, high = (np.empty(shape, np.uint8) for _ in range(4))
+    f, mad, low, high = planes if planes is not None else (np.empty(shape, np.uint8) for _ in range(4))
     # Partition strips instead of allocating a 3 x N x H x W float volume.
     i, j = (n - 1) // 5, n // 2
     for start in range(0, shape[0], 64):
@@ -134,11 +166,38 @@ def _summarize(frames, domain, shape, cancel):
                   max(levels) - min(levels) > 6)
 
 
+def _wide_dark_proposal(level):
+    """Look beyond a broad depression: short local filters see only its textured rim."""
+    h, w = level.f.shape
+    sh, sw = h // 8, w // 8
+    if min(sh, sw) < 24:
+        return None
+    # Use the temporal upper bound: a transient shadow is not a dark flat-field spot.
+    field = cv2.resize(level.high, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32)
+    y, x = np.indices(field.shape)
+    dx = np.minimum(24, np.minimum(x, sw-1-x))
+    dy = np.minimum(24, np.minimum(y, sh-1-y))
+    d = np.minimum(dx, dy)
+    pairs = (field[y, x+dx] + field[y, x-dx], field[y+dy, x] + field[y-dy, x],
+             field[y+d, x+d] + field[y-d, x-d], field[y+d, x-d] + field[y-d, x+d])
+    contrast = .5 * np.median(pairs, axis=0) - field
+    n, labels, stats, _ = cv2.connectedComponentsWithStats((contrast >= 5).astype(np.uint8))
+    cores = np.bincount(labels[contrast >= 12], minlength=n)
+    # Require a spatially extended core, not a single point or a long thin edge.
+    keep = (cores >= 8) & (stats[:, 2:4].min(axis=1) >= 8)
+    keep[0] = False
+    if not keep.any():
+        return None
+    proposal = np.where(keep[labels], contrast, 0.)
+    return cv2.resize(proposal, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
 def _masks(levels, cancel):
     """Hysteresis uses the union across levels, not an intersection of all three."""
     shape = levels[0].f.shape
     edge = np.zeros(shape, bool)
     core = edge.copy()
+    wide_support = edge.copy()
     for level in levels:
         _check(cancel)
         f = level.f
@@ -168,7 +227,18 @@ def _masks(levels, cancel):
         evidence = np.maximum(dark, bright)
         core |= evidence >= np.maximum(8., level.mad * 4.5)
         edge |= evidence >= np.maximum(3., level.mad * 2.5)
-    return edge, core
+        wide = _wide_dark_proposal(level)
+        if wide is not None:
+            wide_support |= wide >= 3.
+            core |= wide >= 12.
+    return edge | wide_support, core, wide_support
+
+
+def _oversized(area, image_size, region, wide_support):
+    if area > min(131072, .12 * image_size):
+        return True
+    # Relax the compact-region guard only with independent wide-scale evidence.
+    return area > 16384 and np.count_nonzero(region & wide_support) < area / 2
 
 
 def _ring_background(levels, bounds, ring, xs, ys):
@@ -264,7 +334,7 @@ def _hard_kind(center, bg, levels, x, y, black, white, singleton):
 
 def _verified_masks(levels, cancel):
     """Estimate a tilted background outside each proposal; grow only supported pixels."""
-    edge, core = _masks(levels, cancel)
+    edge, core, wide_support = _masks(levels, cancel)
     h, w = edge.shape
     _, labels, stats, _ = cv2.connectedComponentsWithStats(edge.astype(np.uint8), connectivity=8)
     active = np.setdiff1d(np.unique(labels[core]), [0])
@@ -277,7 +347,8 @@ def _verified_masks(levels, cancel):
         radius = min(20, max(6, (max(width, height)+2)//3))
         roi = np.s_[max(0,top-radius):min(h,top+height+radius), max(0,left-radius):min(w,left+width+radius)]
         part = (labels[roi] == label).astype(np.uint8)
-        if area > min(16384, .12*w*h) or left < 2 or top < 2 or left+width > w-2 or top+height > h-2:
+        if (_oversized(area, w*h, part, wide_support[roi]) or left < 2 or top < 2
+                or left+width > w-2 or top+height > h-2):
             refined[roi] |= part != 0; seeds[roi] |= core[roi] & (part != 0)
             continue
         grow = cv2.dilate(part, np.ones((7,7), np.uint8)).astype(bool)
@@ -303,23 +374,187 @@ def _verified_masks(levels, cancel):
         refined[roi][ys[weak],xs[weak]] = True
         supported = strong & (part[ys,xs] != 0)
         seeds[roi][ys[supported],xs[supported]] = True
-    return refined, seeds, uncertain
+    return refined, seeds, uncertain, wide_support
 
 
-def _regions(levels, domain, quality_ok, cancel, *, include_points=False):
-    edge, core, uncertain = _verified_masks(levels, cancel)
+def _single_level_affine(f_vals: np.ndarray, b_vals: np.ndarray, distance: np.ndarray,
+                         width: int, height: int, area: int, *,
+                         use_feather: bool = True) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute affine gain/bias for single/limited-level regions without overflowing board interpolation."""
+    f_med = np.median(f_vals, axis=0) if f_vals.ndim == 2 else f_vals
+    b_med = np.median(b_vals, axis=0) if b_vals.ndim == 2 else b_vals
+    lit = (b_med >= 16.0) & (f_med >= 16.0)
+    raw_gain = np.where(lit, np.clip(b_med / np.maximum(f_med, 1.0), 0.75, 1.8), 1.0)
+    raw_bias = np.clip(b_med - raw_gain * f_med, -64.0, 64.0)
+    compact = max(width, height) <= 24 and area <= 400
+    residual = np.abs(b_med - (raw_gain * f_med + raw_bias))
+    fill = (residual > 8.0) if compact else np.zeros(len(f_med), dtype=bool)
+    if use_feather:
+        weight = np.minimum(1.0, (distance + 0.5) / 2.0)
+        g = np.where(fill, 1.0, 1.0 + (raw_gain - 1.0) * weight).astype(np.float32)
+        d = np.where(fill, 0.0, raw_bias * weight).astype(np.float32)
+    else:
+        g = np.where(fill, 1.0, raw_gain).astype(np.float32)
+        d = np.where(fill, 0.0, raw_bias).astype(np.float32)
+    return g, d, fill.astype(bool)
+
+
+def _harmonic_background(f_med_roi: np.ndarray, mask_roi: np.ndarray, exclude_roi: np.ndarray) -> np.ndarray:
+    """Solve a boundary-continuous harmonic target surface across ``mask_roi`` from clean outside samples."""
+    h, w = mask_roi.shape
+    if min(h, w) < 4:
+        return f_med_roi.astype(np.float32, copy=True)
+    outside = (~exclude_roi & (mask_roi == 0)).astype(np.float32)
+    if int(np.count_nonzero(outside)) < 12:
+        outside = (mask_roi == 0).astype(np.float32)
+    if int(np.count_nonzero(outside)) == 0:
+        return f_med_roi.astype(np.float32, copy=True)
+    den = cv2.GaussianBlur(outside, (11, 11), 2.5)
+    outside_c = np.where(
+        den > 1e-3,
+        cv2.GaussianBlur(f_med_roi * outside, (11, 11), 2.5) / np.maximum(den, 1e-3),
+        f_med_roi,
+    ).astype(np.float32)
+    scale = 4 if min(h, w) >= 64 else (2 if min(h, w) >= 32 else 1)
+    if scale > 1:
+        sh0, sw0 = max(8, h // scale), max(8, w // scale)
+        sm0 = (cv2.resize(mask_roi, (sw0, sh0), interpolation=cv2.INTER_AREA) > 0).astype(np.uint8)
+        so0 = cv2.resize(outside_c, (sw0, sh0), interpolation=cv2.INTER_AREA)
+        sb = cv2.inpaint(so0, sm0, 5, cv2.INPAINT_TELEA)
+        for s, iters in ((4, 60), (2, 30), (1, 15)):
+            if s > scale:
+                continue
+            sh, sw = (h, w) if s == 1 else (max(8, h // s), max(8, w // s))
+            sm = mask_roi if s == 1 else (cv2.resize(mask_roi, (sw, sh), interpolation=cv2.INTER_AREA) > 0).astype(np.uint8)
+            so = outside_c if s == 1 else cv2.resize(outside_c, (sw, sh), interpolation=cv2.INTER_AREA)
+            if sb.shape != (sh, sw):
+                sb = cv2.resize(sb, (sw, sh), interpolation=cv2.INTER_LINEAR)
+            sb[sm == 0] = so[sm == 0]
+            for _ in range(iters):
+                bl = cv2.GaussianBlur(sb, (5, 5), 1.5)
+                sb[sm == 1] = bl[sm == 1]
+        return sb
+    sb = cv2.inpaint(outside_c, mask_roi, 3, cv2.INPAINT_TELEA)
+    sb[mask_roi == 0] = outside_c[mask_roi == 0]
+    for _ in range(20):
+        bl = cv2.GaussianBlur(sb, (5, 5), 1.5)
+        sb[mask_roi == 1] = bl[mask_roi == 1]
+    return sb
+
+
+def _expand_region_halo(levels, labels, label: int, edge: np.ndarray, claimed: np.ndarray,
+                        left: int, top: int, width: int, height: int,
+                        black: int, white: int, seed_x: np.ndarray, seed_y: np.ndarray,
+                        polarity_sign: float):
+    """Expand a confirmed defect mask into its faint outer halo and re-estimate background outside the halo."""
+    h, w = edge.shape
+    halo_pad = min(12, max(5, min(width, height) // 10))
+    ring_width = min(20, max(8, min(width, height) // 8))
+    outer_margin = halo_pad + ring_width
+    x0 = max(0, left - outer_margin)
+    y0 = max(0, top - outer_margin)
+    x1 = min(w, left + width + outer_margin)
+    y1 = min(h, top + height + outer_margin)
+    roi = np.s_[y0:y1, x0:x1]
+    rh, rw = y1 - y0, x1 - x0
+    mask_roi = (labels[roi] == label).astype(np.uint8)
+
+    halo_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * halo_pad + 1, 2 * halo_pad + 1))
+    outer_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * outer_margin + 1, 2 * outer_margin + 1))
+    dilated_halo = cv2.dilate(mask_roi, halo_kernel).astype(bool)
+    outer_ring = cv2.dilate(mask_roi, outer_kernel).astype(bool) & ~dilated_halo & ~edge[roi] & ~claimed[roi]
+
+    seed_roi = np.zeros((rh, rw), dtype=bool)
+    seed_roi[seed_y - y0, seed_x - x0] = True
+    seed_roi &= ~claimed[roi]
+    if not seed_roi.any():
+        return None
+
+    other_labels = (labels[roi] != 0) & (labels[roi] != label)
+    search = dilated_halo & ~other_labels & ~claimed[roi]
+    if y0 == 0:
+        search[0, :] = False
+    if y1 == h:
+        search[-1, :] = False
+    if x0 == 0:
+        search[:, 0] = False
+    if x1 == w:
+        search[:, -1] = False
+    search |= seed_roi
+
+    sy, sx = np.nonzero(search)
+    if len(sx) == 0:
+        return None
+    b_search = _ring_background(levels, roi, outer_ring, sx, sy)
+    if b_search is None:
+        return None
+
+    f_search = np.asarray([v.f[y0 + sy, x0 + sx] for v in levels], np.float32)
+    f_med_roi = np.zeros((rh, rw), np.float32)
+    b_med_roi = np.zeros((rh, rw), np.float32)
+    f_med_roi[sy, sx] = np.median(f_search, axis=0)
+    b_med_roi[sy, sx] = np.median(b_search, axis=0)
+
+    signed_delta = np.zeros((rh, rw), np.float32)
+    signed_delta[sy, sx] = polarity_sign * (b_med_roi[sy, sx] - f_med_roi[sy, sx])
+    smooth_deficit = cv2.GaussianBlur(signed_delta, (5, 5), 1.2)
+    in_range = (b_med_roi > black + 3) if polarity_sign > 0 else (b_med_roi < white - 3)
+    halo_roi = search & in_range & (smooth_deficit >= 2.5) & (signed_delta > 2.05)
+    candidate_roi = (halo_roi | seed_roi).astype(np.uint8)
+
+    n_comp, comp_labels = cv2.connectedComponents(candidate_roi, connectivity=8)
+    if n_comp <= 1:
+        return None
+    keep_labels = np.setdiff1d(np.unique(comp_labels[seed_roi]), [0])
+    if len(keep_labels) == 0:
+        return None
+    expanded_mask = np.isin(comp_labels, keep_labels).astype(np.uint8)
+    ey_loc, ex_loc = np.nonzero(expanded_mask)
+    if len(ex_loc) == 0:
+        return None
+    dist_map = cv2.distanceTransform(expanded_mask, cv2.DIST_L2, 3)
+    dist_exp = dist_map[ey_loc, ex_loc]
+    b_exp = _ring_background(levels, roi, outer_ring, ex_loc, ey_loc)
+    if b_exp is None:
+        return None
+    ex = ex_loc + x0
+    ey = ey_loc + y0
+    f_exp = np.asarray([v.f[ey, ex] for v in levels], np.float32)
+    full_f_med_roi = np.median(np.asarray([v.f[roi] for v in levels], np.float32), axis=0)
+    exclude_roi = other_labels | ((edge[roi] | claimed[roi]) & (expanded_mask == 0))
+    b_harm_roi = _harmonic_background(full_f_med_roi, expanded_mask, exclude_roi)
+    b_harm_exp = b_harm_roi[ey_loc, ex_loc]
+    if len(ex_loc) > 16:
+        in_f = expanded_mask.astype(np.float32)
+        den_in = cv2.GaussianBlur(in_f, (5, 5), 1.0)
+        f_smooth_roi = np.where(
+            den_in > 1e-3,
+            cv2.GaussianBlur(full_f_med_roi * in_f, (5, 5), 1.0) / np.maximum(den_in, 1e-3),
+            full_f_med_roi,
+        )
+        f_ref_exp = f_smooth_roi[ey_loc, ex_loc]
+    else:
+        f_ref_exp = np.median(f_exp, axis=0)
+    return ex, ey, f_exp, b_exp, dist_exp, f_ref_exp, b_harm_exp
+
+
+def _regions(levels, domain, review_reason, cancel, *, include_points=False, spatial_only=False, two_level=False):
+    edge, core, uncertain, wide_support = _verified_masks(levels, cancel)
     h, w = edge.shape
     _, labels, stats, _ = cv2.connectedComponentsWithStats(edge.astype(np.uint8), connectivity=8)
     active = np.unique(labels[core]); active = active[active != 0]
     if len(active) > 4096:
         raise ValueError('异常区域过多，不是可用的均匀平场，请重拍。')
     candidates, chunks = [], []
+    claimed = np.zeros((h, w), dtype=bool)
     black, white = _DOMAINS[domain]
     for label in active:
         _check(cancel)
         left, top, width, height, area = map(int, stats[label])
-        x0, y0 = max(0, left-6), max(0, top-6)
-        bounds = np.s_[y0:min(h, top+height+6), x0:min(w, left+width+6)]
+        # For a diffuse boundary, an immediate ring may still be inside the halo.
+        margin = min(32, max(6, min(width, height)//8))
+        x0, y0 = max(0, left-margin), max(0, top-margin)
+        bounds = np.s_[y0:min(h, top+height+margin), x0:min(w, left+width+margin)]
         mask = (labels[bounds] == label).astype(np.uint8)
         ys, xs = np.nonzero(mask)
         x, y = xs+x0, ys+y0
@@ -327,12 +562,12 @@ def _regions(levels, domain, quality_ok, cancel, *, include_points=False):
         reason = ''
         if left < 2 or top < 2 or left+width > w-2 or top+height > h-2:
             reason = '邻近边界，缺少完整背景环。'
-        elif area > min(16384, .12*w*h):
+        elif _oversized(area, w*h, mask, wide_support[bounds]):
             reason = '异常区域过大，需人工复核均匀照明。'
         elif np.any(uncertain[y, x]):
             reason = '斑外背景不可靠，请复核。'
-        ring = (cv2.dilate(mask, np.ones((11, 11), np.uint8)).astype(bool)
-                & ~cv2.dilate(mask, np.ones((3, 3), np.uint8)).astype(bool) & ~edge[bounds])
+        ring = (cv2.dilate(mask, np.ones((2*margin-1,)*2, np.uint8)).astype(bool)
+                & ~cv2.dilate(mask, np.ones((2*(margin//4)+1,)*2, np.uint8)).astype(bool) & ~edge[bounds])
         b = None if reason else _ring_background(levels, bounds, ring, xs, ys)
         if b is None:
             reason = reason or '背景环不可靠。'
@@ -340,14 +575,135 @@ def _regions(levels, domain, quality_ok, cancel, *, include_points=False):
         distance = cv2.distanceTransform(mask, cv2.DIST_L2, 3)[ys, xs]
         j = int(np.argmax(distance) if area > 4 else np.argmax(np.max(np.abs(b-f), axis=0)))
         kind, confidence = 'review', 0.
-        if not quality_ok:
-            reason = '帧集质量未通过，请重新采集。'
+        reason = reason or review_reason
         if not reason:
             residual = f - b
             noise = np.array([v.mad[y[j], x[j]] for v in levels])
             snr = np.max(np.abs(residual[:, j]) / np.maximum(2., 1.4826 * noise))
             confidence = float(np.clip(1.-1./max(1., snr), 0., .99))
-            if area <= 4 and max(width, height) <= 3:
+            if spatial_only:
+                # Single-level or near-constant brightness: isolate abnormal pixels, then use
+                # interpolation only for tiny points; use optical gain/bias for extended patches
+                # so large regions compile cleanly into UVCRGN1 without exceeding the 16px radius.
+                keep = np.zeros(len(x), bool)
+                for level, bg in zip(levels, b):
+                    thresh = np.maximum(6., 4.5 * level.mad[y, x])
+                    bright_keep = (bg < white - 3) & ((level.low[y, x] - bg) >= thresh)
+                    dark_keep = (bg > black + 3) & ((bg - level.high[y, x]) >= thresh)
+                    keep |= bright_keep | dark_keep
+                if keep.any():
+                    # A component's geometric center need not itself be abnormal.
+                    j = int(np.argmax(np.where(keep, distance, -1)))
+                    if area <= 4 and max(width, height) <= 3:
+                        avail = keep & ~claimed[y, x]
+                        if avail.any():
+                            kind = ('bright' if residual[np.argmax(np.abs(residual[:, j])), j] > 0 else 'dark') if area == 1 else 'soft'
+                            n = int(avail.sum())
+                            chunks.append((x[avail], y[avail], np.ones(n), np.zeros(n),
+                                           np.full(n, y[j]*w+x[j]), np.ones(n, bool)))
+                            claimed[y[avail], x[avail]] = True
+                            reason = '多帧持续偏离局部背景；仅对孤立坏点使用邻域插值，不拟合跨亮度系数。'
+                        else:
+                            reason = '像素已由邻近区域覆盖。'
+                    else:
+                        kind = 'soft'
+                        polarity_sign = -1.0 if float(np.median(residual[:, j])) > 0 else 1.0
+                        expanded = _expand_region_halo(
+                            levels, labels, int(label), edge, claimed, left, top, width, height,
+                            black, white, x[keep], y[keep], polarity_sign,
+                        )
+                        if expanded is not None:
+                            ex, ey, f_exp, b_exp, dist_exp, f_ref_exp, b_harm_exp = expanded
+                            g, d, fill = _single_level_affine(
+                                f_ref_exp, b_harm_exp, dist_exp, width, height, len(ex), use_feather=False,
+                            )
+                            owner = np.full(len(ex), int(y[j])*w+int(x[j]), dtype=np.int32)
+                            chunks.append((ex, ey, g, d, owner, fill))
+                            claimed[ey, ex] = True
+                        else:
+                            avail = keep & ~claimed[y, x]
+                            if avail.any():
+                                g, d, fill = _single_level_affine(f[:, avail], b[:, avail], distance[avail], width, height, area)
+                                owner = np.full(int(avail.sum()), int(y[j])*w+int(x[j]), dtype=np.int32)
+                                chunks.append((x[avail], y[avail], g, d, owner, fill))
+                                claimed[y[avail], x[avail]] = True
+                        reason = '单档/有限亮度局部平场补偿（边界连续调和背景与增益校正，大区域支持直接上板）。'
+                else:
+                    reason = '局部背景偏差未超过帧间噪声阈值。'
+            elif two_level and (area > 4 or max(width, height) > 3):
+                ok, gain, bias = _fit(f, b, black, white)
+                keep = np.zeros(len(x), bool)
+                for level, bg in zip(levels, b):
+                    thresh = np.maximum(6., 4.5 * level.mad[y, x])
+                    bright_keep = (bg < white - 3) & ((level.low[y, x] - bg) >= thresh)
+                    dark_keep = (bg > black + 3) & ((bg - level.high[y, x]) >= thresh)
+                    keep |= bright_keep | dark_keep
+                keep |= ok
+                if keep.any():
+                    j = int(np.argmax(np.where(keep, distance, -1)))
+                    kind = 'soft'
+                    polarity_sign = -1.0 if float(np.median(residual[:, j])) > 0 else 1.0
+                    expanded = _expand_region_halo(
+                        levels, labels, int(label), edge, claimed, left, top, width, height,
+                        black, white, x[keep], y[keep], polarity_sign,
+                    )
+                    if expanded is not None:
+                        ex, ey, f_exp, b_exp, dist_exp, f_ref_exp, b_harm_exp = expanded
+                        ok_e, gain_e, bias_e = _fit(f_exp, b_exp, black, white)
+                        fb_g, fb_d, fb_fill = _single_level_affine(
+                            f_ref_exp, b_harm_exp, dist_exp, width, height, len(ex), use_feather=False,
+                        )
+                        weight_e = np.minimum(1., (dist_exp + 0.5) / 2.)
+                        fit_g = (1. + (gain_e - 1.) * weight_e).astype(np.float32)
+                        fit_d = (bias_e * weight_e).astype(np.float32)
+                        g = np.where(ok_e, fit_g, fb_g)
+                        d = np.where(ok_e, fit_d, fb_d)
+                        fill = np.where(ok_e, False, fb_fill)
+                        owner = np.full(len(ex), int(y[j])*w+int(x[j]), dtype=np.int32)
+                        chunks.append((ex, ey, g, d, owner, fill))
+                        claimed[ey, ex] = True
+                        ok_any = bool(ok_e.any())
+                    else:
+                        avail = keep & ~claimed[y, x]
+                        ok_any = bool(ok.any())
+                        if avail.any():
+                            fb_g, fb_d, fb_fill = _single_level_affine(f[:, avail], b[:, avail], distance[avail], width, height, area)
+                            ok_k = ok[avail]
+                            weight = np.minimum(1., (distance[avail] + 0.5) / 2.)
+                            fit_g = (1. + (gain[avail] - 1.) * weight).astype(np.float32)
+                            fit_d = (bias[avail] * weight).astype(np.float32)
+                            g = np.where(ok_k, fit_g, fb_g)
+                            d = np.where(ok_k, fit_d, fb_d)
+                            fill = np.where(ok_k, False, fb_fill)
+                            owner = np.full(int(avail.sum()), int(y[j])*w+int(x[j]), dtype=np.int32)
+                            chunks.append((x[avail], y[avail], g, d, owner, fill))
+                            claimed[y[avail], x[avail]] = True
+                    reason = ('双档联合平场校正：已拟合跨亮度线性响应，未通过像素回退局部补偿。'
+                              if ok_any else '双档局部平场补偿（含柔边晕环外扩与增益校正，大区域支持直接上板）。')
+                else:
+                    reason = '局部背景偏差未超过帧间噪声阈值。'
+            elif (area <= 4 and max(width, height) <= 3) and two_level:
+                keep = np.zeros(len(x), bool)
+                for level, bg in zip(levels, b):
+                    thresh = np.maximum(6., 4.5 * level.mad[y, x])
+                    bright_keep = (bg < white - 3) & ((level.low[y, x] - bg) >= thresh)
+                    dark_keep = (bg > black + 3) & ((bg - level.high[y, x]) >= thresh)
+                    keep |= bright_keep | dark_keep
+                if keep.any():
+                    j = int(np.argmax(np.where(keep, distance, -1)))
+                    avail = keep & ~claimed[y, x]
+                    if avail.any():
+                        kind = ('bright' if residual[np.argmax(np.abs(residual[:, j])), j] > 0 else 'dark') if area == 1 else 'soft'
+                        n = int(avail.sum())
+                        chunks.append((x[avail], y[avail], np.ones(n), np.zeros(n),
+                                       np.full(n, y[j]*w+x[j]), np.ones(n, bool)))
+                        claimed[y[avail], x[avail]] = True
+                        reason = '双档持续偏离局部背景；孤立坏点使用邻域插值。'
+                    else:
+                        reason = '像素已由邻近区域覆盖。'
+                else:
+                    reason = '局部背景偏差未超过帧间噪声阈值。'
+            elif area <= 4 and max(width, height) <= 3:
                 hard = None
                 for mid in range(1, len(levels)-1):
                     ix = [0, mid, len(levels)-1]
@@ -357,9 +713,10 @@ def _regions(levels, domain, quality_ok, cancel, *, include_points=False):
                         break
                 if hard:
                     kind = hard
-                    if include_points:
+                    if include_points and not claimed[y[j], x[j]]:
                         # Only the classified center, never the legacy 5x5 expansion.
                         chunks.append(([x[j]], [y[j]], [1.], [0.], [y[j]*w+x[j]], [True]))
+                        claimed[y[j], x[j]] = True
                     reason = '多帧持续偏离局部背景，孤立中心跨档响应异常。'
                 else:
                     reason = '微小异常但未确认响应失常，不作为硬坏点。'
@@ -374,19 +731,21 @@ def _regions(levels, domain, quality_ok, cancel, *, include_points=False):
                 unclipped = (f > black+3) & (f < white-3) & (b > black+3) & (b < white-3)
                 usable = unclipped & (supported >= 3.)
                 reliable_core = np.any(usable[:,j] & (supported[:,j] >= np.maximum(12., 5.*noise)))
-                compact = max(width, height) <= 40 and area <= 800
+                compact = max(width, height) <= 32 and area <= 800
                 can_fill = compact and reliable_core and np.mean(np.any(usable, axis=0)) >= .8
                 if (np.mean(ok) >= .85 and ok[j]) or can_fill:
                     fill = ~ok & can_fill
-                    keep = ok | fill
-                    kind = 'soft'  # existing sparse-PC selection/serialization path
-                    reason = ('固定异常区域：局部背景补偿，无法可靠拟合的像素使用轮廓外插值。'
-                              if np.any(fill) else '固定异常区域：按斑外背景拟合亮度响应，边缘渐变。')
-                    weight = np.minimum(1., distance[keep] / 2.)
-                    g = np.where(fill[keep], 1., 1.+(gain[keep]-1.)*weight)
-                    d = np.where(fill[keep], 0., bias[keep]*weight)
-                    owner = np.full(int(keep.sum()), int(y[j])*w+int(x[j]), dtype=np.int32)
-                    chunks.append((x[keep], y[keep], g, d, owner, fill[keep]))
+                    keep = (ok | fill) & ~claimed[y, x]
+                    if keep.any():
+                        kind = 'soft'  # existing sparse-PC selection/serialization path
+                        reason = ('固定异常区域：局部背景补偿，无法可靠拟合的像素使用轮廓外插值。'
+                                  if np.any(fill[keep]) else '固定异常区域：按斑外背景拟合亮度响应，边缘渐变。')
+                        weight = np.minimum(1., distance[keep] / 2.)
+                        g = np.where(fill[keep], 1., 1.+(gain[keep]-1.)*weight)
+                        d = np.where(fill[keep], 0., bias[keep]*weight)
+                        owner = np.full(int(keep.sum()), int(y[j])*w+int(x[j]), dtype=np.int32)
+                        chunks.append((x[keep], y[keep], g, d, owner, fill[keep]))
+                        claimed[y[keep], x[keep]] = True
                 else:
                     reason = '有效响应或背景证据不足，不能可靠补偿或插值。'
         candidates.append(Candidate(int(x[j]), int(y[j]), kind, tuple(map(float, f[:, j])),
@@ -425,11 +784,14 @@ def _analyze_levels(levels, domain, source_kind, source_identity, geometry_confi
     brightness = [v.brightness for v in levels]
     separated = (any(brightness[0]+12 <= b <= brightness[-1]-12 for b in brightness[1:-1])
                  if datasets else min(np.diff(brightness)) >= 12)
-    if not separated:
+    two_level = bool(datasets and not separated and len(levels) >= 2 and brightness[-1] - brightness[0] >= 12)
+    if not datasets and not separated:
         warnings.append('三档亮度未充分递增，请按低、中、高重拍。')
-    quality_ok = not warnings
+    review_reason = ' '.join(warnings)
     _check(cancel)
-    candidates, arrays = _regions(levels, domain, quality_ok, cancel, include_points=datasets)
+    candidates, arrays = _regions(levels, domain, review_reason, cancel, include_points=datasets,
+                                 spatial_only=datasets and not separated and not two_level,
+                                 two_level=two_level)
     h, w = levels[0].f.shape
     if (w, h) != (1920, 1080) or not geometry_confirmed or source_kind != 'usb' or not source_identity:
         warnings.append('设备或原生 1080p 全幅几何未确认；仅供 PC 复核，不可部署。')
@@ -500,13 +862,216 @@ def _capture(directory, sample_count, cancel):
     return [paths[i] for i in indices], data['source_kind'], identity, geometry
 
 
-def _read_images(paths, cancel):
+def _natural_sort_key(path: Path):
+    parts = re.split(r'([0-9]+)', path.name.casefold())
+    return [(0, int(p)) if p.isdigit() else (1, p) for p in parts]
+
+
+def _list_dir_images(directory: Path) -> list[Path]:
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError(f'无效的数据集目录：{directory}')
+    files = [
+        p for p in directory.iterdir()
+        if not p.is_symlink() and p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+    ]
+    files.sort(key=_natural_sort_key)
+    return files
+
+
+def _decode_image(path: Path) -> np.ndarray:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f'图像文件缺失或为符号链接：{path.name}')
+    try:
+        frame = cv2.imdecode(np.frombuffer(path.read_bytes(), np.uint8), cv2.IMREAD_UNCHANGED)
+    except (OSError, cv2.error) as exc:
+        raise ValueError(f'无法读取图像：{path.name}') from exc
+    if frame is None or frame.dtype != np.uint8:
+        raise ValueError(f'不是可用的 8-bit 图像：{path.name}')
+    if frame.ndim == 2:
+        pass
+    elif frame.ndim == 3 and frame.shape[2] in (3, 4):
+        pass
+    else:
+        raise ValueError(f'不支持的图像通道数：{path.name}')
+    h, w = frame.shape[:2]
+    if min(w, h) < 12 or w * h > _MAX_PIXELS:
+        raise ValueError(f'图像尺寸无效或超限：{path.name}')
+    return frame
+
+
+def _to_rgb(frame: np.ndarray) -> np.ndarray:
+    if frame.ndim == 2:
+        return np.ascontiguousarray(cv2.cvtColor(frame, cv2.COLOR_GRAY2RGB))
+    if frame.shape[2] == 4:
+        return np.ascontiguousarray(cv2.cvtColor(frame, cv2.COLOR_BGRA2RGB))
+    return np.ascontiguousarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+
+
+def _read_manifest_metadata(directory: Path) -> tuple[str | None, str | None, str | None]:
+    manifest = directory / 'capture.json'
+    if not manifest.exists() or manifest.is_symlink():
+        return None, None, None
+    try:
+        data = json.loads(manifest.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None, None, '采集清单损坏'
+    if not isinstance(data, dict):
+        return None, None, '采集清单格式无效'
+    kind = data.get('source_kind') if data.get('source_kind') in ('usb', 'rtsp') else None
+    identity = data.get('source_identity')
+    try:
+        _identity(identity)
+    except ValueError:
+        identity = None
+    err = data.get('error')
+    err_text = str(err) if err is not None else None
+    return kind, identity, err_text
+
+
+def discover_datasets(directory: Path, *, max_depth: int = 3) -> list[Path]:
+    """Find capture-manifest directories or plain image directories under ``directory``."""
+    directory = Path(directory)
+    if directory.is_symlink() or not directory.is_dir():
+        return []
+    resolved_root = directory.resolve()
+    if (resolved_root / 'capture.json').is_file():
+        return [resolved_root]
+    direct_images = _list_dir_images(resolved_root)
+    if len(direct_images) >= _MIN_FRAMES:
+        return [resolved_root]
+
+    found: list[Path] = []
+    seen: set[Path] = set()
+    queue: list[tuple[Path, int]] = [(resolved_root, 0)]
+    while queue:
+        current, depth = queue.pop(0)
+        if depth >= max_depth:
+            continue
+        try:
+            children = sorted(
+                (c for c in current.iterdir() if c.is_dir() and not c.is_symlink() and not c.name.startswith('.')),
+                key=_natural_sort_key,
+            )
+        except OSError:
+            continue
+        for child in children:
+            resolved = child.resolve()
+            if resolved in seen:
+                continue
+            if (resolved / 'capture.json').is_file():
+                found.append(resolved)
+                seen.add(resolved)
+                continue
+            try:
+                imgs = _list_dir_images(resolved)
+            except ValueError:
+                imgs = []
+            if len(imgs) >= _MIN_FRAMES:
+                found.append(resolved)
+                seen.add(resolved)
+                continue
+            queue.append((resolved, depth + 1))
+
+    if not found and direct_images:
+        return [resolved_root]
+    return sorted(set(found))
+
+
+def inspect_dataset(directory: Path) -> DatasetInfo:
+    """Inspect a manifest capture directory or a plain image directory without decoding all frames."""
+    directory = Path(directory).resolve(strict=True)
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError(f'无效的数据集目录：{directory}')
+    manifest = directory / 'capture.json'
+    if manifest.is_file() and not manifest.is_symlink():
+        try:
+            paths, kind, identity, (w, h, _) = _capture(directory, _MAX_FRAMES, None)
+            data = json.loads(manifest.read_text(encoding='utf-8'))
+            return DatasetInfo(
+                path=directory,
+                frame_count=len(data['frames']),
+                width=w,
+                height=h,
+                has_manifest=True,
+                source_kind=kind,
+                source_identity=identity,
+                manifest_error=None,
+            )
+        except (ValueError, OSError, KeyError):
+            pass
+
+    files = _list_dir_images(directory)
+    if not files:
+        raise ValueError(f'目录中未找到支持的图像文件（BMP/PNG/JPG/TIF）：{directory.name}')
+    first = _decode_image(files[0])
+    h, w = first.shape[:2]
+    kind, identity, err_text = _read_manifest_metadata(directory)
+    return DatasetInfo(
+        path=directory,
+        frame_count=len(files),
+        width=w,
+        height=h,
+        has_manifest=(manifest.is_file() and not manifest.is_symlink()),
+        source_kind=kind,
+        source_identity=identity,
+        manifest_error=err_text,
+    )
+
+
+def load_reference_frame(directory: Path) -> np.ndarray:
+    """Load the first valid frame of a capture or plain image directory as contiguous 8-bit RGB."""
+    directory = Path(directory).resolve(strict=True)
+    manifest = directory / 'capture.json'
+    if manifest.is_file() and not manifest.is_symlink():
+        try:
+            data = json.loads(manifest.read_text(encoding='utf-8'))
+            first_name = data['frames'][0]['file']
+            if isinstance(first_name, str) and re.fullmatch(r'[\w.-]+\.(?:bmp|png)', first_name, re.I):
+                return _to_rgb(_decode_image(directory / first_name))
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            pass
+    files = _list_dir_images(directory)
+    if not files:
+        raise ValueError(f'目录中没有可显示的参考图像：{directory.name}')
+    return _to_rgb(_decode_image(files[0]))
+
+
+def _load_dataset_dir(directory: Path, sample_count: int, cancel) -> tuple[list[Path], str | None, str | None, tuple[int, int]]:
+    manifest = directory / 'capture.json'
+    if manifest.is_file() and not manifest.is_symlink():
+        try:
+            paths, kind, identity, (w, h, _) = _capture(directory, sample_count, cancel)
+            return paths, kind, identity, (w, h)
+        except ValueError:
+            # Fall back to scanning image files directly when capture.json is incomplete/stopped early
+            # unless the directory simply has too few frames.
+            files = _list_dir_images(directory)
+            if len(files) < _MIN_FRAMES:
+                raise
+    else:
+        files = _list_dir_images(directory)
+    if len(files) < _MIN_FRAMES:
+        raise ValueError(f'{directory.name} 图像数量不足（{len(files)} 张，至少需要 {_MIN_FRAMES} 张）。')
+    first = _decode_image(files[0])
+    h, w = first.shape[:2]
+    indices = np.linspace(0, len(files) - 1, min(len(files), sample_count), dtype=int)
+    sampled = [files[i] for i in indices]
+    kind, identity, _ = _read_manifest_metadata(directory)
+    return sampled, kind, identity, (w, h)
+
+
+def _read_images(paths, cancel, expected_shape=None):
     for path in paths:
         _check(cancel)
-        frame = cv2.imdecode(np.frombuffer(path.read_bytes(), np.uint8), cv2.IMREAD_UNCHANGED)
-        if frame is None or frame.dtype != np.uint8 or not (frame.ndim == 2 or (frame.ndim == 3 and frame.shape[2] == 3)):
-            raise ValueError(f'不是可用的 8-bit 采集帧：{path.name}')
-        yield cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+        frame = _decode_image(path)
+        if expected_shape is not None and frame.shape[:2] != expected_shape:
+            raise ValueError(f'图像尺寸不一致：{path.name} 为 {frame.shape[1]}×{frame.shape[0]}，期望 {expected_shape[1]}×{expected_shape[0]}。')
+        if frame.ndim == 2:
+            yield frame
+        elif frame.shape[2] == 4:
+            yield cv2.cvtColor(frame, cv2.COLOR_BGRA2GRAY)
+        else:
+            yield cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
 
 def scan_capture_dirs(directories, *, geometry_confirmed=False, cancel: Cancel = None, sample_count=24):
@@ -528,27 +1093,93 @@ def scan_capture_dirs(directories, *, geometry_confirmed=False, cancel: Cancel =
                    source_kind=captures[0][1], source_identity=identity, geometry_confirmed=geometry_confirmed)
 
 
-def scan_datasets(directories, *, geometry_confirmed=False, cancel=None):
-    """Analyze every selected recording; sort by measured illumination, not its filename."""
-    paths = [Path(p).resolve(strict=True) for p in directories]
-    if not 3 <= len(paths) <= 12 or len(set(paths)) != len(paths):
-        raise ValueError('请选择 3–12 个不同的数据集，至少覆盖三个明显不同的亮度。')
-    captures = [_capture(p, 24, cancel) for p in paths]
-    if len({(kind, identity, geometry) for _, kind, identity, geometry in captures}) != 1:
-        raise ValueError('数据集的设备、来源或图像尺寸不一致，不能联合分析。')
-    _, kind, identity, _ = captures[0]
+def scan_datasets(directories, *, geometry_confirmed=True, allow_mixed_sources=True, cancel=None, sample_count=24):
+    """Analyze every selected recording or image folder; sort by measured illumination."""
+    _check(cancel)
     if type(geometry_confirmed) is not bool:
         raise ValueError('需要明确的几何确认状态。')
-    ranked = []
-    for path, (files, _, _, _) in zip(paths, captures):
-        level = _summarize(_read_images(files, cancel), 'decoded-full', None, cancel)
-        ranked.append((level, path))
-    ranked.sort(key=lambda row: row[0].brightness)
-    levels, ordered_paths = zip(*ranked)
-    result = _analyze_levels(levels, 'decoded-full', kind, identity, geometry_confirmed, cancel, datasets=True)
-    problems = tuple(f'{path}：' + '、'.join(msg for msg, bad in [('截断', level.clipped), ('亮度漂移', level.drift)] if bad)
-                     for level, path in ranked if level.clipped or level.drift)
-    return replace(result, warnings=result.warnings + problems), ordered_paths, tuple(level.brightness for level in levels)
+    if type(sample_count) is not int or not _MIN_FRAMES <= sample_count <= _MAX_FRAMES:
+        raise ValueError('单组抽样帧数无效。')
+    paths = [Path(p).resolve(strict=True) for p in directories]
+    if not paths or len(set(paths)) != len(paths):
+        raise ValueError('请选择至少一个数据集，不能重复选择同一目录。')
+    loaded = [_load_dataset_dir(p, sample_count, cancel) for p in paths]
+    shapes = {geom for _, _, _, geom in loaded}
+    if len(shapes) != 1:
+        desc = '、'.join(f'{w}×{h}' for w, h in sorted(shapes))
+        raise ValueError(f'所选数据集图像尺寸不一致（{desc}），不能联合分析。')
+    width, height = loaded[0][3]
+    sources = {(kind, identity) for _, kind, identity, _ in loaded}
+    distinct_identities = {identity for _, _, identity, _ in loaded if identity}
+    extra_warnings: list[str] = []
+    if len(sources) == 1:
+        kind, identity = loaded[0][1], loaded[0][2]
+    elif not allow_mixed_sources:
+        raise ValueError('数据集的设备或来源不一致，不能联合分析。')
+    else:
+        kind, identity = None, None
+        if len(distinct_identities) > 1:
+            extra_warnings.append('所选数据集包含不同设备标识，已按统一尺寸联合分析。')
+
+    spill = len(paths) * 4 * width * height > _SUMMARY_RAM_BYTES
+    with TemporaryFile() if spill else nullcontext() as backing:
+        planes = (np.memmap(backing, mode='w+', dtype=np.uint8, shape=(len(paths), 4, height, width))
+                  if spill else None)
+        ranked = []
+        for i, (path, (files, _, _, _)) in enumerate(zip(paths, loaded)):
+            level = _summarize(_read_images(files, cancel, expected_shape=(height, width)), 'decoded-full',
+                               (height, width), cancel, None if planes is None else planes[i])
+            ranked.append((level, path))
+        ranked.sort(key=lambda row: row[0].brightness)
+        good = [(v, p) for v, p in ranked if not v.clipped and not v.drift]
+        if good:
+            levels, ordered_paths = zip(*good)
+            result = _analyze_levels(levels, 'decoded-full', kind, identity, geometry_confirmed, cancel, datasets=True)
+        else:
+            levels, ordered_paths = zip(*ranked)
+            candidates, arrays = _regions(levels, 'decoded-full', '', cancel, include_points=True, spatial_only=True)
+            asset = FlatfieldAsset(width, height, 'decoded-full', identity, kind, geometry_confirmed, *arrays)
+            notes = []
+            if (width, height) != (1920, 1080) or not geometry_confirmed or kind != 'usb' or not identity:
+                notes.append('设备或原生 1080p 全幅几何未确认；仅供 PC 复核或手动转换，不可直接按设备身份绑定。')
+            result = ScanResult(tuple(candidates), asset, bool(arrays[0].size), tuple(notes), identity)
+            extra_warnings.append('所选数据集存在亮度截断或漂移，已按显著异常像素生成插值规则，请复核后再使用。')
+        problems = tuple(f'{p.name}（灰度 {v.brightness:.0f}）：' + '、'.join(
+            msg for msg, bad in [('截断', v.clipped), ('亮度漂移', v.drift)] if bad) + '。'
+            for v, p in ranked if v.clipped or v.drift)
+        return replace(result, warnings=result.warnings + tuple(extra_warnings) + problems), ordered_paths, tuple(v.brightness for v in levels)
+
+
+def summarize_asset(asset: FlatfieldAsset) -> AssetSummary:
+    """Summarize an NPZ asset and report whether it can compile into a 1080p UVCRGN1 board table."""
+    validate_asset(asset)
+    pixel_count = int(len(asset.x))
+    region_count = int(np.unique(asset.region).size) if pixel_count else 0
+    interpolate_count = int(np.count_nonzero(asset.interpolate)) if asset.interpolate is not None else 0
+    affine_count = pixel_count - interpolate_count
+    blocker = None
+    if pixel_count == 0:
+        blocker = '校正包中没有任何像素规则。'
+    elif pixel_count > 65536:
+        blocker = f'像素数（{pixel_count}）超过板端上限 65536。'
+    elif (asset.width, asset.height) != (1920, 1080):
+        blocker = f'当前尺寸为 {asset.width}×{asset.height}，板端仅支持 1920×1080。'
+    elif asset.domain != 'decoded-full':
+        blocker = f'当前亮度域为 {asset.domain}，板端转换仅支持 decoded-full。'
+    return AssetSummary(
+        width=asset.width,
+        height=asset.height,
+        domain=asset.domain,
+        pixel_count=pixel_count,
+        region_count=region_count,
+        affine_count=affine_count,
+        interpolate_count=interpolate_count,
+        source_kind=asset.source_kind,
+        source_identity=asset.source_identity,
+        geometry_confirmed=asset.geometry_confirmed,
+        board_compatible=(blocker is None),
+        board_blocker=blocker,
+    )
 
 
 def validate_asset(a):

@@ -1,8 +1,11 @@
 """Native-scale regression for a mid-brightness defect larger than the 5×5 kernel."""
+import json
+
+import cv2
 import numpy as np
 import pytest
 
-from noise_detect.defects.flatfield import apply_asset, compute
+from noise_detect.defects.flatfield import apply_asset, compute, scan_datasets
 
 
 @pytest.mark.parametrize('polarity', [1, -1])
@@ -39,3 +42,29 @@ def test_uneven_clean_field_has_no_approved_regions():
     groups = [[np.rint(level + grad).astype(np.uint8)]*5 for level in (25, 108, 175)]
     result = compute(groups)
     assert not result.candidates and result.asset.x.size == 0
+
+
+@pytest.mark.parametrize('persistent', [False, True])
+def test_wide_dark_patch_against_sloping_background(tmp_path, persistent):
+    y, x = np.indices((576, 800))
+    clean = 87 + .035*x - .024*y + 2*np.sin(x/160)
+    # Uneven interior and gradual, non-circular rim; intentionally off-center.
+    radius = np.hypot((x-461)/111, (y-246)/79)
+    loss = np.clip((1.25-radius)/.5, 0, 1) * (28 + 4*np.sin(x/13))
+    rows = []
+    for i in range(7):
+        a = np.rint(clean - (loss if persistent or i == 1 else 0)).astype(np.uint8)
+        name = f'frame-{i}.png'
+        (tmp_path/name).write_bytes(cv2.imencode('.png', a)[1].tobytes())
+        rows.append(dict(sequence=i, file=name))
+    (tmp_path/'capture.json').write_text(json.dumps(dict(version=1, source_kind='usb',
+        source_identity='unit-A', error=None, frames=rows)))
+    result, _, _ = scan_datasets([tmp_path]); asset = result.asset
+    if not persistent:
+        assert not result.candidates and not asset.x.size
+        return
+    spot, = result.candidates
+    assert spot.kind == 'soft' and np.unique(asset.region).tolist() == [spot.y*asset.width + spot.x]
+    mask = np.zeros(x.shape, bool); mask[asset.y, asset.x] = True
+    assert mask[loss >= 12].mean() > .98
+    assert not mask[loss <= 2].any()

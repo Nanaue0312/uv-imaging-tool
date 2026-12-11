@@ -510,7 +510,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.marker_panel, "画面采集与校正")
         self.tabs.setTabToolTip(
             1,
-            "按所选分辨率预览视频画面，抓取 1920×1080 单帧或连续无损帧集，人工标记亮点与暗点并导出相机端 .cal 缺陷校正表",
+            "采集 1920×1080 无损帧集，分析任意本地图片数据集并生成 NPZ，转换为板端 .bin 缺陷校正表或通过 ADB 上传",
         )
         self.dac_panel = DacPanel()
         self.tabs.addTab(self.dac_panel, "DAC 曲线标定")
@@ -1002,8 +1002,8 @@ class MainWindow(QMainWindow):
         token = None
         if self.worker is not None:
             source = self.active_source
-            if (not identity or not source or source.kind != 'usb' or source.device_unique_id != identity
-                    or not self.resolution or not self.worker.isRunning()):
+            if (not source or source.kind != 'usb' or not self.resolution or not self.worker.isRunning()
+                    or (identity is not None and (not identity or source.device_unique_id != identity))):
                 raise ValueError('无法核实当前预览的来源及实际分辨率，请先手动关闭预览。')
             token = source, self.resolution
         self._reload_handoff = True  # hotplug refresh must not reset a frozen task during maintenance

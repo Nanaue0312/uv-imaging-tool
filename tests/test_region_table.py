@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from noise_detect.defects.flatfield import FlatfieldAsset, load_asset, save_asset, select_soft
-from noise_detect.defects.region_table import compile_region_table
+from noise_detect.defects.region_table import compile_region_table, export_region_bin, parse_region_table
 
 CONFIRM = dict(source_identity='uvc-path-7', confirmed_serial='board-2',
                native_geometry_confirmed=True, board_y_domain='decoded-full')
@@ -96,3 +96,19 @@ def test_empty_region_or_overflow_after_merging_hard_footprints():
         compile_region_table(select_soft(sample_asset(), []), {(1, 1): 1}, **CONFIRM)
     with pytest.raises(ValueError, match='65536'):
         compile_region_table(sample_asset(), {(x,y): 1 for x in range(2,1918,5) for y in range(2,47,5)}, **CONFIRM)
+
+
+def test_relaxed_conversion_and_bin_export_roundtrip(tmp_path):
+    arbitrary = replace(sample_asset(sparse=True), source_kind=None, source_identity=None, geometry_confirmed=False)
+    dest = tmp_path / 'regions_1920x1080.bin'
+    blob, info = export_region_bin(arbitrary, dest, target_serial='cam-42', board_y_domain='y-limited')
+    assert dest.read_bytes() == blob
+    parsed = parse_region_table(blob)
+    assert parsed == info
+    assert parsed.serial == 'cam-42'
+    assert parsed.board_y_domain == 'y-limited'
+    assert parsed.entry_count == 3 and parsed.affine_count == 2 and parsed.interpolate_count == 1
+    corrupted = bytearray(blob)
+    corrupted[-1] ^= 0xFF
+    with pytest.raises(ValueError, match='CRC32'):
+        parse_region_table(bytes(corrupted))
