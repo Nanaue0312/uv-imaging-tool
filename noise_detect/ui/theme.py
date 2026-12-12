@@ -215,6 +215,10 @@ QPushButton[buttonRole="subtle"]:disabled {
     border-color: #e2e8f0;
 }
 
+QPushButton[compact="true"] {
+    padding: 3px 6px;
+}
+
 QPushButton[buttonRole="primary"] {
     background-color: #2563eb;
     color: #ffffff;
@@ -741,6 +745,33 @@ QLabel[role="infoBanner"] {
     font-weight: 500;
 }
 
+QLabel[role="warningBanner"] {
+    background-color: #fffbeb;
+    color: #92400e;
+    border: 1px solid #fcd34d;
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-weight: 500;
+}
+
+QLabel[role="errorBanner"] {
+    background-color: #fef2f2;
+    color: #991b1b;
+    border: 1px solid #fca5a5;
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-weight: 500;
+}
+
+QLabel[role="successBanner"] {
+    background-color: #ecfdf5;
+    color: #065f46;
+    border: 1px solid #6ee7b7;
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-weight: 500;
+}
+
 QLabel[role="videoCanvas"] {
     background-color: #0f172a;
     color: #cbd5e1;
@@ -753,6 +784,114 @@ QFrame[role="panelCard"] {
     background-color: #ffffff;
     border: 1px solid #dbe2ea;
     border-radius: 8px;
+}
+
+QFrame[role="stepperBar"] {
+    background-color: #ffffff;
+    border: 1px solid #dbe2ea;
+    border-radius: 8px;
+}
+
+QPushButton[buttonRole="stepTab"] {
+    background-color: transparent;
+    color: #475569;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-weight: 600;
+    text-align: left;
+}
+
+QPushButton[buttonRole="stepTab"]:hover:!disabled {
+    background-color: #f8fafc;
+    border-color: #cbd5e1;
+    color: #0f172a;
+}
+
+QPushButton[buttonRole="stepTab"][stepActive="true"] {
+    background-color: #eff6ff;
+    border: 1px solid #93c5fd;
+    color: #1d4ed8;
+}
+
+QPushButton[buttonRole="stepTab"][stepDone="true"][stepActive="false"] {
+    background-color: #f0fdf4;
+    border: 1px solid #bbf7d0;
+    color: #047857;
+}
+
+QPushButton[buttonRole="segment"] {
+    background-color: #f8fafc;
+    color: #334155;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+QPushButton[buttonRole="segment"]:hover:!disabled:!checked {
+    background-color: #f1f5f9;
+    border-color: #94a3b8;
+    color: #0f172a;
+}
+
+QPushButton[buttonRole="segment"]:checked {
+    background-color: #2563eb;
+    color: #ffffff;
+    border-color: #2563eb;
+    font-weight: 600;
+}
+
+QPushButton[buttonRole="segment"]:disabled {
+    background-color: #f8fafc;
+    color: #94a3b8;
+    border-color: #e2e8f0;
+}
+
+QPushButton[buttonRole="chip"] {
+    background-color: #f1f5f9;
+    color: #334155;
+    border: 1px solid #cbd5e1;
+    border-radius: 11px;
+    padding: 2px 9px;
+    min-height: 18px;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+QPushButton[buttonRole="chip"]:hover:!disabled {
+    background-color: #eff6ff;
+    border-color: #93c5fd;
+    color: #1d4ed8;
+}
+
+QPushButton[buttonRole="chip"]:disabled {
+    background-color: #f8fafc;
+    color: #94a3b8;
+    border-color: #e2e8f0;
+}
+
+QFrame[role="actionStepCard"] {
+    background-color: #f8fafc;
+    border: 1px solid #dbe2ea;
+    border-radius: 8px;
+}
+
+QFrame[role="actionStepCard"][stepState="ready"] {
+    background-color: #eff6ff;
+    border: 1px solid #93c5fd;
+}
+
+QFrame[role="actionStepCard"][stepState="done"] {
+    background-color: #ecfdf5;
+    border: 1px solid #6ee7b7;
+}
+
+QFrame[role="infoCard"] {
+    background-color: #f8fafc;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
 }
 
 QFrame[role="metricCard"] {

@@ -434,3 +434,200 @@ def test_single_level_diffuse_halo_eliminates_contour_ring(tmp_path):
     )
     info = parse_region_table(blob)
     assert info.entry_count == len(result.asset.x) and info.interpolate_count == 0
+
+
+def test_stepper_badges_capture_presets_and_main_window_pu_visibility(tmp_path, monkeypatch):
+    from noise_detect.config import AppConfig
+    import noise_detect.ui.main_window as mw_mod
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(AppConfig, 'load', lambda: AppConfig(output_directory=tmp_path))
+    monkeypatch.setattr(mw_mod, 'probe_video_devices', lambda: [])
+    monkeypatch.setattr('noise_detect.ui.main_window.QMediaDevices.videoInputs', lambda: [])
+
+    window = mw_mod.MainWindow()
+    try:
+        window.show()
+        window.tabs.setCurrentIndex(1)
+        app.processEvents()
+        panel = window.marker_panel
+        assert not window.usb_scroll.isHidden()
+
+        # Non-1080p preview triggers warning banner; 1080p clears it and updates luma badge
+        panel.set_preview(np.zeros((720, 1280, 3), np.uint8))
+        assert not panel.capture_warning_banner.isHidden()
+        assert not panel.capture_button.isEnabled()
+
+        panel.set_preview(np.full((1080, 1920, 3), 64, np.uint8))
+        assert panel.capture_warning_banner.isHidden()
+        assert panel.capture_button.isEnabled()
+        assert '1920×1080' in panel.resolution_badge.text()
+
+        # Preset chip fills capture_name
+        panel.preset_buttons[1].click()
+        assert panel.capture_name.text() == '低亮'
+
+        # Stepper navigation switches pages and hides PU sidebar on Steps 2 & 3
+        panel.deploy_widget._devices_loaded_once = True
+        panel.step_buttons[1].click()
+        app.processEvents()
+        assert panel.workflow_tabs.currentIndex() == 1
+        assert window.usb_scroll.isHidden()
+
+        panel.step_buttons[2].click()
+        app.processEvents()
+        assert panel.workflow_tabs.currentIndex() == 2
+        assert window.usb_scroll.isHidden()
+
+        panel.step_buttons[0].click()
+        app.processEvents()
+        assert panel.workflow_tabs.currentIndex() == 0
+        assert not window.usb_scroll.isHidden()
+    finally:
+        window.close()
+
+
+def test_analysis_collapse_filtering_inplace_replay_and_deploy_pipeline_ux(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    fake_adb = _FakeAdb([Device('board-ux', 'usb:1 transport_id:5')])
+    panel = DatasetPanel(output_root=tmp_path, adb=fake_adb)
+    panel.show()
+    app.processEvents()
+
+    g1 = _make_plain_images(tmp_path / '暗场', 10, size=(1920, 1080), defect=(36, 30, 245))
+    g2 = _make_plain_images(tmp_path / '中灰', 100, size=(1920, 1080), defect=(36, 30, 245))
+    aw = panel.analysis_widget
+    aw.add_paths([g1, g2])
+    assert not aw.dataset_body.isHidden()
+
+    aw.run_button.click()
+    _wait_until(lambda: not aw.is_busy() and aw.result is not None)
+    assert aw.dataset_body.isHidden()  # auto-collapsed after analysis
+    assert '实测灰度' in aw.dataset_summary_label.text()
+
+    # In-place corrected view toggle works without opening modal
+    aw.view_corrected_btn.click()
+    assert aw.canvas._view_mode == 'corrected'
+    aw.view_overlay_btn.click()
+    assert aw.canvas._view_mode == 'overlay'
+
+    # Kind filter hides non-matching items without shifting candidate indices
+    dark_idx = aw.kind_filter_combo.findData('dark')
+    aw.kind_filter_combo.setCurrentIndex(dark_idx)
+    assert aw.items.item(0).isHidden()
+    aw.kind_filter_combo.setCurrentIndex(0)
+    assert not aw.items.item(0).isHidden()
+
+    # Unchecking item updates canvas checked indices
+    aw.unselect_all_button.click()
+    assert aw.canvas._checked_indices == set()
+    aw.select_recommended_btn.click()
+    assert aw.canvas._checked_indices == {0}
+
+    # Forward to deploy step: reload button visible but disabled before upload
+    aw.forward_button.click()
+    dw = panel.deploy_widget
+    _wait_until(lambda: not dw.is_busy() and dw.device_combo.count() == 1)
+    assert not dw.reload_button.isHidden()
+    assert not dw.reload_button.isEnabled()
+    assert dw.save_npz_copy_button.isEnabled()
+
+    # Save NPZ copy directly from Step 3
+    copy_path = tmp_path / 'step3_copy.npz'
+    monkeypatch.setattr('noise_detect.ui.calibration_deploy.QFileDialog.getSaveFileName',
+                        lambda *args: (str(copy_path), ''))
+    assert dw.save_npz_copy() == copy_path
+    assert copy_path.is_file()
+
+    # Upload & check_reload -> receipt card shown, reload enabled
+    dw.upload_button.click()
+    _wait_until(lambda: not dw.is_busy())
+    assert not dw.receipt_card.isHidden()
+    assert dw.reload_button.isEnabled()
+
+    # Reload completes -> verify_preview_button returns user to Step 1
+    dw.reload_button.click()
+    _wait_until(lambda: not dw.is_busy())
+    assert not dw.verify_preview_button.isHidden()
+    dw.verify_preview_button.click()
+    assert panel.workflow_tabs.currentIndex() == 0
+
+    # Blocker banner explains .bin serial mismatch
+    bin_path = tmp_path / 'mismatch.bin'
+    export_region_bin(dw._asset, bin_path, target_serial='other-serial')
+    dw.load_file(bin_path)
+    assert not dw.blocker_banner.isHidden()
+    assert 'other-serial' in dw.blocker_banner.text()
+
+    # Removing a dataset path cleanly removes it and invalidates stale results
+    assert aw.remove_path(g1)
+    assert len(aw.dataset_paths()) == 1
+    assert aw.result is None
+    panel.close()
+
+
+def test_analysis_defaults_to_fit_to_view_and_modules_use_separate_directories(tmp_path, monkeypatch):
+    from noise_detect.config import AppConfig
+    import noise_detect.ui.main_window as mw_mod
+
+    app = QApplication.instance() or QApplication([])
+    root_a = tmp_path / 'root_a'
+    root_b = tmp_path / 'root_b'
+    monkeypatch.setattr(AppConfig, 'load', lambda: AppConfig(output_directory=root_a))
+    monkeypatch.setattr(mw_mod, 'probe_video_devices', lambda: [])
+    monkeypatch.setattr('noise_detect.ui.main_window.QMediaDevices.videoInputs', lambda: [])
+
+    window = mw_mod.MainWindow()
+    try:
+        window.resize(1280, 760)
+        window.show()
+        app.processEvents()
+
+        # Verify each of the 3 modules points to its own subdirectory
+        assert window.output_path_label.text() == str(root_a / 'noise-detect')
+        assert window.marker_panel.output_root == root_a / 'image-calib'
+        assert window.marker_panel.analysis_widget.output_root == root_a / 'image-calib'
+        assert window.marker_panel.deploy_widget.output_root == root_a / 'image-calib'
+        assert window.dac_panel.output_root == root_a / 'dac-calib'
+
+        # Changing root directory propagates to all 3 modules
+        monkeypatch.setattr('noise_detect.ui.main_window.QFileDialog.getExistingDirectory',
+                            lambda *args: str(root_b))
+        monkeypatch.setattr(AppConfig, 'save', lambda self: None)
+        window.output_button.click()
+        assert window.output_path_label.text() == str(root_b / 'noise-detect')
+        assert window.marker_panel.output_root == root_b / 'image-calib'
+        assert window.dac_panel.output_root == root_b / 'dac-calib'
+
+        # Candidate review defaults to fit-to-view (auto_focus_check unchecked, zoom < 1.0 for 1080p)
+        window.tabs.setCurrentIndex(1)
+        window.marker_panel.workflow_tabs.setCurrentIndex(1)
+        app.processEvents()
+
+        aw = window.marker_panel.analysis_widget
+        assert not aw.auto_focus_check.isChecked()
+        g1 = _make_plain_images(tmp_path / 'img_a', 20, size=(1920, 1080), defect=(400, 300, 245))
+        aw.add_paths([g1])
+        aw.run_button.click()
+        _wait_until(lambda: not aw.is_busy() and aw.result is not None)
+        app.processEvents()
+        assert aw.canvas.current_zoom() < 1.0
+
+        # Layout changes after loading must still show the whole image.
+        aw.canvas.setFixedSize(480, 280)
+        app.processEvents()
+        fitted = aw.canvas.current_zoom()
+        image_rect = aw.canvas.mapFromScene(aw.canvas.sceneRect()).boundingRect()
+        assert aw.canvas.viewport().rect().contains(image_rect)
+        aw.fit_button.click()
+        assert fitted == pytest.approx(aw.canvas.current_zoom())
+
+        aw.actual_button.click()
+        aw.canvas.setFixedSize(640, 400)
+        app.processEvents()
+        assert aw.canvas.current_zoom() == 1.0
+        aw.canvas.set_result(aw.reference_rgb, aw.result, exact_points=True)
+        app.processEvents()
+        assert fitted < aw.canvas.current_zoom() < 1.0
+    finally:
+        window.close()

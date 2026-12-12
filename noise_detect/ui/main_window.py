@@ -56,7 +56,12 @@ from noise_detect.camera.video_analysis_worker import (
     VideoAnalysisProgress,
     VideoAnalysisWorker,
 )
-from noise_detect.config import AppConfig
+from noise_detect.config import (
+    AppConfig,
+    MODULE_DAC_CALIB,
+    MODULE_IMAGE_CALIB,
+    MODULE_NOISE_DETECT,
+)
 from noise_detect.models import DetectionSettings, UsbPuControlSettings
 from noise_detect.recording.result_loader import (  # type: ignore[import-not-found]
     load_recording,
@@ -155,8 +160,7 @@ class MainWindow(QMainWindow):
         )
         self._reset_usb_pu_capabilities()
         self._apply_usb_pu_controls(self.config.usb_pu_controls)
-        self.output_path_label.setText(str(self.config.output_directory))
-        self.output_path_label.setToolTip(f"当前输出根目录：{self.config.output_directory}")
+        self._update_output_path_label()
         self._connect_signals()
         self.dac_panel.state_changed.connect(self._update_controls)
         self._hotplug_followups: list[int] = []
@@ -221,9 +225,9 @@ class MainWindow(QMainWindow):
         self.open_button.setToolTip("打开当前选定视频源并启动实时画面预览")
         self.close_button = QPushButton("关闭设备")
         self.close_button.setToolTip("断开当前视频源并释放硬件或网络资源")
-        self.output_button = QPushButton("选择输出目录")
+        self.output_button = QPushButton("选择输出根目录")
         self.output_button.setToolTip(
-            "选择监测记录与离线视频分析结果的保存根目录（每次任务将新建以设备名称与时间命名的独立子目录）"
+            "选择三模块共用的数据输出根目录（默认 /tmp，其下按 noise-detect、image-calib、dac-calib 分目录保存）"
         )
         self.output_path_label = QLabel()
         set_label_role(self.output_path_label, "pathBadge")
@@ -504,7 +508,9 @@ class MainWindow(QMainWindow):
             0,
             "对连续实时画面或离线视频中的白色光斑进行检测、数量统计并生成交互式结果折线图",
         )
-        self.marker_panel = DatasetPanel(output_root=self.config.output_directory)
+        self.marker_panel = DatasetPanel(
+            output_root=self.config.module_output_directory(MODULE_IMAGE_CALIB)
+        )
         self.marker_panel.reload_preview_hooks = (self._prepare_reload_preview, self._restore_reload_preview,
                                                  self._end_reload_handoff)
         self.tabs.addTab(self.marker_panel, "画面采集与校正")
@@ -512,7 +518,9 @@ class MainWindow(QMainWindow):
             1,
             "采集 1920×1080 无损帧集，分析任意本地图片数据集并生成 NPZ，转换为板端 .bin 缺陷校正表或通过 ADB 上传",
         )
-        self.dac_panel = DacPanel()
+        self.dac_panel = DacPanel(
+            output_root=self.config.module_output_directory(MODULE_DAC_CALIB)
+        )
         self.tabs.addTab(self.dac_panel, "DAC 曲线标定")
         self.tabs.setTabToolTip(
             2,
@@ -587,6 +595,7 @@ class MainWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self.tabs.currentChanged.connect(self._tab_changed)
         self.marker_panel.capture_changed.connect(self._set_marker_capture)
+        self.marker_panel.workflow_step_changed.connect(self._update_controls)
         self.source_combo.currentIndexChanged.connect(self._source_changed)
         self.rtsp_url_edit.textChanged.connect(self._source_changed)
         self.device_combo.currentIndexChanged.connect(self._refresh_usb_resolutions)
@@ -1389,7 +1398,7 @@ class MainWindow(QMainWindow):
                 self.source_fps = source_fps
             device_label = self.active_source.label if self.active_source else '相机'
             session = RecordingSession(
-                self.config.output_directory,
+                self.config.module_output_directory(MODULE_NOISE_DETECT),
                 settings,
                 source_fps=source_fps,
                 export_spot_coordinates=self.export_spot_coordinates_check.isChecked(),
@@ -1493,7 +1502,7 @@ class MainWindow(QMainWindow):
             return
         worker = VideoAnalysisWorker(
             Path(selected),
-            self.config.output_directory,
+            self.config.module_output_directory(MODULE_NOISE_DETECT),
             settings,
             show_marker_boxes=self.show_marker_boxes_check.isChecked(),
             export_spot_coordinates=self.export_spot_coordinates_check.isChecked(),
@@ -1608,10 +1617,11 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _view_frame_results(self) -> None:
+        noise_dir = self.config.module_output_directory(MODULE_NOISE_DETECT)
         initial_directory = (
             self.last_results_path.parent
             if self.last_results_path is not None and self.last_results_path.exists()
-            else self.config.output_directory
+            else (noise_dir if noise_dir.exists() else self.config.output_directory)
         )
         selected, _ = QFileDialog.getOpenFileName(
             self,
@@ -1664,22 +1674,35 @@ class MainWindow(QMainWindow):
         whole_seconds, millis = divmod(remainder, 1000)
         return f"{hours:02d}:{minutes:02d}:{whole_seconds:02d}.{millis:03d}"
 
+    def _update_output_path_label(self) -> None:
+        noise_dir = self.config.module_output_directory(MODULE_NOISE_DETECT)
+        image_dir = self.config.module_output_directory(MODULE_IMAGE_CALIB)
+        dac_dir = self.config.module_output_directory(MODULE_DAC_CALIB)
+        self.output_path_label.setText(str(noise_dir))
+        self.output_path_label.setToolTip(
+            f"当前输出根目录：{self.config.output_directory}\n"
+            f"• 噪声监测：{noise_dir}\n"
+            f"• 画面采集与校正：{image_dir}\n"
+            f"• DAC 曲线标定：{dac_dir}"
+        )
+
     @Slot()
     def _choose_output_directory(self) -> None:
         selected = QFileDialog.getExistingDirectory(
             self,
-            "选择输出目录",
+            "选择输出根目录",
             str(self.config.output_directory),
         )
         if selected:
+            new_root = Path(selected)
             try:
-                self.marker_panel.set_output_root(Path(selected))
+                self.marker_panel.set_output_root(new_root / MODULE_IMAGE_CALIB)
             except ValueError as error:
                 QMessageBox.warning(self, '无法切换输出目录', str(error))
                 return
-            self.config.output_directory = Path(selected)
-            self.output_path_label.setText(selected)
-            self.output_path_label.setToolTip(f"当前输出根目录：{selected}")
+            self.config.output_directory = new_root
+            self.dac_panel.set_output_root(self.config.module_output_directory(MODULE_DAC_CALIB))
+            self._update_output_path_label()
             try:
                 self.config.save()
             except OSError as error:
@@ -1743,7 +1766,10 @@ class MainWindow(QMainWindow):
         self.usb_resolution_combo.setEnabled(editable_resolution and self.usb_resolution_combo.count() > 1)
         self._update_usb_resolution_status()
         dac = self._active_tab == 2
-        self.usb_scroll.setVisible(not dac)
+        show_usb_pu = (not dac) and (
+            self._active_tab != 1 or self.marker_panel.workflow_tabs.currentIndex() == 0
+        )
+        self.usb_scroll.setVisible(show_usb_pu)
         if dac:
             busy = self.dac_panel.busy or self.dac_panel.active
             connected = self.dac_panel.connected

@@ -17,6 +17,7 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 
 from noise_detect.camera.resolutions import camera_device_resolutions
+from noise_detect.config import MODULE_DAC_CALIB, default_output_directory
 from noise_detect.dac.calibration import CalibrationProject, NODE_X
 from noise_detect.dac.devices import discover_devices, match_device, SetpointConnection
 from noise_detect.dac.preview import CameraPreview
@@ -50,8 +51,9 @@ class ControlJob(QThread):
 class DacPanel(QWidget):
     state_changed = Signal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, output_root: Path | None = None):
         super().__init__(parent)
+        self.output_root = Path(output_root) if output_root is not None else (default_output_directory() / MODULE_DAC_CALIB)
         self.catalog = []
         self.connections = []
         self.previews = []
@@ -135,7 +137,11 @@ class DacPanel(QWidget):
         files.addWidget(project_tag)
         for button in (self.new_button, self.load_button, self.save_button, self.export_button):
             files.addWidget(button)
-        files.addStretch(1)
+        files.addSpacing(6)
+        self.output_dir_label = QLabel()
+        set_label_role(self.output_dir_label, "muted")
+        self._refresh_output_dir_label()
+        files.addWidget(self.output_dir_label, 1)
         top_card_layout.addLayout(files)
         configure_group_box(top_group)
         root.addWidget(top_group)
@@ -804,10 +810,21 @@ class DacPanel(QWidget):
         self.render_project()
         self.refresh()
 
+    def set_output_root(self, root: Path) -> None:
+        self.output_root = Path(root)
+        self._refresh_output_dir_label()
+
+    def _refresh_output_dir_label(self) -> None:
+        self.output_dir_label.setText(f'保存目录：{self.output_root}')
+        self.output_dir_label.setToolTip(f'DAC 工程与 LUT 压缩包默认保存目录：{self.output_root}')
+
     def load_project(self):
         if self.active or self.busy or not self.confirm_discard():
             return
-        path, _ = QFileDialog.getOpenFileName(self, '打开标定工程', '', 'JSON 文件 (*.json)')
+        start = str(self.output_root) if self.output_root.exists() else (
+            str(self.output_root.parent) if self.output_root.parent.exists() else ''
+        )
+        path, _ = QFileDialog.getOpenFileName(self, '打开标定工程', start, 'JSON 文件 (*.json)')
         if not path:
             return
         try:
@@ -823,10 +840,16 @@ class DacPanel(QWidget):
     def save_project(self):
         if self.project is None or self.busy:
             return False
-        path, _ = QFileDialog.getSaveFileName(self, '保存标定工程', str(self.path or 'dac-project.json'), 'JSON 文件 (*.json)')
+        try:
+            self.output_root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        default_path = str(self.path or (self.output_root / 'dac-project.json'))
+        path, _ = QFileDialog.getSaveFileName(self, '保存标定工程', default_path, 'JSON 文件 (*.json)')
         if not path:
             return False
         try:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
             self.project.save(Path(path))
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, '保存失败', str(error))
@@ -839,8 +862,14 @@ class DacPanel(QWidget):
             return
         try:
             data = self.project.export_bundle()
-            path, _ = QFileDialog.getSaveFileName(self, '导出完整映射表（不会上传至设备）', 'dac-lut.zip', 'ZIP 压缩包 (*.zip)')
+            try:
+                self.output_root.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+            default_path = str(self.output_root / 'dac-lut.zip')
+            path, _ = QFileDialog.getSaveFileName(self, '导出完整映射表（不会上传至设备）', default_path, 'ZIP 压缩包 (*.zip)')
             if path:
+                Path(path).parent.mkdir(parents=True, exist_ok=True)
                 atomic_write(Path(path), data)
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, '导出失败', str(error))
