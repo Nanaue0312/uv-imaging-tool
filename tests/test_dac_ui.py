@@ -131,8 +131,7 @@ def window(tmp_path, monkeypatch):
     monkeypatch.setattr('noise_detect.ui.dac_panel.CameraPreview', Preview)
     monkeypatch.setattr('noise_detect.ui.dac_panel.SetpointConnection', Connection)
     monkeypatch.setattr('noise_detect.ui.dac_panel.discover_devices', lambda: descriptors)
-    monkeypatch.setattr(QMessageBox, 'question', lambda parent, title, *args:
-        QMessageBox.StandardButton.Discard if title == '未保存标定工程' else QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(QMessageBox, 'question', lambda *args: QMessageBox.StandardButton.Yes)
     monkeypatch.setattr(QMessageBox, 'warning', lambda *args: QMessageBox.StandardButton.Ok)
     monkeypatch.setattr(QMessageBox, 'information', lambda *args: QMessageBox.StandardButton.Ok)
     win = MainWindow()
@@ -183,10 +182,10 @@ def test_manual_flow_locks_shared_controls_and_finishes_without_upload(window, t
     assert [c.mode for c in Connection.instances] == [0, 0]
     assert Connection.instances[0].mode_writes == [1, 0]
     assert Connection.instances[1].mode_writes == []
-    path = tmp_path / 'calibration.json'
+    path = tmp_path / 'dac-lut.zip'
     monkeypatch.setattr('noise_detect.ui.dac_panel.QFileDialog.getSaveFileName', lambda *args: (str(path), ''))
-    panel.save_button.click()
-    assert path.exists() and not panel.dirty
+    panel.export_button.click()
+    assert path.exists()
     assert all(c.writes for c in Connection.instances)
     win.tabs.setCurrentIndex(0)
     assert win.tabs.currentIndex() == 0
@@ -205,7 +204,6 @@ def test_disconnect_restores_other_device_and_clears_stale_images(window):
     assert Connection.instances[0].value == 700
     assert not panel.record_button.isEnabled()
     assert all(label.text() == '未连接' for label in panel.image_labels)
-    assert panel.dirty
 
 
 def test_stale_stream_stops_session_even_without_camera_error_signal(window):
@@ -305,17 +303,39 @@ def test_partial_mode_start_failure_keeps_session_evidence_in_ui(window, monkeyp
     assert panel.project.sessions[-1]['target_linear_verified'] is False
     assert panel.project.sessions[-1]['restore_errors'] == []
     assert 'reply lost' in panel.status.text()
-    assert panel.dirty
 
 
-def test_saved_project_from_different_devices_is_read_only(window):
-    from noise_detect.dac.calibration import CalibrationProject
+def test_switching_camera_pair_starts_fresh_without_project_identity_block(window):
+    from noise_detect.dac.calibration import CalibrationProject, ManualPoint
     app, win, panel = window
     panel.project = CalibrationProject('another-target', 'another-reference')
+    panel.project.record(ManualPoint(0, 123, 100.0, 100.0, '2026-01-01T00:00:00+00:00'))
+    panel.render_project()
     panel.begin_button.click()
     wait(app, panel)
-    assert not panel.active
-    assert all(not c.writes for c in Connection.instances)
+    assert panel.active
+    assert panel.project.points == ()
+    assert (panel.project.target_identity, panel.project.reference_identity) == ('serial:target', 'serial:reference')
+    panel.cancel_button.click()
+    wait(app, panel)
+
+
+def test_clear_points_resets_recorded_points(window):
+    app, win, panel = window
+    panel.begin_button.click()
+    wait(app, panel)
+    panel.poll()
+    panel.record_button.click()
+    wait(app, panel)
+    assert len(panel.project.points) == 1
+    panel.cancel_button.click()
+    wait(app, panel)
+    assert panel.clear_button.isEnabled()
+    assert panel.export_button.isEnabled()
+    panel.clear_button.click()
+    assert panel.project is None
+    assert not panel.clear_button.isEnabled()
+    assert not panel.export_button.isEnabled()
 
 
 def _select_combo_data(combo, target_data):
@@ -482,12 +502,16 @@ def test_preview_resolution_mismatch_and_fallback_status(monkeypatch):
 def test_dac_panel_labels_follow_glossary_and_formal_wording(window):
     _app, _win, panel = window
     titles = [group.title() for group in panel.findChildren(QGroupBox)]
-    assert '双相机配置与标定工程' in titles
+    assert '双相机配置与结果导出' in titles
     assert '人工亮度标定控制' in titles
-    assert panel.begin_button.text() == '开始 / 继续标定'
+    assert panel.begin_button.text() == '开始标定'
+    assert panel.clear_button.text() == '清空标定点'
     assert panel.apply_button.text() == '应用输出码'
     assert panel.record_button.text() == '记录 / 更新标定点'
     assert panel.export_button.text() == '导出 LUT (ZIP)'
+    assert not hasattr(panel, 'new_button')
+    assert not hasattr(panel, 'load_button')
+    assert not hasattr(panel, 'save_button')
     headers = [panel.table.horizontalHeaderItem(i).text() for i in range(4)]
     assert headers == ['设定值 x', '输出码 y', '参考亮度', '目标亮度']
     assert '整幅平均灰度' in panel.brightness_label.text()

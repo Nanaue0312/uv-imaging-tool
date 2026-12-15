@@ -1834,8 +1834,6 @@ class MainWindow(QMainWindow):
         previous = self._active_tab
         if previous == 2 and (self.dac_panel.active or self.dac_panel.busy):
             QMessageBox.information(self, '标定进行中', '请先完成或取消当前标定，待设备状态恢复后再切换页面。')
-        elif previous == 2 and not self.dac_panel.confirm_discard():
-            pass
         elif self.session is not None or self.recorder is not None or self.analysis_worker is not None:
             QMessageBox.information(self, "任务进行中", "请先停止当前记录或离线视频分析后再切换页面。")
         elif previous == 1 and not self.marker_panel.confirm_discard():

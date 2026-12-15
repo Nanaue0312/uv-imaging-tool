@@ -12,6 +12,7 @@ from ..mode import XU_GUID_BYTES, MODE_SELECTOR, MODE_SIZE, decode_mode, encode_
 
 setupapi = ctypes.WinDLL("setupapi", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+cfgmgr32 = ctypes.WinDLL("cfgmgr32", use_last_error=True)
 
 
 class GUID(ctypes.Structure):
@@ -116,6 +117,12 @@ setupapi.SetupDiGetDeviceRegistryPropertyW.argtypes = [wintypes.HANDLE, ctypes.P
                                                        ctypes.c_void_p, wintypes.DWORD,
                                                        ctypes.POINTER(wintypes.DWORD)]
 setupapi.SetupDiDestroyDeviceInfoList.argtypes = [wintypes.HANDLE]
+cfgmgr32.CM_Get_Device_IDW.restype = wintypes.DWORD
+cfgmgr32.CM_Get_Device_IDW.argtypes = [wintypes.DWORD, wintypes.LPWSTR, wintypes.ULONG, wintypes.ULONG]
+cfgmgr32.CM_Get_Parent.restype = wintypes.DWORD
+cfgmgr32.CM_Get_Parent.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD, wintypes.ULONG]
+CR_SUCCESS = 0
+MAX_DEVICE_ID_LEN = 200
 
 
 class _WinDevice:
@@ -249,6 +256,34 @@ class _WinDevice:
             self.handle = None
 
 
+def _devinst_id(devinst):
+    buf = ctypes.create_unicode_buffer(MAX_DEVICE_ID_LEN + 1)
+    if cfgmgr32.CM_Get_Device_IDW(devinst, buf, len(buf), 0) != CR_SUCCESS:
+        return None
+    return buf.value
+
+
+def _devinst_usb_instance_ids(devinst):
+    """Return the PnP instance IDs for devinst and its immediate parent.
+
+    Composite USB cameras expose child interfaces like
+    ``USB\\VID_xxxx&PID_yyyy&MI_00\\7&...&0&0000`` whose instance component is
+    Windows-generated, while the parent ``USB\\VID_xxxx&PID_yyyy\\<serial>``
+    carries the hardware USB serial number.
+    """
+    ids = []
+    current = wintypes.DWORD(devinst)
+    for _ in range(2):
+        instance_id = _devinst_id(current.value)
+        if instance_id:
+            ids.append(instance_id)
+        parent = wintypes.DWORD(0)
+        if cfgmgr32.CM_Get_Parent(ctypes.byref(parent), current.value, 0) != CR_SUCCESS:
+            break
+        current = parent
+    return tuple(ids)
+
+
 def _interfaces():
     hdev = setupapi.SetupDiGetClassDevsW(ctypes.byref(KSCATEGORY_VIDEO), None, None,
                                          DIGCF_PRESENT | DIGCF_DEVICEINTERFACE)
@@ -279,9 +314,18 @@ def _interfaces():
             if not setupapi.SetupDiGetDeviceRegistryPropertyW(hdev, ctypes.byref(dinfo), SPDRP_FRIENDLYNAME,
                                                               None, name_buf, ctypes.sizeof(name_buf), None):
                 name_buf.value = "UVC"
-            yield path, name_buf.value
+            yield path, name_buf.value, dinfo.DevInst
     finally:
         setupapi.SetupDiDestroyDeviceInfoList(hdev)
+
+
+def usb_instance_ids(device_id):
+    """Look up the PnP instance IDs (device + parent) for a KS interface path."""
+    target = device_id.split("#node=")[0].lower()
+    for path, _name, devinst in _interfaces():
+        if path.lower() == target:
+            return _devinst_usb_instance_ids(devinst)
+    return ()
 
 
 def open_device(device_id):
@@ -293,7 +337,7 @@ def open_device(device_id):
 
 def list_devices():
     found = []
-    for path, name in _interfaces():
+    for path, name, _devinst in _interfaces():
         try:
             dev = _WinDevice(path)
         except OSError:

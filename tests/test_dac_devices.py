@@ -98,6 +98,61 @@ def test_worker_refuses_replaced_device_before_any_write(monkeypatch):
     assert writes == []
 
 
+def test_windows_composite_usb_serial_reads_parent_device_id(monkeypatch):
+    from noise_detect.dac import worker
+
+    monkeypatch.setattr(worker.sys, 'platform', 'win32')
+    endpoint = (
+        r'\\?\usb#vid_2207&pid_0016&mi_00#7&3a7dc882&0&0000'
+        r'#{6994ad05-93ef-11d0-a3cc-00a0c9223196}\global#node=3'
+    )
+    fake_backend = SimpleNamespace(
+        usb_instance_ids=lambda _video_id: (
+            r'USB\VID_2207&PID_0016&MI_00\7&3A7DC882&0&0000',
+            r'USB\VID_2207&PID_0016\4AE970BFBCA8D3A1',
+        )
+    )
+    monkeypatch.setattr(worker, 'backend', lambda: fake_backend)
+    info = worker.describe(endpoint, 'UVT02 USB-BCA8D3A1', None)
+    assert info['serial_identity'] == 'usb:2207:0016:4ae970bfbca8d3a1'
+
+
+def test_windows_composite_usb_without_hardware_serial_stays_none(monkeypatch):
+    from noise_detect.dac import worker
+
+    monkeypatch.setattr(worker.sys, 'platform', 'win32')
+    endpoint = (
+        r'\\?\usb#vid_2207&pid_0016&mi_00#7&3a7dc882&0&0000'
+        r'#{6994ad05-93ef-11d0-a3cc-00a0c9223196}\global#node=3'
+    )
+    # Parent has Windows-generated '&' instance ID or a different hub VID/PID.
+    fake_backend = SimpleNamespace(
+        usb_instance_ids=lambda _video_id: (
+            r'USB\VID_2207&PID_0016&MI_00\7&3A7DC882&0&0000',
+            r'USB\VID_2207&PID_0016\6&1234abcd&0&2',
+            r'USB\VID_05E3&PID_0610\HUBSERIAL',
+        )
+    )
+    monkeypatch.setattr(worker, 'backend', lambda: fake_backend)
+    info = worker.describe(endpoint, 'UVT02', None)
+    assert info['serial_identity'] is None
+
+
+def test_windows_non_composite_usb_serial_parsed_directly(monkeypatch):
+    from noise_detect.dac import worker
+
+    monkeypatch.setattr(worker.sys, 'platform', 'win32')
+    called = []
+    monkeypatch.setattr(worker, 'backend', lambda: called.append(True))
+    endpoint = (
+        r'\\?\usb#vid_1234&pid_5678#ABC123456'
+        r'#{6994ad05-93ef-11d0-a3cc-00a0c9223196}\global#node=2'
+    )
+    info = worker.describe(endpoint, 'Cam', None)
+    assert info['serial_identity'] == 'usb:1234:5678:abc123456'
+    assert called == []
+
+
 @dataclass
 class _FakeCameraFormat:
     width: int

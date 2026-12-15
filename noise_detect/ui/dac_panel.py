@@ -61,9 +61,7 @@ class DacPanel(QWidget):
         self.project = None
         self.session = None
         self.job = None
-        self.dirty = False
         self.fault = False
-        self.path = None
         self._reference_resolution_selections: dict[str, tuple[int, int] | None] = {}
         self._reference_resolution_error = ''
         self._actual_resolutions: dict[int, tuple[int, int]] = {}
@@ -74,7 +72,7 @@ class DacPanel(QWidget):
         root.setContentsMargins(0, 8, 0, 0)
         root.setSpacing(8)
 
-        top_group = QGroupBox("双相机配置与标定工程")
+        top_group = QGroupBox("双相机配置与结果导出")
         top_card_layout = QVBoxLayout(top_group)
 
         sources = QHBoxLayout()
@@ -117,25 +115,17 @@ class DacPanel(QWidget):
 
         files = QHBoxLayout()
         files.setSpacing(6)
-        project_tag = QLabel('标定工程：')
-        set_label_role(project_tag, "statusNeutral")
-        self.new_button = QPushButton('新建工程')
-        self.new_button.setToolTip('新建双相机人工亮度标定工程')
-        self.load_button = QPushButton('打开工程')
-        self.load_button.setToolTip(
-            '加载标定工程文件（JSON）；仅当两台设备身份（含序列号）严格匹配时方可继续标定，否则仅支持只读查看或导出'
-        )
-        self.save_button = QPushButton('保存工程')
-        self.save_button.setToolTip(
-            '保存已记录的标定点、设备身份、模式会话记录及恢复状态（不会向相机写入完整映射表）'
-        )
+        export_tag = QLabel('标定结果：')
+        set_label_role(export_tag, "statusNeutral")
+        self.clear_button = QPushButton('清空标定点')
+        self.clear_button.setToolTip('清空当前已记录的标定点，以便重新调整 DAC 输出曲线')
         self.export_button = QPushButton('导出 LUT (ZIP)')
         set_button_role(self.export_button, "primary")
         self.export_button.setToolTip(
             '当 17 个设定值节点齐全且传递曲线单调不减时，以整数四舍五入插值生成 4096 点完整映射表（LUT，含 curve.bin/csv/json）并导出为 ZIP 压缩包；导出后需另行部署至相机'
         )
-        files.addWidget(project_tag)
-        for button in (self.new_button, self.load_button, self.save_button, self.export_button):
+        files.addWidget(export_tag)
+        for button in (self.clear_button, self.export_button):
             files.addWidget(button)
         files.addSpacing(6)
         self.output_dir_label = QLabel()
@@ -192,7 +182,7 @@ class DacPanel(QWidget):
 
         start_row = QHBoxLayout()
         start_row.setSpacing(6)
-        self.begin_button = QPushButton('开始 / 继续标定')
+        self.begin_button = QPushButton('开始标定')
         set_button_role(self.begin_button, "success")
         self.begin_button.setToolTip(
             '备份两台设备的原始设定值与映射模式，仅将目标设备临时切换为恒等映射（y = x）；不会修改设备原有曲线文件'
@@ -305,7 +295,7 @@ class DacPanel(QWidget):
         self.status = QLabel('人工亮度标定仅支持双 USB 设备：请先点击“检测 DAC 控制接口”，随后在顶部与本页分别选定目标设备与参考设备，并点击顶部“打开设备”。')
         set_label_role(self.status, "infoBanner")
         self.status.setToolTip(
-            '说明：导出的完整映射表（LUT）压缩包不会自动部署至相机；相邻标定点间采用整数四舍五入插值；缺乏唯一序列号的设备不支持跨连接继续标定。'
+            '说明：导出的完整映射表（LUT）压缩包不会自动部署至相机；相邻标定点间采用整数四舍五入插值。'
         )
         self.status.setWordWrap(True)
         root.addWidget(self.status)
@@ -321,9 +311,7 @@ class DacPanel(QWidget):
         self.record_button.clicked.connect(self.record)
         self.point_combo.activated.connect(self.select_point)
         self.table.cellClicked.connect(lambda row, column: self.choose_row(row))
-        self.new_button.clicked.connect(self.new_project)
-        self.load_button.clicked.connect(self.load_project)
-        self.save_button.clicked.connect(self.save_project)
+        self.clear_button.clicked.connect(self.clear_points)
         self.export_button.clicked.connect(self.export)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
@@ -637,24 +625,20 @@ class DacPanel(QWidget):
             self.status.setText('需先获取两路有效的实时画面，方可开始标定。')
             return
         target, reference = self.connections
-        if self.project is not None:
-            try:
-                self.project.require_devices(target.identity, reference.identity)
-            except ValueError as error:
-                QMessageBox.warning(self, '无法继续标定', str(error))
-                return
         answer = QMessageBox.question(
             self,
             '标定前确认',
             '程序将查询两台设备的当前模式，并仅将目标设备临时切换为恒等映射（y = x），不会删除或覆盖设备内的曲线文件。\n'
-            '请确认两台相机的曝光与增益已固定、测试场景保持稳定，且无其他程序占用相机控制权（继续标定须保持相同条件）。\n'
+            '请确认两台相机的曝光与增益已固定、测试场景保持稳定，且无其他程序占用相机控制权。\n'
             '标定完成或取消后将自动恢复原始输入与模式；异常强退可能遗留临时线性模式。本流程不会向相机上传 LUT。是否确认开始？',
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        if self.project is None:
+        if (self.project is None
+                or (self.project.target_identity, self.project.reference_identity)
+                != (target.identity, reference.identity)):
             self.project = CalibrationProject(target.identity, reference.identity)
-        self.dirty = True
+            self.render_project()
         settle = self.settle_spin.value() / 1000
         x = self.point_combo.currentData()
         def action():
@@ -702,20 +686,18 @@ class DacPanel(QWidget):
         self._run(lambda: self.session.record(reference, target), lambda _: self._recorded())
 
     def _recorded(self):
-        self.dirty = True
         self.status.setText(
             f'已记录 {len(self.project.points)} / 17 个标定点；可随时切回任意设定值节点重新标定，若存在下降点（违反单调不减）须进行人工修正。'
         )
         self.render_project()
 
     def _show_restore(self, errors):
-        self.dirty = True
         if errors:
             self.fault = True
             self.status.setText('原始输入或映射模式恢复失败，设备当前状态未知；请检查设备连接并手动执行“恢复正常模式”。')
             QMessageBox.warning(self, '恢复设备状态失败', '\n'.join(errors))
         else:
-            self.status.setText('标定已结束，两台设备的原始输入与映射模式均已完成回读确认；请及时保存标定工程或导出完整映射表（LUT）。')
+            self.status.setText('标定已结束，两台设备的原始输入与映射模式均已完成回读确认；请及时导出完整映射表（LUT）。')
 
     def cancel(self):
         if self.busy or not self.active:
@@ -791,22 +773,12 @@ class DacPanel(QWidget):
             ) == QMessageBox.StandardButton.Yes:
                 self.cancel()
             return False
-        return self.confirm_discard()
+        return True
 
-    def confirm_discard(self):
-        if not self.dirty:
-            return True
-        answer = QMessageBox.question(self, '未保存标定工程', '当前标定工程存在未保存的更改，是否在关闭前保存？',
-            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel)
-        if answer == QMessageBox.StandardButton.Save:
-            return self.save_project()
-        return answer == QMessageBox.StandardButton.Discard
-
-    def new_project(self):
-        if self.active or self.busy or not self.confirm_discard():
+    def clear_points(self):
+        if self.active or self.busy:
             return
-        self.project = self.path = None
-        self.dirty = False
+        self.project = None
         self.render_project()
         self.refresh()
 
@@ -816,46 +788,7 @@ class DacPanel(QWidget):
 
     def _refresh_output_dir_label(self) -> None:
         self.output_dir_label.setText(f'保存目录：{self.output_root}')
-        self.output_dir_label.setToolTip(f'DAC 工程与 LUT 压缩包默认保存目录：{self.output_root}')
-
-    def load_project(self):
-        if self.active or self.busy or not self.confirm_discard():
-            return
-        start = str(self.output_root) if self.output_root.exists() else (
-            str(self.output_root.parent) if self.output_root.parent.exists() else ''
-        )
-        path, _ = QFileDialog.getOpenFileName(self, '打开标定工程', start, 'JSON 文件 (*.json)')
-        if not path:
-            return
-        try:
-            project = CalibrationProject.load(Path(path))
-        except (OSError, ValueError) as error:
-            QMessageBox.warning(self, '打开工程失败', str(error))
-            return
-        self.project, self.path, self.dirty = project, Path(path), False
-        self.status.setText('已加载历史标定工程；继续标定须匹配原设备身份并重新确认实验条件，历史数据不代表本次实测验证结果。')
-        self.render_project()
-        self.refresh()
-
-    def save_project(self):
-        if self.project is None or self.busy:
-            return False
-        try:
-            self.output_root.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pass
-        default_path = str(self.path or (self.output_root / 'dac-project.json'))
-        path, _ = QFileDialog.getSaveFileName(self, '保存标定工程', default_path, 'JSON 文件 (*.json)')
-        if not path:
-            return False
-        try:
-            Path(path).parent.mkdir(parents=True, exist_ok=True)
-            self.project.save(Path(path))
-        except (OSError, ValueError) as error:
-            QMessageBox.warning(self, '保存失败', str(error))
-            return False
-        self.path, self.dirty = Path(path), False
-        return True
+        self.output_dir_label.setToolTip(f'DAC LUT 压缩包默认导出目录：{self.output_root}')
 
     def export(self):
         if self.project is None or self.active or self.busy:
@@ -919,10 +852,10 @@ class DacPanel(QWidget):
             widget.setEnabled(self.active and not self.busy and not self.fault)
         self.settle_spin.setEnabled(idle)
         self.table.setEnabled(not self.busy)
-        self.new_button.setEnabled(idle)
-        self.load_button.setEnabled(idle)
-        self.save_button.setEnabled(self.project is not None and not self.busy)
-        self.export_button.setEnabled(self.project is not None and idle)
+        self.clear_button.setEnabled(idle and self.project is not None and bool(self.project.points))
+        self.export_button.setEnabled(
+            idle and self.project is not None and bool(self.project.points)
+        )
         self.record_button.setEnabled(self.can_record())
         self._update_resolution_displays()
         self.state_changed.emit()

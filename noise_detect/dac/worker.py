@@ -22,6 +22,39 @@ def backend():
     return result
 
 
+def _windows_serial_from_id(text: str) -> str | None:
+    # Windows-generated instance components contain '&' and are NOT serials.
+    match = re.search(r'vid_([0-9a-f]{4})&pid_([0-9a-f]{4})(?:&mi_[0-9a-f]+)?[#\\]([^#\\]+)(?:[#\\]|$)', text, re.I)
+    if match and '&' not in match[3]:
+        return f'usb:{match[1].lower()}:{match[2].lower()}:{match[3].lower()}'
+    return None
+
+
+def _windows_serial_identity(video_id: str) -> str | None:
+    serial = _windows_serial_from_id(video_id)
+    if serial is not None:
+        return serial
+    # Composite USB devices expose child interface paths with Windows-generated
+    # instance IDs (e.g. MI_00\7&...&0&0000); inspect the parent USB device node
+    # matching the same VID/PID to read the hardware USB serial number.
+    vid_pid = re.search(r'vid_([0-9a-f]{4})&pid_([0-9a-f]{4})', video_id, re.I)
+    expected_vp = (vid_pid[1].lower(), vid_pid[2].lower()) if vid_pid else None
+    try:
+        instance_ids = backend().usb_instance_ids(video_id)
+    except Exception:
+        return None
+    for instance_id in instance_ids:
+        candidate = _windows_serial_from_id(instance_id)
+        if candidate is None:
+            continue
+        if expected_vp is not None:
+            parts = candidate.split(':', 3)
+            if (parts[1], parts[2]) != expected_vp:
+                continue
+        return candidate
+    return None
+
+
 def describe(endpoint, label, device):
     serial_identity = None
     attachment = endpoint
@@ -51,10 +84,7 @@ def describe(endpoint, label, device):
                 break
     elif sys.platform == 'win32':
         video_id = endpoint.split('#node=')[0]
-        # Windows-generated instance components contain '&' and are NOT serials.
-        match = re.search(r'vid_([0-9a-f]{4})&pid_([0-9a-f]{4})[^#]*#([^#]+)#', video_id, re.I)
-        if match and '&' not in match[3]:
-            serial_identity = f'usb:{match[1].lower()}:{match[2].lower()}:{match[3].lower()}'
+        serial_identity = _windows_serial_identity(video_id)
     return dict(endpoint=endpoint, label=label, video_id=video_id,
                 serial_identity=serial_identity, attachment=attachment)
 
