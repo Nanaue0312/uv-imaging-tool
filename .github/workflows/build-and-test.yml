@@ -1,0 +1,77 @@
+name: C++ Qt6 Build and Test
+
+on:
+  push:
+    branches: [main, "feat/**", "worktree-*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSYS2 CLANG64 toolchain & dependencies
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-lld
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-qt6-base
+            mingw-w64-clang-x86_64-qt6-multimedia
+            mingw-w64-clang-x86_64-qt6-shadertools
+            mingw-w64-clang-x86_64-qt6-svg
+            mingw-w64-clang-x86_64-opencv
+            mingw-w64-clang-x86_64-ffmpeg
+            mingw-w64-clang-x86_64-nlohmann-json
+            mingw-w64-clang-x86_64-catch
+
+      - name: Configure (LLVM/Clang64)
+        run: cmake --preset win-clang64-release
+
+      - name: Build
+        run: cmake --build --preset win-clang64-release --parallel
+
+      - name: Run Catch2 unit tests
+        run: ctest --preset win-clang64-release
+
+      - name: Deploy Windows runtime bundle
+        run: cmake --build build/win-clang64-release --target deploy_windows
+
+  build-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Qt 6.8.3 (macOS arm64)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          host: "mac"
+          target: "desktop"
+          arch: "clang_64"
+          modules: "qtmultimedia qtshadertools qtimageformats"
+          cache: true
+
+      - name: Install Ninja & FFmpeg
+        run: brew install ninja ffmpeg
+
+      - name: Configure
+        run: cmake --preset macos-arm64-release -DCMAKE_PREFIX_PATH="$Qt6_DIR"
+
+      - name: Build
+        run: cmake --build --preset macos-arm64-release --parallel
+
+      - name: Run Catch2 unit tests
+        run: ctest --preset macos-arm64-release
+
+      - name: Deploy macOS .app bundle
+        run: cmake --build build/macos-release --target deploy_macos

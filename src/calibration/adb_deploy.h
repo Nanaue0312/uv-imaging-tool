@@ -1,0 +1,93 @@
+#pragma once
+
+#include "core/region_table.h"
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace uv::calibration {
+
+inline constexpr const char* kBoardRegionTarget = "/userdata/uvc-calibration/regions_1920x1080.bin";
+
+class DeployError : public std::runtime_error {
+public:
+    explicit DeployError(const std::string& msg) : std::runtime_error(msg) {}
+};
+
+struct AdbDevice {
+    std::string serial;
+    std::string details;  // Includes transport_id where available
+
+    bool operator==(const AdbDevice& other) const {
+        return serial == other.serial && details == other.details;
+    }
+};
+
+struct DeployReceipt {
+    std::string serial;
+    std::optional<std::string> backup;
+    std::string target = kBoardRegionTarget;
+    std::string sha256;
+
+    std::string recovery_command() const;
+};
+
+struct CommandResult {
+    int exit_code = -1;
+    std::string stdout_text;
+    std::string stderr_text;
+};
+
+using CommandRunner = std::function<CommandResult(const std::vector<std::string>& args, int timeout_ms)>;
+
+/**
+ * Pure C++ SHA-256 hex digest helper (zero external crypto dependencies).
+ */
+std::string sha256_hex(const uint8_t* data, size_t size);
+std::string sha256_hex(const std::vector<uint8_t>& data);
+
+/**
+ * ADB board deployment client mirroring Python `noise_detect.defects.adb_deploy.Adb`:
+ * - Online device discovery (`adb devices -l`) with duplicate-serial guard
+ * - Safe publish of `UVCRGN1` `.bin` (or auto-compiled `.npz`) to
+ *   `/userdata/uvc-calibration/regions_1920x1080.bin` with `.tmp` staging,
+ *   `.bak` backup, double SHA-256 pull verification, and recovery command generation
+ * - Transport-bound read-only `check_reload` and `reload_camera` (`S21appinit restart`)
+ */
+class AdbClient {
+public:
+    explicit AdbClient(CommandRunner runner = nullptr);
+
+    std::vector<AdbDevice> devices(const std::optional<std::string>& serial = std::nullopt) const;
+
+    DeployReceipt deploy_region_binary(const std::vector<uint8_t>& payload,
+                                       const AdbDevice& device) const;
+
+    DeployReceipt deploy_npz(const uv::core::FlatfieldAssetData& asset,
+                             const AdbDevice& device,
+                             const std::string& board_y_domain = "decoded-full") const;
+
+    void check_reload(const AdbDevice& device, const DeployReceipt& receipt) const;
+    void reload_camera(const AdbDevice& device, const DeployReceipt& receipt) const;
+
+private:
+    std::string run_adb(const std::vector<std::string>& args, int timeout_ms = 30000) const;
+
+    DeployReceipt publish_bytes(const std::vector<uint8_t>& payload,
+                                const std::string& target,
+                                const AdbDevice& device,
+                                const std::optional<std::string>& source_identity = std::nullopt) const;
+
+    void camera_service_op(const AdbDevice& device,
+                           const DeployReceipt& receipt,
+                           bool restart) const;
+
+    CommandRunner runner_;
+};
+
+}  // namespace uv::calibration

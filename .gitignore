@@ -1,28 +1,13 @@
-# Python bytecode and caches
-__pycache__/
-*.py[cod]
-*$py.class
-.pytest_cache/
-.ruff_cache/
-.mypy_cache/
-.pyre/
-.pytype/
-.coverage
-.coverage.*
-htmlcov/
-
-# Virtual environments
-.venv/
-venv/
-env/
-ENV/
-
 # Build and packaging artifacts
 build/
+out/
 dist/
-*.egg-info/
-*.manifest
+.qt/
+.cmake-qt-path
+CMakeUserPresets.json
 *.pdb
+*.ilk
+*.exp
 
 # Application runtime output
 output/
@@ -30,6 +15,8 @@ output/
 # IDE and editor files
 .vscode/
 .idea/
+.cache/
+compile_commands.json
 *.swp
 *.swo
 

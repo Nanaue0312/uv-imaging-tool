@@ -1,1 +1,0 @@
-"""White-spot detection components."""

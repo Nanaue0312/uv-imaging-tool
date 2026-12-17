@@ -1,13 +1,11 @@
-# DAC native adapters: provenance and distribution notes
+# DAC 原生控制适配说明
 
-`noise_detect/dac/native/` adapts the user-supplied local repository `dac-curve-gui`, clean source commit `4d2e1d03df592b2df7ab2614e4c8f7bc89823176`.
+C++ 重构版本的 DAC 与 USB VideoProcAmp 硬件控制已全部内置为主程序原生模块，不再依赖 Python `pyusb`、`libusb`、`uvc-util` 或运行时 `clang` 临时编译：
 
-Imported primitives: `backend_linux.py`, `backend_windows.py`, `backend_macos.py`, `macos_native.py`, `macos_iohost.m`, `protocol.py`. Integration changes include private user-cache helper compilation, compile/transfer deadlines and refusal of ambiguous macOS USB locations. Legacy curve GET is retained only as a capability probe; application IPC exposes only enumeration and setpoint read/write, never curve write or LUT upload.
+- **Windows（`src/platform/win/win_ks_control.cpp`）**：
+  - 直接通过 Win32 `SetupDi` 枚举与 Kernel Streaming (`KSPROPERTY_VIDEOPROCAMP_*` / UVC Extension Unit `DeviceIoControl`) 执行只读属性查询、饱和度设定值读写以及 `dac-mode-v1` XU 模式切换（GUID `{41769EA2-04DE-E347-8B2B-F4341AFF003B}`，selector `0x0D`）。
+  - 缓存已解析的 XU / VideoProcAmp 节点句柄（`WinKsDacHandle`），每次读写仅执行单属性 IOCTL。
+- **macOS（`src/platform/macos/mac_iokit_control.mm`）**：
+  - 编译进主程序的 Objective-C++ `IOKit` / `IOUSBLib` 控制实现，通过 `IOUSBInterfaceInterface` 执行 UVC PU 与 XU 控制请求（selector `0x0D`，unit ID `6`），严格按 USB `locationID` + `VID/PID` 关联设备，不抢占预览流接口。
 
-The supplied source tree has no root license file. Reuse was requested by the user for this project; this is not a declaration of public redistribution rights. Resolve source licensing before public distribution.
-
-Dependencies added: PyUSB and libusb-package, with their package metadata included in the PyInstaller specs. Review the bundled libusb license/source distribution obligations before distributing an executable. Qt Multimedia adds its Qt/FFmpeg runtime components under their applicable licenses; do not treat the existing PyAV FFmpeg license review as a review of every additional multimedia binary.
-
-macOS currently bundles helper source and requires Xcode Command Line Tools to compile into `~/Library/Caches/uv-imaging-tool/dac-helper/`. Compilation and packaged-worker entry have been checked locally, not actual dual-device control. A precompiled/signed helper and removal of the compiler prerequisite can be addressed separately before wider distribution.
-
-Windows native code has now been exercised on a Windows 11 x64 host: KS ABI checks, read-only interface enumeration and both packaged worker variants passed. The host had only an Integrated Webcam, not DAC devices; actual DAC control and calibration remain unverified. Linux native execution remains unverified. See `.scratch/dac-calibration/windows-checkpoint.md`; none of these software checks substitutes for dual-device acceptance or resolves distribution licensing.
+协议实现参考原内部仓库 `dac-curve-gui`（提交 `4d2e1d03df592b2df7ab2614e4c8f7bc89823176`）的 XU 与 VideoProcAmp 控制语义；详见 [docs/dac-calibration-mode-firmware.md](../dac-calibration-mode-firmware.md)。
