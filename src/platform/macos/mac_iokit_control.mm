@@ -7,6 +7,7 @@
 #import <IOKit/IOKitLib.h>
 #import <IOKit/usb/IOUSBLib.h>
 
+#include <algorithm>
 #include <cstring>
 #include <iomanip>
 #include <sstream>

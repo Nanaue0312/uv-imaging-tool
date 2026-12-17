@@ -113,6 +113,18 @@ if(UV_ENABLE_OPENCV)
         set(BUILD_TIFF ON CACHE BOOL "" FORCE)
         set(OPENCV_ENABLE_NONFREE OFF CACHE BOOL "" FORCE)
         FetchContent_MakeAvailable(opencv)
+
+        # OpenCV's subproject targets don't attach INTERFACE_INCLUDE_DIRECTORIES for
+        # sibling modules in FetchContent builds; expose generated + module headers explicitly.
+        foreach(_ocv_mod core imgproc imgcodecs photo)
+            if(TARGET opencv_${_ocv_mod})
+                target_include_directories(opencv_${_ocv_mod} INTERFACE
+                    "${opencv_BINARY_DIR}"
+                    "${opencv_SOURCE_DIR}/include"
+                    "${opencv_SOURCE_DIR}/modules/${_ocv_mod}/include"
+                )
+            endif()
+        endforeach()
     endif()
 endif()
 
