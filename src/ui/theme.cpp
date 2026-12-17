@@ -1,6 +1,8 @@
 #include "ui/theme.h"
 
+#include <QGuiApplication>
 #include <QStyle>
+#include <QStyleHints>
 #include <QVariant>
 
 namespace uv::ui {
@@ -16,6 +18,24 @@ QWidget {
     font-family: "Microsoft YaHei UI", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", sans-serif;
     font-size: 13px;
     color: #0f172a;
+}
+
+QScrollArea,
+QScrollArea > QWidget > QWidget,
+QStackedWidget,
+QSplitter,
+QSplitter::handle {
+    background-color: transparent;
+}
+
+QListWidget {
+    background-color: #ffffff;
+    color: #0f172a;
+    border: 1px solid #dbe2ea;
+    border-radius: 6px;
+    outline: none;
+    selection-background-color: #dbeafe;
+    selection-color: #1e3a8a;
 }
 
 QGroupBox {
@@ -553,6 +573,51 @@ QFrame[role="actionStepCard"][stepState="done"] {
     border: 1px solid #34d399;
 }
 
+QFrame[role="metricCard"] {
+    background-color: #ffffff;
+    border: 1px solid #dbe2ea;
+    border-radius: 7px;
+}
+
+QFrame[role="metricCard"]:hover {
+    border-color: #60a5fa;
+    background-color: #eff6ff;
+}
+
+QPushButton[buttonRole="segment"] {
+    background-color: #f8fafc;
+    color: #334155;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+QPushButton[buttonRole="segment"]:hover:!disabled:!checked {
+    background-color: #f1f5f9;
+    border-color: #94a3b8;
+    color: #0f172a;
+}
+
+QPushButton[buttonRole="segment"]:checked {
+    background-color: #2563eb;
+    color: #ffffff;
+    border-color: #2563eb;
+    font-weight: 600;
+}
+
+QPushButton[buttonRole="segment"]:disabled {
+    background-color: #f8fafc;
+    color: #94a3b8;
+    border-color: #e2e8f0;
+}
+
+QLabel[role="statusNeutral"] {
+    color: #334155;
+    font-weight: 600;
+}
+
 QLabel[role="statusSuccess"] {
     color: #047857;
     font-weight: 600;
@@ -615,6 +680,9 @@ QToolButton[stepTab="true"]:checked {
 }
 
 void apply_theme(QApplication& app) {
+    if (QStyleHints* hints = QGuiApplication::styleHints()) {
+        hints->setColorScheme(Qt::ColorScheme::Light);
+    }
     app.setStyleSheet(app_stylesheet());
 }
 

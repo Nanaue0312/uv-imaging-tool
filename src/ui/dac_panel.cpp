@@ -292,6 +292,7 @@ DacPanel::DacPanel(const std::filesystem::path& output_root, QWidget* parent)
     data_layout->addWidget(plot_title);
 
     plot_ = new QCustomPlot(data_card);
+    plot_->setBackground(Qt::white);
     plot_->setMinimumHeight(140);
     plot_->xAxis->setLabel(QStringLiteral("设定值 x"));
     plot_->yAxis->setLabel(QStringLiteral("输出码 y"));

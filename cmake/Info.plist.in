@@ -20,6 +20,8 @@
     <string>${MACOSX_BUNDLE_BUNDLE_VERSION}</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSRequiresAquaSystemAppearance</key>
+    <true/>
     <key>NSCameraUsageDescription</key>
     <string>UV Imaging Tool 需要访问相机以执行噪声监测、平场画面采集与 DAC 标定预览。</string>
 </dict>

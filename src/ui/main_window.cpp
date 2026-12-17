@@ -267,8 +267,10 @@ QWidget* MainWindow::build_noise_monitor_tab() {
     scroll->setWidgetResizable(true);
     scroll->setFixedWidth(320);
     scroll->setFrameShape(QFrame::NoFrame);
+    scroll->viewport()->setAutoFillBackground(false);
 
     auto* panel = new QWidget(scroll);
+    panel->setAutoFillBackground(false);
     auto* panel_layout = new QVBoxLayout(panel);
     panel_layout->setContentsMargins(0, 0, 4, 0);
     panel_layout->setSpacing(10);
