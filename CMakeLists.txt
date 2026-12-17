@@ -56,11 +56,14 @@ find_package(Qt6 6.8 REQUIRED COMPONENTS
 if(NOT TARGET Qt6::GuiPrivate)
     find_package(Qt6 REQUIRED COMPONENTS GuiPrivate)
 endif()
-qt_standard_project_setup(REQUIRES 6.8)
 
+# Configure third-party FetchContent dependencies BEFORE qt_standard_project_setup()
+# enables global CMAKE_AUTOMOC/AUTOUIC, which would otherwise attach *_autogen targets
+# to OpenCV and fail on generated opencl_kernels_*.hpp headers.
 include(cmake/Dependencies.cmake)
 include(cmake/Packaging.cmake)
 
+qt_standard_project_setup(REQUIRES 6.8)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC OFF)
