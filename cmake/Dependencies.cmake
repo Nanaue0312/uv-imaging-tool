@@ -115,13 +115,14 @@ if(UV_ENABLE_OPENCV)
         FetchContent_MakeAvailable(opencv)
 
         # OpenCV's subproject targets don't attach INTERFACE_INCLUDE_DIRECTORIES for
-        # sibling modules in FetchContent builds; expose generated + module headers explicitly.
+        # sibling modules in FetchContent builds; expose generated + module headers via BUILD_INTERFACE
+        # so OpenCV's own install(EXPORT) validation remains clean.
         foreach(_ocv_mod core imgproc imgcodecs photo)
             if(TARGET opencv_${_ocv_mod})
                 target_include_directories(opencv_${_ocv_mod} INTERFACE
-                    "${opencv_BINARY_DIR}"
-                    "${opencv_SOURCE_DIR}/include"
-                    "${opencv_SOURCE_DIR}/modules/${_ocv_mod}/include"
+                    "$<BUILD_INTERFACE:${opencv_BINARY_DIR}>"
+                    "$<BUILD_INTERFACE:${opencv_SOURCE_DIR}/include>"
+                    "$<BUILD_INTERFACE:${opencv_SOURCE_DIR}/modules/${_ocv_mod}/include>"
                 )
             endif()
         endforeach()
