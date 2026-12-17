@@ -53,6 +53,9 @@ find_package(Qt6 6.8 REQUIRED COMPONENTS
     PrintSupport
     ShaderTools
 )
+if(NOT TARGET Qt6::GuiPrivate)
+    find_package(Qt6 REQUIRED COMPONENTS GuiPrivate)
+endif()
 qt_standard_project_setup(REQUIRES 6.8)
 
 include(cmake/Dependencies.cmake)
