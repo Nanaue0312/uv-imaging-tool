@@ -1,6 +1,7 @@
 #include "calibration/frame_capture.h"
 
 #include "core/file_naming.h"
+#include "media/video_encoder.h"
 
 #include <nlohmann/json.hpp>
 
@@ -50,55 +51,6 @@ std::string format_timestamp_now() {
     char buf[32]{};
     std::strftime(buf, sizeof(buf), "%Y%m%d_%H%M%S", &tm_buf);
     return buf;
-}
-
-std::string format_frame_filename(size_t index_1based) {
-    char buf[32]{};
-    std::snprintf(buf, sizeof(buf), "frame-%06zu.bmp", index_1based);
-    return buf;
-}
-
-std::vector<uint8_t> encode_rgb_to_bmp(const uint8_t* rgb, int width, int height) {
-    // Write uncompressed 24-bit bottom-up Windows BMP directly (faster than cv::imencode
-    // and zero dependency on OpenCV codecs, identical byte format).
-    const int row_bytes = width * 3;
-    const int padded_row = (row_bytes + 3) & ~3;
-    const uint32_t pixel_data_size = static_cast<uint32_t>(padded_row) * static_cast<uint32_t>(height);
-    const uint32_t file_size = 54u + pixel_data_size;
-
-    std::vector<uint8_t> out(file_size, 0);
-    // BITMAPFILEHEADER (14 bytes)
-    out[0] = 'B';
-    out[1] = 'M';
-    std::memcpy(out.data() + 2, &file_size, 4);
-    const uint32_t pixel_offset = 54u;
-    std::memcpy(out.data() + 10, &pixel_offset, 4);
-
-    // BITMAPINFOHEADER (40 bytes)
-    const uint32_t info_size = 40u;
-    const int32_t w32 = width;
-    const int32_t h32 = height;  // positive = bottom-up
-    const uint16_t planes = 1;
-    const uint16_t bpp = 24;
-    std::memcpy(out.data() + 14, &info_size, 4);
-    std::memcpy(out.data() + 18, &w32, 4);
-    std::memcpy(out.data() + 22, &h32, 4);
-    std::memcpy(out.data() + 26, &planes, 2);
-    std::memcpy(out.data() + 28, &bpp, 2);
-    std::memcpy(out.data() + 34, &pixel_data_size, 4);
-
-    // Pixel data: RGB -> BGR bottom-up
-    uint8_t* dst_base = out.data() + 54;
-    for (int y = 0; y < height; ++y) {
-        const uint8_t* src_row = rgb + static_cast<size_t>(height - 1 - y) * static_cast<size_t>(row_bytes);
-        uint8_t* dst_row = dst_base + static_cast<size_t>(y) * static_cast<size_t>(padded_row);
-        for (int x = 0; x < width; ++x) {
-            dst_row[x * 3 + 0] = src_row[x * 3 + 2];
-            dst_row[x * 3 + 1] = src_row[x * 3 + 1];
-            dst_row[x * 3 + 2] = src_row[x * 3 + 0];
-        }
-    }
-    return out;
 }
 
 }  // namespace
@@ -217,6 +169,24 @@ std::filesystem::path create_task_directory(const std::filesystem::path& root,
     }
 }
 
+std::filesystem::path next_capture_directory(const std::filesystem::path& root,
+                                             const std::string& label_or_device) {
+    std::filesystem::create_directories(root);
+    const auto resolved_root = std::filesystem::weakly_canonical(root);
+    const std::string clean_name = uv::core::sanitize_device_name(label_or_device);
+    const std::string stamp = format_timestamp_now();
+    const std::string prefix = clean_name.empty() ? stamp : (stamp + "_" + clean_name);
+
+    for (int number = 1;; ++number) {
+        const std::string candidate_name = (number == 1) ? prefix : (prefix + "-" + std::to_string(number));
+        const auto candidate = resolved_root / candidate_name;
+        std::error_code ec;
+        if (!std::filesystem::exists(candidate, ec) && !ec) {
+            return candidate;
+        }
+    }
+}
+
 FrameCapture::FrameCapture(std::filesystem::path directory,
                            double duration_sec,
                            std::string source_kind,
@@ -279,7 +249,7 @@ bool FrameCapture::submit_rgb(const uint8_t* rgb_data,
         return false;
     }
     if (static_cast<int>(queue_.size()) >= capacity_) {
-        error_ = "图片保存队列已满（" + std::to_string(capacity_) +
+        error_ = "无损视频写入队列已满（" + std::to_string(capacity_) +
                  " 帧）；采集不完整，已保留接受的帧。请查看采集 FPS 与编码/写入耗时。";
         closing_ = true;
         cv_.notify_all();
@@ -325,6 +295,16 @@ bool FrameCapture::submit_frame(const uint8_t* data,
         return submit_rgb(nullptr, width, height, 0, sequence, captured_at);
     }
     std::vector<uint8_t> rgb(static_cast<size_t>(width) * static_cast<size_t>(height) * 3u);
+#ifdef UV_HAS_OPENCV
+    cv::Mat dst_mat(height, width, CV_8UC3, rgb.data());
+    if (channels == 1) {
+        cv::Mat src_mat(height, width, CV_8UC1, const_cast<uint8_t*>(data), static_cast<size_t>(stride_bytes));
+        cv::cvtColor(src_mat, dst_mat, cv::COLOR_GRAY2RGB);
+    } else {
+        cv::Mat src_mat(height, width, CV_8UC4, const_cast<uint8_t*>(data), static_cast<size_t>(stride_bytes));
+        cv::cvtColor(src_mat, dst_mat, cv::COLOR_RGBA2RGB);
+    }
+#else
     if (channels == 1) {
         for (int y = 0; y < height; ++y) {
             const uint8_t* src = data + static_cast<size_t>(y) * static_cast<size_t>(stride_bytes);
@@ -347,6 +327,7 @@ bool FrameCapture::submit_frame(const uint8_t* data,
             }
         }
     }
+#endif
     return submit_rgb(rgb.data(), width, height, width * 3, sequence, captured_at);
 }
 
@@ -354,7 +335,7 @@ void FrameCapture::finish(const std::string& error) {
     std::lock_guard<std::mutex> lock(mtx_);
     if (!closing_ && std::chrono::steady_clock::now() < deadline_) {
         if (error_.empty()) {
-            error_ = error.empty() ? "采集提前停止；已保存的图片会保留。" : error;
+            error_ = error.empty() ? "采集提前停止；已保存的无损视频会保留。" : error;
         }
     }
     closing_ = true;
@@ -402,6 +383,12 @@ size_t FrameCapture::saved_count() const {
 }
 
 void FrameCapture::run() {
+    uv::media::VideoEncoder encoder;
+    std::filesystem::path video_path;
+    std::string codec_name;
+    std::string pixel_format;
+    bool encoder_opened = false;
+
     try {
         while (true) {
             QueuedFrame item;
@@ -421,32 +408,63 @@ void FrameCapture::run() {
                 queue_.pop_front();
             }
 
-            size_t next_idx = 0;
-            {
-                std::lock_guard<std::mutex> lock(mtx_);
-                next_idx = frames_.size() + 1;
+            if (!encoder_opened) {
+                std::string open_err;
+                const std::string dir_name = directory_.filename().string();
+                const std::string stem_name = dir_name.empty() ? std::string("capture") : dir_name;
+                if (!encoder.open(directory_ / stem_name, kNativeWidth, kNativeHeight, 30.0, "lossless", &open_err)) {
+                    throw std::runtime_error(open_err.empty() ? "无损视频编码器初始化失败" : open_err);
+                }
+                video_path = encoder.output_path();
+                codec_name = encoder.encode_info().codec;
+                pixel_format = encoder.encode_info().pixel_format;
+                encoder_opened = true;
             }
-            const std::string name = format_frame_filename(next_idx);
+
+            const double elapsed = std::max(0.0, std::chrono::duration<double>(item.captured_at - started_at_).count());
             const auto t0 = std::chrono::steady_clock::now();
-            auto encoded = encode_rgb_to_bmp(item.rgb.data(), kNativeWidth, kNativeHeight);
+            std::string write_err;
+            if (!encoder.write_frame(item.rgb.data(),
+                                     kNativeWidth,
+                                     kNativeHeight,
+                                     kNativeWidth * 3,
+                                     3,
+                                     &write_err,
+                                     elapsed)) {
+                throw std::runtime_error(write_err.empty() ? "无损视频写入失败" : write_err);
+            }
             const auto t1 = std::chrono::steady_clock::now();
-            atomic_write_bytes(directory_ / name, encoded, /*sync=*/false, /*overwrite=*/true);
-            const auto t2 = std::chrono::steady_clock::now();
 
             std::lock_guard<std::mutex> lock(mtx_);
-            encode_seconds_ += std::chrono::duration<double>(t1 - t0).count();
-            write_seconds_ += std::chrono::duration<double>(t2 - t1).count();
-            written_bytes_ += encoded.size();
+            const double sec = std::chrono::duration<double>(t1 - t0).count();
+            encode_seconds_ += sec;
+            write_seconds_ += sec;
             frames_.push_back(CaptureFrameRecord{
-                name,
+                video_path.filename().string(),
                 item.sequence,
-                std::chrono::duration<double>(item.captured_at - started_at_).count(),
+                elapsed,
             });
         }
-    } catch (const std::exception&) {
+    } catch (const std::exception& ex) {
         std::lock_guard<std::mutex> lock(mtx_);
         if (error_.empty()) {
-            error_ = "图片写入失败；采集不完整，已写入图片会保留。";
+            error_ = std::string("无损视频写入失败：") + ex.what();
+        }
+    }
+
+    if (encoder_opened) {
+        std::string close_err;
+        if (!encoder.close(&close_err)) {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (error_.empty()) {
+                error_ = "无损视频封装完成失败：" + close_err;
+            }
+        }
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(video_path, ec);
+        if (!ec) {
+            std::lock_guard<std::mutex> lock(mtx_);
+            written_bytes_ = sz;
         }
     }
 
@@ -470,9 +488,10 @@ void FrameCapture::run() {
     }
 
     nlohmann::json frames_json = nlohmann::json::array();
-    for (const auto& f : frames_copy) {
+    for (size_t idx = 0; idx < frames_copy.size(); ++idx) {
+        const auto& f = frames_copy[idx];
         frames_json.push_back({
-            {"file", f.file},
+            {"index", static_cast<int64_t>(idx)},
             {"sequence", f.sequence},
             {"elapsed", f.elapsed},
         });
@@ -484,6 +503,13 @@ void FrameCapture::run() {
         {"source_kind", source_kind_},
         {"source_identity", source_identity_.has_value() ? nlohmann::json(*source_identity_) : nlohmann::json(nullptr)},
         {"error", err_copy.empty() ? nlohmann::json(nullptr) : nlohmann::json(err_copy)},
+        {"video", (!video_path.empty() && !frames_copy.empty()) ? nlohmann::json(video_path.filename().string()) : nlohmann::json(nullptr)},
+        {"width", kNativeWidth},
+        {"height", kNativeHeight},
+        {"channels", 3},
+        {"lossless", true},
+        {"codec", codec_name.empty() ? nlohmann::json(nullptr) : nlohmann::json(codec_name)},
+        {"pixel_format", pixel_format.empty() ? nlohmann::json(nullptr) : nlohmann::json(pixel_format)},
         {"frames", std::move(frames_json)},
         {"stats", {
             {"accepted_frames", s.accepted_frames},
@@ -503,7 +529,7 @@ void FrameCapture::run() {
         atomic_write_text(directory_ / "capture.json", payload.dump(2), /*sync=*/true, /*overwrite=*/true);
     } catch (const std::exception&) {
         std::lock_guard<std::mutex> lock(mtx_);
-        error_ = "帧集清单保存失败；已写入的 BMP 图片仍保留。";
+        error_ = "帧集清单保存失败；已写入的无损视频仍保留。";
     }
 
     running_.store(false);

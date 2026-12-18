@@ -21,6 +21,9 @@ inline constexpr const char* kDacModeProtocol = "dac-mode-v1";
 struct BrightnessSample {
     double mean = 0.0;
     double captured_at_sec = 0.0;  // monotonic seconds
+    double stddev = 0.0;
+    double clipped_low_ratio = 0.0;
+    double clipped_high_ratio = 0.0;
 };
 
 /**
@@ -59,15 +62,17 @@ std::vector<DacDeviceEndpoint> discover_dac_devices();
 std::shared_ptr<SetpointDevice> open_platform_dac_device(const DacDeviceEndpoint& endpoint);
 
 /**
- * Manual DAC brightness calibration session mirroring Python `noise_detect.dac.session.ManualSession`.
+ * DAC brightness calibration session supporting both:
+ *  - Dual-camera real-time reference mode (`reference != nullptr`)
+ *  - Single-camera target brightness curve mode (`reference == nullptr`)
  *
  * Guarantees:
- * - Backs up both target & reference original setpoint and mode before the first write.
+ * - Backs up target (and reference if present) original setpoint and mode before the first write.
  * - Rejects residual linear mode (requires explicit "恢复正常模式" first).
  * - Switches ONLY the target device to CALIBRATION_LINEAR (1), verifying reference stays NORMAL (0).
  * - Verifies setpoint & mode readback on every select / adjust / record.
  * - Enforces capture-time monotonic freshness (captured_at >= ready_at and age <= 2.0 s).
- * - Independent best-effort restoration of both input & mode for both devices on stop().
+ * - Independent best-effort restoration of both input & mode for every participating device on stop().
  */
 class ManualDacSession {
 public:
@@ -80,12 +85,15 @@ public:
                      std::map<uint16_t, uv::core::DacManualPoint>& points_store,
                      bool confirmed,
                      double settle_seconds = 0.5,
-                     ClockFn clock = default_monotonic_seconds);
+                     ClockFn clock = default_monotonic_seconds,
+                     bool allow_single_target = false);
 
     bool is_active() const { return active_; }
+    bool is_dual_camera() const { return reference_ != nullptr; }
     std::optional<uint16_t> current_x() const { return current_x_; }
     std::optional<uint16_t> current_y() const { return current_y_; }
     double ready_at_seconds() const { return ready_at_sec_; }
+    double settle_seconds() const { return settle_seconds_; }
 
     uint16_t original_target_setpoint() const { return original_target_setpoint_; }
     uint16_t original_reference_setpoint() const { return original_reference_setpoint_; }
@@ -93,9 +101,51 @@ public:
     uint8_t original_reference_mode() const { return original_reference_mode_; }
     const std::vector<std::string>& restore_errors() const { return restore_errors_; }
 
+    /**
+     * Select a standard 17-node reference input x.
+     * In dual-camera mode, writes x to reference and initial y to target.
+     * In single-camera mode, writes initial y to target (current_x_ still tracks logical setpoint x).
+     */
     void select(uint16_t x);
+
+    /**
+     * Write arbitrary raw DAC output code y to target (under CALIBRATION_LINEAR),
+     * used both during manual adjustment and during automated response sweep.
+     * Unlike `adjust`, does not require `select(x)` to have been called first.
+     */
+    void write_target_raw(uint16_t y);
+
+    /**
+     * Write reference setpoint x (dual-camera mode only), used during reference sweep.
+     */
+    void write_reference_raw(uint16_t x);
+
     void adjust(uint16_t y);
+
     void record(const BrightnessSample& reference_sample, const BrightnessSample& target_sample);
+
+    /**
+     * Single-camera target-curve record: reference brightness is the mathematical/custom target L*(x),
+     * and only `target_sample` is checked for freshness.
+     */
+    void record_target_only(double desired_brightness,
+                            const BrightnessSample& target_sample,
+                            uv::core::DacPointSource source = uv::core::DacPointSource::Manual,
+                            uv::core::DacSaturationFlag saturation = uv::core::DacSaturationFlag::None);
+
+    /**
+     * Record a point with explicit source & saturation metadata (dual-camera mode).
+     */
+    void record_with_meta(const BrightnessSample& reference_sample,
+                          const BrightnessSample& target_sample,
+                          uv::core::DacPointSource source,
+                          uv::core::DacSaturationFlag saturation);
+
+    /**
+     * Verify current hardware mode invariants (target LINEAR, reference NORMAL if dual).
+     */
+    void verify_modes_now();
+
     std::vector<std::string> stop();
 
 private:

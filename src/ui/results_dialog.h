@@ -61,7 +61,8 @@ private:
     int window_size() const;
     int window_count() const;
     const uv::core::FrameRecord* find_nearest_visible_record(double x_key) const;
-    void open_frame_preview(const uv::core::FrameRecord& record);
+    void open_frame_preview(size_t record_index);
+    QImage load_record_image(const uv::core::FrameRecord& record, QString* source_note_out) const;
 
     std::vector<uv::core::FrameRecord> records_;
     std::filesystem::path output_directory_;

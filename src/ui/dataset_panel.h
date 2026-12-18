@@ -3,12 +3,14 @@
 #include "calibration/frame_capture.h"
 #include "core/region_table.h"
 #include "media/capture_pipeline.h"
+#include "platform/device_control.h"
 
 #include <QTimer>
 #include <QWidget>
 
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -31,6 +33,7 @@ namespace uv::ui {
 class CalibrationDeployWidget;
 class DatasetAnalysisWidget;
 class RhiVideoWidget;
+class UsbPuControlWidget;
 
 /**
  * Unified 3-step Flatfield Calibration Workspace:
@@ -54,6 +57,8 @@ public:
                             const std::optional<std::string>& source_identity);
     void set_preview_pause_resume_hooks(std::function<bool()> pause_hook,
                                         std::function<void()> resume_hook);
+    void set_usb_pu_states(const std::map<std::string, uv::platform::PuControlState>& states);
+    void sync_usb_pu_control(const std::string& key, bool enabled, double value);
 
     void present_preview(const std::shared_ptr<const uv::media::PreviewFrame>& frame);
     void clear_preview();
@@ -66,6 +71,7 @@ public:
 signals:
     void capture_state_changed(bool active);
     void status_message(const QString& message, int timeout_ms = 4000);
+    void usb_pu_control_changed(const std::string& key, bool enabled, double value);
 
 private slots:
     void on_step_selected(int step_index);
@@ -127,6 +133,7 @@ private:
     QFrame* chips_bar_ = nullptr;
     QHBoxLayout* chips_layout_ = nullptr;
     QLabel* chips_empty_label_ = nullptr;
+    UsbPuControlWidget* pu_control_widget_ = nullptr;
 
     // Step 1 & Step 2 widgets
     DatasetAnalysisWidget* analysis_widget_ = nullptr;

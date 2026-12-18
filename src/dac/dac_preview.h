@@ -29,8 +29,7 @@ struct DacPreviewFrame {
 
 /**
  * Lightweight single-camera QtMultimedia preview with latest-frame slot and exact capture-time
- * monotonic timestamping + whole-frame mean gray calculation.
- * Mirrors Python `noise_detect.dac.preview.CameraPreview`.
+ * monotonic timestamping + whole-frame mean/stddev/clipping gray calculation.
  */
 class DacCameraPreview : public QObject {
     Q_OBJECT
@@ -51,6 +50,11 @@ public:
     QSize actual_resolution() const;
 
     std::optional<DacPreviewFrame> take_latest();
+    /**
+     * Thread-safe snapshot of the most recent BrightnessSample without consuming the display frame.
+     * Safe to poll from off-UI calibration worker threads.
+     */
+    std::optional<BrightnessSample> peek_latest_sample() const;
 
 signals:
     void failed(const QString& message);
@@ -72,6 +76,7 @@ private:
     bool closed_ = false;
     QSize actual_resolution_;
     std::optional<DacPreviewFrame> latest_;
+    std::optional<BrightnessSample> latest_sample_;
 };
 
 }  // namespace uv::dac

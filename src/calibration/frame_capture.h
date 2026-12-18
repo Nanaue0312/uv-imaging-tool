@@ -24,7 +24,7 @@ struct FrameCaptureStats {
     int accepted_frames = 0;
     int saved_frames = 0;
     int pending_frames = 0;
-    int queue_capacity = 16;
+    int queue_capacity = 64;
     int max_queue_depth = 0;
     double capture_fps = 0.0;
     double mean_encode_ms = 0.0;
@@ -60,14 +60,21 @@ std::filesystem::path create_task_directory(const std::filesystem::path& root,
                                             const std::string& device_name);
 
 /**
- * Generate a 12-hex-char random suffix for capture subdirectories.
+ * Reserve a unique capture directory path under `root` named
+ * `<YYYYMMDD_HHMMSS>_<sanitized_name>` (appending `-2`, `-3`, ... on collision)
+ * without pre-creating it, suitable for passing directly to `FrameCapture`.
+ */
+std::filesystem::path next_capture_directory(const std::filesystem::path& root,
+                                             const std::string& label_or_device);
+
+/**
+ * Generate a 12-hex-char random suffix for temp/work directories.
  */
 std::string random_hex_12();
 
 /**
- * Bounded, lossless 1920x1080 BMP frame capture thread independent of UI preview.
- * Produces `frame-000001.bmp`..`frame-NNNNNN.bmp` and `capture.json` (version 1)
- * 100% compatible with Python `noise_detect.defects.frame_capture.FrameCapture`.
+ * Bounded, bit-exact lossless 1920x1080 video capture thread independent of UI preview.
+ * Produces `<dir_name>.mp4` (libx264rgb -preset ultrafast -qp 0) and `capture.json` (version 1).
  */
 class FrameCapture {
 public:
@@ -75,7 +82,7 @@ public:
                  double duration_sec,
                  std::string source_kind,
                  std::optional<std::string> source_identity,
-                 int capacity = 16);
+                 int capacity = 64);
     ~FrameCapture();
 
     FrameCapture(const FrameCapture&) = delete;
@@ -131,7 +138,7 @@ private:
     double duration_ = 10.0;
     std::string source_kind_;
     std::optional<std::string> source_identity_;
-    int capacity_ = 16;
+    int capacity_ = 64;
 
     std::chrono::steady_clock::time_point started_at_;
     std::chrono::steady_clock::time_point deadline_;

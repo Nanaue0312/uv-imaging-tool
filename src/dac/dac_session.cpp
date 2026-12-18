@@ -158,7 +158,8 @@ ManualDacSession::ManualDacSession(std::shared_ptr<SetpointDevice> target,
                                    std::map<uint16_t, uv::core::DacManualPoint>& points_store,
                                    bool confirmed,
                                    double settle_seconds,
-                                   ClockFn clock)
+                                   ClockFn clock,
+                                   bool allow_single_target)
     : target_(std::move(target)),
       reference_(std::move(reference)),
       points_(points_store),
@@ -168,24 +169,37 @@ ManualDacSession::ManualDacSession(std::shared_ptr<SetpointDevice> target,
     if (!confirmed) {
         throw std::invalid_argument("必须人工确认曝光增益与场景条件。");
     }
-    if (!target_ || !reference_) {
+    if (!target_) {
+        throw std::invalid_argument("缺少目标设备连接。");
+    }
+    if (!reference_ && !allow_single_target) {
         throw std::invalid_argument("缺少目标设备或参考设备连接。");
     }
-    if (target_->identity().empty() || reference_->identity().empty() ||
-        target_->identity() == reference_->identity()) {
-        throw std::invalid_argument("目标设备与参考设备身份无效或重复。");
+    if (target_->identity().empty()) {
+        throw std::invalid_argument("目标设备身份无效。");
+    }
+    if (reference_) {
+        if (reference_->identity().empty() || target_->identity() == reference_->identity()) {
+            throw std::invalid_argument("目标设备与参考设备身份无效或重复。");
+        }
     }
     if (!std::isfinite(settle_seconds_) || settle_seconds_ < 0.0) {
         throw std::invalid_argument("稳定时间必须为有限非负数。");
     }
 
-    // Read-only backup of both devices BEFORE any write
+    // Read-only backup of participating devices BEFORE any write
     original_target_mode_ = validate_mode(target_->read_mode());
-    original_reference_mode_ = validate_mode(reference_->read_mode());
     original_target_setpoint_ = validate_code(target_->read_setpoint());
-    original_reference_setpoint_ = validate_code(reference_->read_setpoint());
+    if (reference_) {
+        original_reference_mode_ = validate_mode(reference_->read_mode());
+        original_reference_setpoint_ = validate_code(reference_->read_setpoint());
+    } else {
+        original_reference_mode_ = kDacModeNormal;
+        original_reference_setpoint_ = 0;
+    }
 
-    if (original_target_mode_ != kDacModeNormal || original_reference_mode_ != kDacModeNormal) {
+    if (original_target_mode_ != kDacModeNormal ||
+        (reference_ && original_reference_mode_ != kDacModeNormal)) {
         throw std::invalid_argument("检测到残留线性模式；请先点击“恢复正常模式”并确认，再开始标定。");
     }
 
@@ -239,11 +253,26 @@ void ManualDacSession::write_and_verify_mode(SetpointDevice& dev, uint8_t mode) 
 
 void ManualDacSession::check_modes() const {
     const uint8_t tm = validate_mode(target_->read_mode());
-    const uint8_t rm = validate_mode(reference_->read_mode());
-    if (tm != kDacModeCalibrationLinear || rm != kDacModeNormal) {
+    if (reference_) {
+        const uint8_t rm = validate_mode(reference_->read_mode());
+        if (tm != kDacModeCalibrationLinear || rm != kDacModeNormal) {
+            throw std::runtime_error(
+                "DAC 模式变化（目标=" + std::to_string(tm) + "，参考=" + std::to_string(rm) +
+                "）：目标必须为线性模式(1)，参考必须为正常模式(0)。");
+        }
+    } else if (tm != kDacModeCalibrationLinear) {
         throw std::runtime_error(
-            "DAC 模式变化（目标=" + std::to_string(tm) + "，参考=" + std::to_string(rm) +
-            "）：目标必须为线性模式(1)，参考必须为正常模式(0)。");
+            "DAC 模式变化（目标=" + std::to_string(tm) + "）：目标必须为线性模式(1)。");
+    }
+}
+
+void ManualDacSession::verify_modes_now() {
+    require_active();
+    try {
+        check_modes();
+    } catch (...) {
+        stop();
+        throw;
     }
 }
 
@@ -261,7 +290,9 @@ void ManualDacSession::select(uint16_t x) {
     ready_at_sec_ = std::numeric_limits<double>::infinity();
     try {
         check_modes();
-        write_and_verify_setpoint(*reference_, x);
+        if (reference_) {
+            write_and_verify_setpoint(*reference_, x);
+        }
         write_and_verify_setpoint(*target_, y);
         check_modes();
     } catch (...) {
@@ -270,6 +301,42 @@ void ManualDacSession::select(uint16_t x) {
     }
     current_x_ = x;
     current_y_ = y;
+    ready_at_sec_ = clock_() + settle_seconds_;
+}
+
+void ManualDacSession::write_target_raw(uint16_t y) {
+    require_active();
+    validate_code(y);
+    current_y_.reset();
+    ready_at_sec_ = std::numeric_limits<double>::infinity();
+    try {
+        check_modes();
+        write_and_verify_setpoint(*target_, y);
+        check_modes();
+    } catch (...) {
+        stop();
+        throw;
+    }
+    current_y_ = y;
+    ready_at_sec_ = clock_() + settle_seconds_;
+}
+
+void ManualDacSession::write_reference_raw(uint16_t x) {
+    require_active();
+    validate_code(x);
+    if (!reference_) {
+        throw std::invalid_argument("当前为单机目标曲线模式，未连接参考设备。");
+    }
+    ready_at_sec_ = std::numeric_limits<double>::infinity();
+    try {
+        check_modes();
+        write_and_verify_setpoint(*reference_, x);
+        check_modes();
+    } catch (...) {
+        stop();
+        throw;
+    }
+    current_x_ = x;
     ready_at_sec_ = clock_() + settle_seconds_;
 }
 
@@ -296,7 +363,19 @@ void ManualDacSession::adjust(uint16_t y) {
 
 void ManualDacSession::record(const BrightnessSample& reference_sample,
                               const BrightnessSample& target_sample) {
+    record_with_meta(reference_sample, target_sample,
+                     uv::core::DacPointSource::Manual,
+                     uv::core::DacSaturationFlag::None);
+}
+
+void ManualDacSession::record_with_meta(const BrightnessSample& reference_sample,
+                                        const BrightnessSample& target_sample,
+                                        uv::core::DacPointSource source,
+                                        uv::core::DacSaturationFlag saturation) {
     require_active();
+    if (!reference_) {
+        throw std::invalid_argument("单机模式请使用目标曲线记录接口。");
+    }
     if (!current_x_.has_value() || !current_y_.has_value()) {
         throw std::invalid_argument("请先选择参考点并成功设置目标输入。");
     }
@@ -327,6 +406,49 @@ void ManualDacSession::record(const BrightnessSample& reference_sample,
     pt.reference_mean = reference_sample.mean;
     pt.target_mean = target_sample.mean;
     pt.recorded_utc = utc_now_iso();
+    pt.source = source;
+    pt.saturation = saturation;
+    pt.validate();
+    points_[pt.x] = std::move(pt);
+}
+
+void ManualDacSession::record_target_only(double desired_brightness,
+                                          const BrightnessSample& target_sample,
+                                          uv::core::DacPointSource source,
+                                          uv::core::DacSaturationFlag saturation) {
+    require_active();
+    if (!current_x_.has_value() || !current_y_.has_value()) {
+        throw std::invalid_argument("请先选择设定值节点并成功设置目标输出码。");
+    }
+    if (!std::isfinite(desired_brightness) || desired_brightness < 0.0 || desired_brightness > 255.0) {
+        throw std::invalid_argument("目标基准亮度必须在 0..255 内。");
+    }
+    try {
+        check_modes();
+        if (validate_code(target_->read_setpoint()) != *current_y_) {
+            throw std::runtime_error("目标设备输入读回不一致，标定停止。");
+        }
+    } catch (...) {
+        stop();
+        throw;
+    }
+
+    const double now = clock_();
+    const double age = now - target_sample.captured_at_sec;
+    if (!std::isfinite(target_sample.captured_at_sec) ||
+        target_sample.captured_at_sec < ready_at_sec_ ||
+        age < 0.0 || age > 2.0) {
+        throw std::invalid_argument("目标画面尚未稳定、已过期或时间无效。");
+    }
+
+    uv::core::DacManualPoint pt;
+    pt.x = *current_x_;
+    pt.y = *current_y_;
+    pt.reference_mean = desired_brightness;
+    pt.target_mean = target_sample.mean;
+    pt.recorded_utc = utc_now_iso();
+    pt.source = source;
+    pt.saturation = saturation;
     pt.validate();
     points_[pt.x] = std::move(pt);
 }
@@ -347,10 +469,13 @@ std::vector<std::string> ManualDacSession::stop() {
         uint16_t orig_setpoint;
         uint8_t orig_mode;
     };
-    const RestoreTarget targets[2] = {
-        {"参考", reference_.get(), original_reference_setpoint_, original_reference_mode_},
-        {"目标", target_.get(), original_target_setpoint_, original_target_mode_},
-    };
+    std::vector<RestoreTarget> targets;
+    if (reference_) {
+        targets.push_back({"参考", reference_.get(), original_reference_setpoint_, original_reference_mode_});
+    }
+    if (target_) {
+        targets.push_back({"目标", target_.get(), original_target_setpoint_, original_target_mode_});
+    }
 
     for (const auto& t : targets) {
         try {

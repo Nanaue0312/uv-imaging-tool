@@ -146,7 +146,10 @@ std::optional<std::filesystem::path> resolve_session_video_path(
                     if (files.contains("video") && files["video"].is_string()) {
                         const std::string vname = trim(files["video"].get<std::string>());
                         if (!vname.empty()) {
-                            const auto candidate = output_directory / vname;
+                            const std::filesystem::path raw_path(vname);
+                            const auto candidate = raw_path.is_absolute()
+                                ? raw_path
+                                : (output_directory / raw_path);
                             if (std::filesystem::is_regular_file(candidate)) {
                                 return candidate;
                             }
@@ -155,6 +158,15 @@ std::optional<std::filesystem::path> resolve_session_video_path(
                 }
             }
         } catch (...) {
+        }
+    }
+    const std::string dir_name = output_directory.filename().string();
+    if (!dir_name.empty()) {
+        for (const char* ext : {".mp4", ".avi"}) {
+            const auto candidate = output_directory / (dir_name + ext);
+            if (std::filesystem::is_regular_file(candidate)) {
+                return candidate;
+            }
         }
     }
     for (const char* fallback : {"recording.mp4", "recording.avi"}) {

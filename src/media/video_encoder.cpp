@@ -76,6 +76,7 @@ std::vector<EncoderSpec> platform_encoder_specs() {
     specs.push_back({"software", "libx264", "FFmpeg / x264", "software", AV_PIX_FMT_YUV420P, 32, 32, true});
     specs.push_back({"software", "libopenh264", "FFmpeg / OpenH264", "software", AV_PIX_FMT_YUV420P, 32, 32, true});
     specs.push_back({"software", "mpeg4", "FFmpeg / MPEG-4", "software", AV_PIX_FMT_YUV420P, 16, 16, false});
+    specs.push_back({"lossless", "libx264rgb", "FFmpeg / x264rgb (Lossless)", "lossless", AV_PIX_FMT_RGB24, 16, 16, false});
     return specs;
 }
 
@@ -118,6 +119,10 @@ void apply_codec_options(AVCodecContext* ctx, const EncoderSpec& spec, int width
     } else if (spec.codec_name == "libx264") {
         av_opt_set(ctx->priv_data, "preset", "ultrafast", 0);
         av_opt_set(ctx->priv_data, "crf", "17", 0);
+    } else if (spec.codec_name == "libx264rgb") {
+        ctx->colorspace = AVCOL_SPC_RGB;
+        av_opt_set(ctx->priv_data, "preset", "ultrafast", 0);
+        av_opt_set(ctx->priv_data, "qp", "0", 0);
     } else if (spec.codec_name == "libopenh264") {
         ctx->bit_rate = target_bitrate_for(width, height, fps);
     } else if (spec.codec_name == "mpeg4") {
@@ -172,7 +177,7 @@ bool probe_encoder_spec(const EncoderSpec& spec, std::string* reason_out) {
             frame->pts = 0;
             if (av_frame_get_buffer(frame, 32) >= 0) {
                 for (int p = 0; p < AV_NUM_DATA_POINTERS && frame->data[p]; ++p) {
-                    const int plane_h = (p == 0) ? ph : ph / 2;
+                    const int plane_h = (p == 0 || spec.pix_fmt == AV_PIX_FMT_RGB24) ? ph : ph / 2;
                     std::memset(frame->data[p], (p == 0) ? 0 : 128,
                                 static_cast<size_t>(frame->linesize[p]) * static_cast<size_t>(plane_h));
                 }
@@ -322,7 +327,9 @@ struct VideoEncoder::Impl {
     int encoded_width = 0;
     int encoded_height = 0;
     int last_src_channels = 0;
-    int64_t frame_pts = 0;
+    double nominal_fps = 30.0;
+    int64_t frame_index = 0;
+    int64_t last_pts = -1;
     bool header_written = false;
     bool open = false;
     EncodeInfo info;
@@ -440,9 +447,11 @@ bool VideoEncoder::open(const std::filesystem::path& output_stem,
     const int fps_den = 1000;
 
     std::string mode = preferred_mode;
-    const std::string env_mode = get_env_str("NOISE_DETECT_VIDEO_ENCODER");
-    if (!env_mode.empty()) {
-        mode = env_mode;
+    if (mode != "lossless") {
+        const std::string env_mode = get_env_str("NOISE_DETECT_VIDEO_ENCODER");
+        if (!env_mode.empty()) {
+            mode = env_mode;
+        }
     }
     if (mode.empty()) {
         mode = "auto";
@@ -454,11 +463,15 @@ bool VideoEncoder::open(const std::filesystem::path& output_stem,
         if (enc_w < s.min_width || enc_h < s.min_height) {
             continue;
         }
-        if (mode == "auto" || s.key == mode) {
+        if (mode == "auto") {
+            if (s.key != "lossless") {
+                candidates.push_back(s);
+            }
+        } else if (s.key == mode) {
             candidates.push_back(s);
         }
     }
-    if (candidates.empty() && mode != "auto") {
+    if (candidates.empty() && mode != "auto" && mode != "lossless") {
         for (const auto& s : all_specs) {
             if (enc_w >= s.min_width && enc_h >= s.min_height && s.key == "software") {
                 candidates.push_back(s);
@@ -492,7 +505,9 @@ bool VideoEncoder::open(const std::filesystem::path& output_stem,
     }
 
     impl_->output_path = output_stem;
-    impl_->output_path.replace_extension(".mp4");
+    if (impl_->output_path.extension() != ".mp4" && impl_->output_path.extension() != ".MP4") {
+        impl_->output_path += ".mp4";
+    }
     const std::string out_str = impl_->output_path.string();
 
     if (avformat_alloc_output_context2(&impl_->fmt_ctx, nullptr, "mp4", out_str.c_str()) < 0 ||
@@ -516,10 +531,13 @@ bool VideoEncoder::open(const std::filesystem::path& output_stem,
         return false;
     }
 
+    // Use a 10 kHz (100 us) codec timebase so both constant-FPS and variable-FPS
+    // real-time streams preserve exact wall-clock duration without speed distortion.
+    constexpr int kTimebaseDen = 10000;
     impl_->codec_ctx->width = enc_w;
     impl_->codec_ctx->height = enc_h;
     impl_->codec_ctx->pix_fmt = chosen->pix_fmt;
-    impl_->codec_ctx->time_base = AVRational{fps_den, fps_num};
+    impl_->codec_ctx->time_base = AVRational{1, kTimebaseDen};
     impl_->codec_ctx->framerate = AVRational{fps_num, fps_den};
     impl_->codec_ctx->gop_size = std::max(10, static_cast<int>(std::llround(eff_fps)));
     if (impl_->fmt_ctx->oformat->flags & AVFMT_GLOBALHEADER) {
@@ -597,7 +615,8 @@ bool VideoEncoder::open(const std::filesystem::path& output_stem,
     impl_->dst_frame->color_range = AVCOL_RANGE_JPEG;
     impl_->dst_frame->color_primaries = AVCOL_PRI_BT709;
     impl_->dst_frame->color_trc = AVCOL_TRC_BT709;
-    impl_->dst_frame->colorspace = AVCOL_SPC_BT709;
+    impl_->dst_frame->colorspace =
+        (impl_->codec_ctx->pix_fmt == AV_PIX_FMT_RGB24) ? AVCOL_SPC_RGB : AVCOL_SPC_BT709;
     ret = av_frame_get_buffer(impl_->dst_frame, 32);
     if (ret < 0) {
         if (error_out) *error_out = "分配视频帧缓冲失败：" + av_err_string(ret);
@@ -610,7 +629,9 @@ bool VideoEncoder::open(const std::filesystem::path& output_stem,
     impl_->encoded_width = enc_w;
     impl_->encoded_height = enc_h;
     impl_->last_src_channels = 0;
-    impl_->frame_pts = 0;
+    impl_->nominal_fps = eff_fps;
+    impl_->frame_index = 0;
+    impl_->last_pts = -1;
     impl_->open = true;
 
     impl_->info.state = chosen->state;
@@ -628,7 +649,8 @@ bool VideoEncoder::write_frame(const uint8_t* data,
                                int height,
                                int stride_bytes,
                                int channels,
-                               std::string* error_out) {
+                               std::string* error_out,
+                               std::optional<double> pts_seconds) {
     if (!impl_->open || !data) {
         if (error_out) *error_out = "视频编码器未打开";
         return false;
@@ -642,42 +664,68 @@ bool VideoEncoder::write_frame(const uint8_t* data,
     if (channels == 1) src_fmt = AV_PIX_FMT_GRAY8;
     else if (channels == 4) src_fmt = AV_PIX_FMT_RGBA;
 
-    if (!impl_->sws_ctx || impl_->last_src_channels != channels ||
-        width != impl_->width || height != impl_->height) {
-        if (impl_->sws_ctx) {
-            sws_freeContext(impl_->sws_ctx);
-        }
-        impl_->sws_ctx = sws_getContext(
-            width, height, src_fmt,
-            impl_->encoded_width, impl_->encoded_height, impl_->codec_ctx->pix_fmt,
-            SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
-        if (!impl_->sws_ctx) {
-            if (error_out) *error_out = "无法初始化像素格式转换器";
-            return false;
-        }
-        // Explicitly preserve Full Range (0..255) BT.709 conversion
-        const int* coeffs = sws_getCoefficients(SWS_CS_ITU709);
-        sws_setColorspaceDetails(impl_->sws_ctx,
-                                 coeffs, 1,  // srcRange = full
-                                 coeffs, 1,  // dstRange = full
-                                 0, 1 << 16, 1 << 16);
-        impl_->last_src_channels = channels;
-        impl_->width = width;
-        impl_->height = height;
-    }
-
     int ret = av_frame_make_writable(impl_->dst_frame);
     if (ret < 0) {
         if (error_out) *error_out = "视频帧不可写：" + av_err_string(ret);
         return false;
     }
 
-    const uint8_t* src_slices[1] = {data};
-    const int src_stride[1] = {stride_bytes > 0 ? stride_bytes : width * channels};
-    sws_scale(impl_->sws_ctx, src_slices, src_stride, 0, height,
-              impl_->dst_frame->data, impl_->dst_frame->linesize);
+    const int src_row_stride = stride_bytes > 0 ? stride_bytes : width * channels;
+    if (src_fmt == AV_PIX_FMT_RGB24 &&
+        impl_->codec_ctx->pix_fmt == AV_PIX_FMT_RGB24 &&
+        width == impl_->encoded_width &&
+        height == impl_->encoded_height) {
+        const size_t row_bytes = static_cast<size_t>(width) * 3u;
+        for (int y = 0; y < height; ++y) {
+            std::memcpy(impl_->dst_frame->data[0] + static_cast<size_t>(y) * static_cast<size_t>(impl_->dst_frame->linesize[0]),
+                        data + static_cast<size_t>(y) * static_cast<size_t>(src_row_stride),
+                        row_bytes);
+        }
+    } else {
+        if (!impl_->sws_ctx || impl_->last_src_channels != channels ||
+            width != impl_->width || height != impl_->height) {
+            if (impl_->sws_ctx) {
+                sws_freeContext(impl_->sws_ctx);
+            }
+            impl_->sws_ctx = sws_getContext(
+                width, height, src_fmt,
+                impl_->encoded_width, impl_->encoded_height, impl_->codec_ctx->pix_fmt,
+                SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+            if (!impl_->sws_ctx) {
+                if (error_out) *error_out = "无法初始化像素格式转换器";
+                return false;
+            }
+            // Explicitly preserve Full Range (0..255) BT.709 conversion
+            const int* coeffs = sws_getCoefficients(SWS_CS_ITU709);
+            sws_setColorspaceDetails(impl_->sws_ctx,
+                                     coeffs, 1,  // srcRange = full
+                                     coeffs, 1,  // dstRange = full
+                                     0, 1 << 16, 1 << 16);
+            impl_->last_src_channels = channels;
+            impl_->width = width;
+            impl_->height = height;
+        }
 
-    impl_->dst_frame->pts = impl_->frame_pts++;
+        const uint8_t* src_slices[1] = {data};
+        const int src_stride[1] = {src_row_stride};
+        sws_scale(impl_->sws_ctx, src_slices, src_stride, 0, height,
+                  impl_->dst_frame->data, impl_->dst_frame->linesize);
+    }
+
+    int64_t next_pts = 0;
+    if (pts_seconds.has_value() && std::isfinite(*pts_seconds)) {
+        const double clamped_sec = std::max(0.0, *pts_seconds);
+        next_pts = static_cast<int64_t>(std::llround(clamped_sec * static_cast<double>(impl_->codec_ctx->time_base.den)));
+    } else {
+        const double nominal_sec = static_cast<double>(impl_->frame_index) / std::max(1.0, impl_->nominal_fps);
+        next_pts = static_cast<int64_t>(std::llround(nominal_sec * static_cast<double>(impl_->codec_ctx->time_base.den)));
+    }
+    if (next_pts <= impl_->last_pts) {
+        next_pts = impl_->last_pts + 1;
+    }
+    impl_->last_pts = next_pts;
+    ++impl_->frame_index;
+    impl_->dst_frame->pts = next_pts;
     ret = avcodec_send_frame(impl_->codec_ctx, impl_->dst_frame);
     if (ret < 0) {
         if (error_out) *error_out = "提交视频帧失败：" + av_err_string(ret);
@@ -738,7 +786,7 @@ bool VideoEncoder::open(const std::filesystem::path&, int, int, double, const st
     if (error_out) *error_out = "FFmpeg support is disabled (UV_ENABLE_FFMPEG=OFF).";
     return false;
 }
-bool VideoEncoder::write_frame(const uint8_t*, int, int, int, int, std::string* error_out) {
+bool VideoEncoder::write_frame(const uint8_t*, int, int, int, int, std::string* error_out, std::optional<double>) {
     if (error_out) *error_out = "FFmpeg support is disabled.";
     return false;
 }

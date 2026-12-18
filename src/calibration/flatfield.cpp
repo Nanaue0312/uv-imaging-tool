@@ -1,6 +1,7 @@
 #include "calibration/flatfield.h"
 
 #include "calibration/frame_capture.h"
+#include "media/ffmpeg_decoder.h"
 
 #include <nlohmann/json.hpp>
 
@@ -226,6 +227,8 @@ std::vector<size_t> linspace_indices(size_t total, int sample_count) {
 
 struct CaptureManifestParsed {
     std::vector<std::filesystem::path> sampled_paths;
+    std::optional<std::filesystem::path> video_path;
+    std::vector<size_t> sampled_indices;
     int total_frames = 0;
     std::string source_kind;
     std::optional<std::string> source_identity;
@@ -234,9 +237,25 @@ struct CaptureManifestParsed {
     int channels = 0;
 };
 
+bool is_safe_video_filename(const std::string& name) {
+    if (name.empty() || name == "." || name == ".." ||
+        name.find('/') != std::string::npos ||
+        name.find('\\') != std::string::npos ||
+        name.find("..") != std::string::npos) {
+        return false;
+    }
+    const std::filesystem::path p(name);
+    if (p.has_parent_path() || p.filename().string() != name) {
+        return false;
+    }
+    const std::string ext = to_lower_ascii(p.extension().string());
+    return ext == ".mp4" || ext == ".mkv" || ext == ".avi" || ext == ".mov";
+}
+
 CaptureManifestParsed parse_capture_manifest(const std::filesystem::path& directory,
                                              int sample_count,
-                                             const CancelCallback& cancel) {
+                                             const CancelCallback& cancel,
+                                             bool require_min_frames = true) {
     const auto manifest = directory / "capture.json";
     if (std::filesystem::is_symlink(manifest)) {
         throw std::invalid_argument("采集清单不能是符号链接。");
@@ -266,11 +285,13 @@ CaptureManifestParsed parse_capture_manifest(const std::filesystem::path& direct
     }
     validate_identity(identity);
 
-    if (!data.contains("frames") || !data["frames"].is_array() ||
-        static_cast<int>(data["frames"].size()) < kFlatfieldMinFrames) {
+    if (!data.contains("frames") || !data["frames"].is_array() || data["frames"].empty()) {
         throw std::invalid_argument("每档采集的帧数不足。");
     }
     const auto& frames = data["frames"];
+    if (require_min_frames && static_cast<int>(frames.size()) < kFlatfieldMinFrames) {
+        throw std::invalid_argument("每档采集的帧数不足。");
+    }
     if (data.contains("stats")) {
         if (!data["stats"].is_object()) {
             throw std::invalid_argument("采集清单与已保存的帧数不一致。");
@@ -284,6 +305,59 @@ CaptureManifestParsed parse_capture_manifest(const std::filesystem::path& direct
         }
     }
 
+    // Video-backed capture manifest (lossless single-file video)
+    if (data.contains("video") && data["video"].is_string() && !data["video"].get<std::string>().empty()) {
+        const std::string vname = data["video"].get<std::string>();
+        if (!is_safe_video_filename(vname)) {
+            throw std::invalid_argument("采集视频文件名无效。");
+        }
+        const auto vp = directory / vname;
+        if (std::filesystem::is_symlink(vp) || !std::filesystem::is_regular_file(vp)) {
+            throw std::invalid_argument("采集视频文件缺失或不是普通文件。");
+        }
+
+        std::unordered_set<int64_t> seen_seqs;
+        for (const auto& row : frames) {
+            check_cancel(cancel);
+            if (!row.is_object() || !row.contains("sequence") || !row["sequence"].is_number_integer()) {
+                throw std::invalid_argument("采集帧记录无效。");
+            }
+            const int64_t seq = row["sequence"].get<int64_t>();
+            if (seq < 0 || !seen_seqs.insert(seq).second) {
+                throw std::invalid_argument("采集帧序号无效或重复。");
+            }
+        }
+
+        int w = (data.contains("width") && data["width"].is_number_integer()) ? data["width"].get<int>() : 0;
+        int h = (data.contains("height") && data["height"].is_number_integer()) ? data["height"].get<int>() : 0;
+        int ch = (data.contains("channels") && data["channels"].is_number_integer()) ? data["channels"].get<int>() : 3;
+        if (w <= 0 || h <= 0) {
+            uv::media::FfmpegDecoder dec;
+            std::string dec_err;
+            if (!dec.open_file(vp, /*prefer_hwaccel=*/false, &dec_err)) {
+                throw std::invalid_argument("无法打开采集视频：" + dec_err);
+            }
+            w = dec.width();
+            h = dec.height();
+            dec.close();
+        }
+        if (std::min(w, h) < 12 || static_cast<size_t>(w) * static_cast<size_t>(h) > kFlatfieldMaxPixels) {
+            throw std::invalid_argument("采集视频尺寸无效或超限。");
+        }
+
+        CaptureManifestParsed out;
+        out.video_path = vp;
+        out.total_frames = static_cast<int>(frames.size());
+        out.source_kind = kind;
+        out.source_identity = identity;
+        out.width = w;
+        out.height = h;
+        out.channels = ch;
+        out.sampled_indices = linspace_indices(frames.size(), sample_count);
+        return out;
+    }
+
+    // Legacy per-frame BMP/PNG manifest
     static const std::regex kFrameNameRe(R"(^[\w.-]+\.(?:bmp|png)$)", std::regex::icase);
     std::vector<std::filesystem::path> paths;
     paths.reserve(frames.size());
@@ -463,28 +537,25 @@ struct LevelStats {
     bool drift = false;
 };
 
-LevelStats summarize_frames(const std::vector<std::filesystem::path>& paths,
-                            const std::string& domain,
-                            int expected_w,
-                            int expected_h,
-                            const CancelCallback& cancel) {
-    std::vector<cv::Mat> images;
-    images.reserve(paths.size());
-    std::vector<double> frame_levels;
-    frame_levels.reserve(paths.size());
+LevelStats summarize_gray_frames(const std::vector<cv::Mat>& images,
+                                 const std::string& domain,
+                                 int expected_w,
+                                 int expected_h,
+                                 const CancelCallback& cancel) {
+    const int n = static_cast<int>(images.size());
+    if (n < kFlatfieldMinFrames) {
+        throw std::invalid_argument("每档至少需要 " + std::to_string(kFlatfieldMinFrames) + " 个不同帧。");
+    }
+    if (n > kFlatfieldMaxFrames) {
+        throw std::invalid_argument("单档帧数超限，请先等距抽样。");
+    }
 
-    for (const auto& p : paths) {
+    std::vector<double> frame_levels;
+    frame_levels.reserve(images.size());
+    for (const auto& gray : images) {
         check_cancel(cancel);
-        cv::Mat raw = decode_image_mat(p);
-        if (raw.cols != expected_w || raw.rows != expected_h) {
-            throw std::invalid_argument(
-                "图像尺寸不一致：" + p.filename().string() + " 为 " +
-                std::to_string(raw.cols) + "×" + std::to_string(raw.rows) + "，期望 " +
-                std::to_string(expected_w) + "×" + std::to_string(expected_h) + "。");
-        }
-        cv::Mat gray = to_gray_u8(raw);
-        if (static_cast<int>(images.size()) >= kFlatfieldMaxFrames) {
-            throw std::invalid_argument("单档帧数超限，请先等距抽样。");
+        if (gray.empty() || gray.type() != CV_8UC1 || gray.cols != expected_w || gray.rows != expected_h) {
+            throw std::invalid_argument("图像尺寸或灰度格式不一致。");
         }
         // Median of image[::4, ::4]
         std::vector<double> sub;
@@ -496,12 +567,6 @@ LevelStats summarize_frames(const std::vector<std::filesystem::path>& paths,
             }
         }
         frame_levels.push_back(median_copy(std::move(sub)));
-        images.push_back(std::move(gray));
-    }
-
-    const int n = static_cast<int>(images.size());
-    if (n < kFlatfieldMinFrames) {
-        throw std::invalid_argument("每档至少需要 " + std::to_string(kFlatfieldMinFrames) + " 个不同帧。");
     }
 
     const int h = expected_h;
@@ -567,6 +632,89 @@ LevelStats summarize_frames(const std::vector<std::filesystem::path>& paths,
     out.clipped = (static_cast<double>(clipped_count) / static_cast<double>(total)) > 0.05;
     out.drift = (*max_lv - *min_lv) > 6.0;
     return out;
+}
+
+LevelStats summarize_frames(const std::vector<std::filesystem::path>& paths,
+                            const std::string& domain,
+                            int expected_w,
+                            int expected_h,
+                            const CancelCallback& cancel) {
+    std::vector<cv::Mat> images;
+    images.reserve(paths.size());
+
+    for (const auto& p : paths) {
+        check_cancel(cancel);
+        cv::Mat raw = decode_image_mat(p);
+        if (raw.cols != expected_w || raw.rows != expected_h) {
+            throw std::invalid_argument(
+                "图像尺寸不一致：" + p.filename().string() + " 为 " +
+                std::to_string(raw.cols) + "×" + std::to_string(raw.rows) + "，期望 " +
+                std::to_string(expected_w) + "×" + std::to_string(expected_h) + "。");
+        }
+        cv::Mat gray = to_gray_u8(raw);
+        if (static_cast<int>(images.size()) >= kFlatfieldMaxFrames) {
+            throw std::invalid_argument("单档帧数超限，请先等距抽样。");
+        }
+        images.push_back(std::move(gray));
+    }
+
+    return summarize_gray_frames(images, domain, expected_w, expected_h, cancel);
+}
+
+LevelStats summarize_video_frames(const std::filesystem::path& video_path,
+                                  const std::vector<size_t>& sampled_indices,
+                                  const std::string& domain,
+                                  int expected_w,
+                                  int expected_h,
+                                  const CancelCallback& cancel) {
+    if (sampled_indices.empty()) {
+        throw std::invalid_argument("无损视频抽样帧索引为空。");
+    }
+    uv::media::FfmpegDecoder decoder;
+    std::string dec_err;
+    if (!decoder.open_file(video_path, /*prefer_hwaccel=*/false, &dec_err)) {
+        throw std::invalid_argument("无法打开采集视频：" + dec_err);
+    }
+
+    std::vector<cv::Mat> images;
+    images.reserve(sampled_indices.size());
+    size_t target_pos = 0;
+    size_t decoded_idx = 0;
+    uv::media::DecodedFrame decoded;
+    while (target_pos < sampled_indices.size()) {
+        check_cancel(cancel);
+        bool eof = false;
+        std::string read_err;
+        if (!decoder.read_frame(decoded, /*grayscale_only=*/false, &eof, &read_err)) {
+            if (eof) {
+                break;
+            }
+            decoder.close();
+            throw std::invalid_argument("解码采集视频帧失败：" + read_err);
+        }
+        while (target_pos < sampled_indices.size() && sampled_indices[target_pos] == decoded_idx) {
+            if (decoded.width != expected_w || decoded.height != expected_h) {
+                decoder.close();
+                throw std::invalid_argument(
+                    "视频帧尺寸不一致：" + video_path.filename().string() + " 为 " +
+                    std::to_string(decoded.width) + "×" + std::to_string(decoded.height) + "，期望 " +
+                    std::to_string(expected_w) + "×" + std::to_string(expected_h) + "。");
+            }
+            cv::Mat rgb_mat(decoded.height, decoded.width, CV_8UC3, decoded.data.data(), static_cast<size_t>(decoded.stride));
+            cv::Mat gray;
+            cv::cvtColor(rgb_mat, gray, cv::COLOR_RGB2GRAY);
+            images.push_back(std::move(gray));
+            ++target_pos;
+        }
+        ++decoded_idx;
+    }
+    decoder.close();
+
+    if (static_cast<int>(images.size()) < kFlatfieldMinFrames) {
+        throw std::invalid_argument("采集视频可解码帧数不足（" + std::to_string(images.size()) +
+                                    " 帧，至少需要 " + std::to_string(kFlatfieldMinFrames) + " 帧）。");
+    }
+    return summarize_gray_frames(images, domain, expected_w, expected_h, cancel);
 }
 
 cv::Mat wide_dark_proposal(const LevelStats& level) {
@@ -2318,7 +2466,7 @@ DatasetInfo inspect_dataset(const std::filesystem::path& directory) {
     const auto manifest = resolved / "capture.json";
     if (std::filesystem::is_regular_file(manifest) && !std::filesystem::is_symlink(manifest)) {
         try {
-            const auto parsed = parse_capture_manifest(resolved, kFlatfieldMaxFrames, nullptr);
+            const auto parsed = parse_capture_manifest(resolved, kFlatfieldMaxFrames, nullptr, /*require_min_frames=*/false);
             DatasetInfo info;
             info.path = resolved;
             info.frame_count = parsed.total_frames;
@@ -2330,13 +2478,57 @@ DatasetInfo inspect_dataset(const std::filesystem::path& directory) {
             info.manifest_error = std::nullopt;
             return info;
         } catch (const std::exception&) {
+            // Fall through to partial video manifest or plain image inspection
+        }
+
+        // Partial/error video manifest: still expose frame count, dimensions, and manifest_error
+        try {
+            const auto bytes = read_file_bytes(manifest);
+            const auto data = nlohmann::json::parse(bytes.begin(), bytes.end());
+            if (data.is_object() && data.contains("video") && data["video"].is_string() &&
+                !data["video"].get<std::string>().empty()) {
+                const std::string vname = data["video"].get<std::string>();
+                if (is_safe_video_filename(vname)) {
+                    const auto vp = resolved / vname;
+                    if (!std::filesystem::is_symlink(vp) && std::filesystem::is_regular_file(vp)) {
+                        int w = (data.contains("width") && data["width"].is_number_integer()) ? data["width"].get<int>() : 0;
+                        int h = (data.contains("height") && data["height"].is_number_integer()) ? data["height"].get<int>() : 0;
+                        int nframes = (data.contains("frames") && data["frames"].is_array())
+                                          ? static_cast<int>(data["frames"].size())
+                                          : 0;
+                        if (w <= 0 || h <= 0 || nframes <= 0) {
+                            uv::media::FfmpegDecoder dec;
+                            if (dec.open_file(vp, /*prefer_hwaccel=*/false)) {
+                                if (w <= 0) w = dec.width();
+                                if (h <= 0) h = dec.height();
+                                if (nframes <= 0) nframes = static_cast<int>(dec.estimated_total_frames());
+                                dec.close();
+                            }
+                        }
+                        if (w > 0 && h > 0 && nframes > 0) {
+                            const auto [kind, identity, err_text] = read_manifest_metadata(resolved);
+                            DatasetInfo info;
+                            info.path = resolved;
+                            info.frame_count = nframes;
+                            info.width = w;
+                            info.height = h;
+                            info.has_manifest = true;
+                            info.source_kind = kind;
+                            info.source_identity = identity;
+                            info.manifest_error = err_text;
+                            return info;
+                        }
+                    }
+                }
+            }
+        } catch (const std::exception&) {
             // Fall through to plain image inspection
         }
     }
 
     const auto files = list_dir_images(resolved);
     if (files.empty()) {
-        throw std::invalid_argument("目录中未找到支持的图像文件（BMP/PNG/JPG/TIF）：" +
+        throw std::invalid_argument("目录中未找到支持的图像或无损视频文件：" +
                                     resolved.filename().string());
     }
 #ifdef UV_HAS_OPENCV
@@ -2395,13 +2587,39 @@ ImageRgb8 load_reference_frame(const std::filesystem::path& directory) {
         try {
             const auto bytes = read_file_bytes(manifest);
             const auto data = nlohmann::json::parse(bytes.begin(), bytes.end());
-            if (data.is_object() && data.contains("frames") && data["frames"].is_array() &&
-                !data["frames"].empty() && data["frames"][0].is_object() &&
-                data["frames"][0].contains("file") && data["frames"][0]["file"].is_string()) {
-                const std::string first_name = data["frames"][0]["file"].get<std::string>();
-                static const std::regex kRe(R"(^[\w.-]+\.(?:bmp|png)$)", std::regex::icase);
-                if (std::regex_match(first_name, kRe)) {
-                    return load_image_rgb(resolved / first_name);
+            if (data.is_object()) {
+                if (data.contains("video") && data["video"].is_string() &&
+                    !data["video"].get<std::string>().empty()) {
+                    const std::string vname = data["video"].get<std::string>();
+                    if (is_safe_video_filename(vname)) {
+                        const auto vp = resolved / vname;
+                        if (!std::filesystem::is_symlink(vp) && std::filesystem::is_regular_file(vp)) {
+                            uv::media::FfmpegDecoder dec;
+                            std::string err;
+                            if (dec.open_file(vp, /*prefer_hwaccel=*/false, &err)) {
+                                uv::media::DecodedFrame decoded;
+                                bool eof = false;
+                                const bool ok = dec.read_frame(decoded, /*grayscale_only=*/false, &eof, &err);
+                                dec.close();
+                                if (ok && decoded.width > 0 && decoded.height > 0 && decoded.channels == 3) {
+                                    ImageRgb8 out;
+                                    out.width = decoded.width;
+                                    out.height = decoded.height;
+                                    out.data = std::move(decoded.data);
+                                    return out;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (data.contains("frames") && data["frames"].is_array() &&
+                    !data["frames"].empty() && data["frames"][0].is_object() &&
+                    data["frames"][0].contains("file") && data["frames"][0]["file"].is_string()) {
+                    const std::string first_name = data["frames"][0]["file"].get<std::string>();
+                    static const std::regex kRe(R"(^[\w.-]+\.(?:bmp|png)$)", std::regex::icase);
+                    if (std::regex_match(first_name, kRe)) {
+                        return load_image_rgb(resolved / first_name);
+                    }
                 }
             }
         } catch (const std::exception&) {
@@ -2448,6 +2666,8 @@ DatasetScanOutput scan_datasets(const std::vector<std::filesystem::path>& direct
 
     struct LoadedDir {
         std::vector<std::filesystem::path> files;
+        std::optional<std::filesystem::path> video_path;
+        std::vector<size_t> sampled_indices;
         std::optional<std::string> source_kind;
         std::optional<std::string> source_identity;
         int width = 0;
@@ -2465,6 +2685,8 @@ DatasetScanOutput scan_datasets(const std::vector<std::filesystem::path>& direct
             try {
                 auto parsed = parse_capture_manifest(p, sample_count, cancel);
                 ld.files = std::move(parsed.sampled_paths);
+                ld.video_path = std::move(parsed.video_path);
+                ld.sampled_indices = std::move(parsed.sampled_indices);
                 ld.source_kind = parsed.source_kind;
                 ld.source_identity = parsed.source_identity;
                 ld.width = parsed.width;
@@ -2534,7 +2756,10 @@ DatasetScanOutput scan_datasets(const std::vector<std::filesystem::path>& direct
     std::vector<RankedLevel> ranked;
     ranked.reserve(paths.size());
     for (size_t i = 0; i < paths.size(); ++i) {
-        auto lv = summarize_frames(loaded[i].files, "decoded-full", width, height, cancel);
+        LevelStats lv = loaded[i].video_path.has_value()
+                            ? summarize_video_frames(*loaded[i].video_path, loaded[i].sampled_indices,
+                                                     "decoded-full", width, height, cancel)
+                            : summarize_frames(loaded[i].files, "decoded-full", width, height, cancel);
         ranked.push_back({std::move(lv), paths[i]});
     }
     std::stable_sort(ranked.begin(), ranked.end(), [](const RankedLevel& a, const RankedLevel& b) {

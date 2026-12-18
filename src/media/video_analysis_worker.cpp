@@ -55,6 +55,11 @@ void VideoAnalysisWorker::run_loop(std::filesystem::path video_path, SessionOpti
     const int total_est = static_cast<int>(std::max<int64_t>(0, decoder.estimated_total_frames()));
     options.source_fps = fps;
     options.record_video = false;  // Offline analysis does not re-encode the source video
+    {
+        std::error_code ec;
+        const auto abs_video = std::filesystem::weakly_canonical(video_path, ec);
+        options.source_video_path = ec ? video_path : abs_video;
+    }
     if (options.device_name.empty()) {
         options.device_name = video_path.stem().string();
     }
@@ -76,7 +81,7 @@ void VideoAnalysisWorker::run_loop(std::filesystem::path video_path, SessionOpti
     while (!cancel_requested_.load()) {
         bool eof = false;
         std::string read_err;
-        if (!decoder.read_frame(frame, false, &eof, &read_err)) {
+        if (!decoder.read_frame(frame, true, &eof, &read_err)) {
             if (!eof && !read_err.empty()) {
                 recorder->stop(video_path.filename().string(),
                                std::make_pair(decoder.width(), decoder.height()),
@@ -93,26 +98,16 @@ void VideoAnalysisWorker::run_loop(std::filesystem::path video_path, SessionOpti
             frame.channels == 1 ? uv::core::PixelFormat::Gray8 : uv::core::PixelFormat::Rgb8,
             options.settings);
 
-        // Draw bounding boxes only if we will save this frame JPEG
-        const bool will_save = (options.frame_image_policy == "all" || det.spot_count > 0);
-#ifdef UV_HAS_OPENCV
-        if (will_save && !det.bounding_boxes.empty() && frame.channels == 3) {
-            cv::Mat rgb(frame.height, frame.width, CV_8UC3, frame.data.data(),
-                        static_cast<size_t>(frame.stride));
-            uv::core::SpotDetector::draw_annotations_rgb(rgb, det.bounding_boxes);
-        }
-#else
-        (void)will_save;
-#endif
-
-        const double elapsed_sec = static_cast<double>(processed) / fps;
+        const double elapsed_sec = (frame.pts_seconds > 0.0 || processed == 0)
+            ? frame.pts_seconds
+            : (static_cast<double>(processed) / fps);
         recorder->append(
             det.spot_count,
-            frame.data.data(),
+            nullptr,
             frame.width,
             frame.height,
-            frame.stride,
-            frame.channels,
+            0,
+            0,
             det.spot_coordinates(),
             det.device_marker ? std::optional<uint64_t>(det.device_marker->stream_id) : std::nullopt,
             det.device_marker ? std::optional<uint32_t>(det.device_marker->frame_seq) : std::nullopt,

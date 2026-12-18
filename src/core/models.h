@@ -103,7 +103,10 @@ struct SessionSummary {
     std::optional<std::filesystem::path> chart_path;
     std::filesystem::path session_path;
     int total_frames = 0;
+    int64_t dropped_frames = 0;
     double duration_seconds = 0.0;
+    std::string status = "completed";
+    std::string failure_reason;
 };
 
 }  // namespace uv::core

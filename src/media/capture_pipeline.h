@@ -16,6 +16,7 @@
 #include <QVideoSink>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -35,12 +36,14 @@ enum class SourceKind {
 
 struct FramePacket {
     std::vector<uint8_t> pixels;
+    QVideoFrame video_frame;       // Deferred USB decode/conversion off the GUI thread when valid
     int width = 0;
     int height = 0;
     int stride = 0;
     uv::core::PixelFormat format = uv::core::PixelFormat::Rgb8;
     double source_fps = 30.0;
     int64_t frame_seq = 0;
+    std::chrono::steady_clock::time_point captured_at{};
 };
 
 struct PreviewFrame {
@@ -166,13 +169,21 @@ private:
         std::optional<uint64_t> stream_id;
         std::optional<uint32_t> frame_seq;
         bool marker_checked = false;
+        double elapsed_seconds = 0.0;
     };
 
     std::atomic<bool> recording_active_{false};
     std::atomic<bool> recording_stopping_{false};
+    std::atomic<bool> recording_record_video_{false};
+    std::atomic<bool> recording_overflowed_{false};
+    std::atomic<int64_t> recording_dropped_{0};
+    std::atomic<int> recording_max_queue_depth_{0};
+    std::chrono::steady_clock::time_point recording_started_at_{};
     std::mutex rec_mtx_;
     std::condition_variable rec_cv_;
     std::deque<RecordTask> rec_queue_;
+    std::optional<RecordingOverflowSnapshot> recording_overflow_snapshot_;
+    std::string recording_failure_reason_;
     std::unique_ptr<SessionRecorder> recorder_;
     std::thread recorder_thread_;
     double recording_source_fps_ = 30.0;

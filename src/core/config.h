@@ -8,6 +8,7 @@
 
 namespace uv::core {
 
+inline constexpr std::string_view kAppTempDirName = "uv-imaging-tool";
 inline constexpr std::string_view kModuleNoiseDetect = "noise-detect";
 inline constexpr std::string_view kModuleImageCalib = "image-calib";
 inline constexpr std::string_view kModuleDacCalib = "dac-calib";

@@ -4,6 +4,7 @@
 #include "ui/dataset_analysis.h"
 #include "ui/rhi_video_widget.h"
 #include "ui/theme.h"
+#include "ui/usb_pu_control_widget.h"
 
 #include <QButtonGroup>
 #include <QComboBox>
@@ -16,6 +17,7 @@
 #include <QMessageBox>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QStackedWidget>
 #include <QToolButton>
 #include <QUrl>
@@ -146,6 +148,10 @@ QWidget* DatasetPanel::build_capture_page() {
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(8);
 
+    // Top main row: Left preview card | Right scrollable USB PU control sidebar
+    auto* top_row = new QHBoxLayout();
+    top_row->setSpacing(10);
+
     // Preview card
     auto* preview_card = new QFrame(page);
     set_widget_property(preview_card, "role", "panelCard");
@@ -161,7 +167,7 @@ QWidget* DatasetPanel::build_capture_page() {
     status_row->setSpacing(10);
     preview_info_label_ = new QLabel(QStringLiteral("画面：未打开（请先在顶部栏打开相机或 RTSP 流）"), preview_card);
     set_label_role(preview_info_label_, "muted");
-    capture_status_label_ = new QLabel(QStringLiteral("就绪：建议采集 2~3 组不同均匀亮度画面（无损 BMP）"), preview_card);
+    capture_status_label_ = new QLabel(QStringLiteral("就绪：建议采集 2~3 组不同均匀亮度画面（无损视频）"), preview_card);
     set_label_role(capture_status_label_, "statusSuccess");
     status_row->addWidget(preview_info_label_, 1);
     status_row->addWidget(capture_status_label_, 2);
@@ -171,7 +177,30 @@ QWidget* DatasetPanel::build_capture_page() {
     capture_progress_->setRange(0, 1000);
     capture_progress_->setVisible(false);
     preview_layout->addWidget(capture_progress_);
-    layout->addWidget(preview_card, 1);
+    top_row->addWidget(preview_card, 1);
+
+    // Right: Scrollable USB PU hardware control panel (matches Tab 0 sidebar)
+    auto* pu_scroll = new QScrollArea(page);
+    pu_scroll->setWidgetResizable(true);
+    pu_scroll->setFixedWidth(320);
+    pu_scroll->setFrameShape(QFrame::NoFrame);
+    pu_scroll->viewport()->setAutoFillBackground(false);
+
+    auto* pu_container = new QWidget(pu_scroll);
+    pu_container->setAutoFillBackground(false);
+    auto* pu_layout = new QVBoxLayout(pu_container);
+    pu_layout->setContentsMargins(0, 0, 4, 0);
+    pu_layout->setSpacing(8);
+
+    pu_control_widget_ = new UsbPuControlWidget(pu_container);
+    connect(pu_control_widget_, &UsbPuControlWidget::control_applied,
+            this, &DatasetPanel::usb_pu_control_changed);
+    pu_layout->addWidget(pu_control_widget_);
+    pu_layout->addStretch(1);
+
+    pu_scroll->setWidget(pu_container);
+    top_row->addWidget(pu_scroll);
+    layout->addLayout(top_row, 1);
 
     // Control strip
     auto* ctrl_card = new QFrame(page);
@@ -265,6 +294,19 @@ void DatasetPanel::set_preview_pause_resume_hooks(std::function<bool()> pause_ho
     }
 }
 
+void DatasetPanel::set_usb_pu_states(
+    const std::map<std::string, uv::platform::PuControlState>& states) {
+    if (pu_control_widget_) {
+        pu_control_widget_->set_states(states);
+    }
+}
+
+void DatasetPanel::sync_usb_pu_control(const std::string& key, bool enabled, double value) {
+    if (pu_control_widget_) {
+        pu_control_widget_->sync_control_value(key, enabled, value);
+    }
+}
+
 void DatasetPanel::present_preview(const std::shared_ptr<const uv::media::PreviewFrame>& frame) {
     if (!frame || frame->pixels.empty() || !preview_widget_) return;
     if (stack_->currentIndex() != 0) return;  // Skip GPU upload when Step 0 is hidden
@@ -325,7 +367,7 @@ void DatasetPanel::set_step(int step_index) {
 void DatasetPanel::on_step_selected(int step_index) {
     if (active_capture_ && step_index != 0) {
         QMessageBox::information(this, QStringLiteral("正在采集帧集"),
-                                 QStringLiteral("请先等待当前无损 BMP 采集结束或点击「停止采集」。"));
+                                 QStringLiteral("请先等待当前无损视频采集结束或点击「停止采集」。"));
         step_buttons_[0]->setChecked(true);
         return;
     }
@@ -368,11 +410,10 @@ void DatasetPanel::start_capture() {
     try {
         std::filesystem::create_directories(output_root_);
         const std::string tag = label.isEmpty() ? std::string("capture") : label.toStdString();
-        const auto task_dir = uv::calibration::create_task_directory(output_root_, tag);
-        const auto capture_dir = task_dir / ("capture-" + uv::calibration::random_hex_12());
+        const auto capture_dir = uv::calibration::next_capture_directory(output_root_, tag);
 
         auto cap = std::make_shared<uv::calibration::FrameCapture>(
-            capture_dir, duration, source_kind_, source_identity_, /*capacity=*/32);
+            capture_dir, duration, source_kind_, source_identity_, /*capacity=*/64);
         cap->start();
         active_capture_ = cap;
         capture_duration_sec_ = duration;
@@ -384,7 +425,7 @@ void DatasetPanel::start_capture() {
         capture_timer_.start();
         emit capture_state_changed(true);
         emit status_message(
-            QStringLiteral("正在无损采集 BMP 帧集 → %1").arg(QString::fromStdWString(capture_dir.filename().wstring())),
+            QStringLiteral("正在采集无损视频帧集 → %1").arg(QString::fromStdWString(capture_dir.filename().wstring())),
             3000);
         update_controls();
     } catch (const std::exception& ex) {
@@ -454,7 +495,7 @@ void DatasetPanel::finalize_capture(const std::shared_ptr<uv::calibration::Frame
     } else {
         set_label_role(capture_status_label_, "statusSuccess");
         capture_status_label_->setText(
-            QStringLiteral("✓ 已保存 %1 帧无损 BMP（耗时 %2 秒）→ %3")
+            QStringLiteral("✓ 已保存 %1 帧无损视频（耗时 %2 秒）→ %3")
                 .arg(saved)
                 .arg(elapsed, 0, 'f', 1)
                 .arg(QString::fromStdWString(dir.filename().wstring())));

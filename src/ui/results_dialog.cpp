@@ -14,6 +14,7 @@
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QImage>
+#include <QKeySequence>
 #include <QLabel>
 #include <QMessageBox>
 #include <QMouseEvent>
@@ -21,6 +22,7 @@
 #include <QPen>
 #include <QPixmap>
 #include <QPushButton>
+#include <QShortcut>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -401,11 +403,13 @@ void ResultsDialog::on_plot_double_click(QMouseEvent* event) {
     const double x_key = plot_->xAxis->pixelToCoord(event->position().x());
     const auto* rec = find_nearest_visible_record(x_key);
     if (rec) {
-        open_frame_preview(*rec);
+        const size_t idx = static_cast<size_t>(rec - records_.data());
+        open_frame_preview(idx);
     }
 }
 
-void ResultsDialog::open_frame_preview(const uv::core::FrameRecord& record) {
+QImage ResultsDialog::load_record_image(const uv::core::FrameRecord& record,
+                                        QString* source_note_out) const {
     QImage image;
     QString source_note;
 
@@ -418,7 +422,10 @@ void ResultsDialog::open_frame_preview(const uv::core::FrameRecord& record) {
     }
 
     if (image.isNull() && video_path_.has_value()) {
-        auto extracted = uv::media::FfmpegDecoder::extract_frame_rgb(*video_path_, record.frame_index);
+        const std::optional<double> target_sec =
+            record.elapsed_seconds > 0.0 ? std::optional<double>(record.elapsed_seconds) : std::nullopt;
+        auto extracted = uv::media::FfmpegDecoder::extract_frame_rgb(
+            *video_path_, record.frame_index, target_sec);
         if (extracted.has_value() && !extracted->data.empty()) {
             QImage tmp(extracted->data.data(), extracted->width, extracted->height,
                        extracted->stride, QImage::Format_RGB888);
@@ -427,26 +434,158 @@ void ResultsDialog::open_frame_preview(const uv::core::FrameRecord& record) {
         }
     }
 
-    if (image.isNull()) {
+    if (source_note_out) {
+        *source_note_out = source_note;
+    }
+    return image;
+}
+
+void ResultsDialog::open_frame_preview(size_t record_index) {
+    if (record_index >= records_.size()) {
+        return;
+    }
+
+    QString source_note;
+    QImage first_img = load_record_image(records_[record_index], &source_note);
+    if (first_img.isNull()) {
         QMessageBox::information(
             this, QStringLiteral("无可用帧图"),
-            QStringLiteral("帧 #%1 未保存独立图片且无法从录像文件提取。").arg(record.frame_index));
+            QStringLiteral("帧 #%1 未保存独立图片且无法从录像文件提取。")
+                .arg(records_[record_index].frame_index));
         return;
     }
 
     auto* preview = new QDialog(this);
     preview->setAttribute(Qt::WA_DeleteOnClose);
-    preview->setWindowTitle(QStringLiteral("帧 #%1（光斑数：%2） - %3")
-                                .arg(record.frame_index)
-                                .arg(record.spot_count)
-                                .arg(source_note));
-    preview->resize(960, 620);
+    preview->resize(1020, 690);
     auto* lay = new QVBoxLayout(preview);
-    auto* lbl = new QLabel(preview);
-    lbl->setAlignment(Qt::AlignCenter);
-    lbl->setPixmap(QPixmap::fromImage(image).scaled(
-        920, 560, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-    lay->addWidget(lbl, 1);
+    lay->setContentsMargins(10, 10, 10, 10);
+    lay->setSpacing(8);
+
+    auto* info_lbl = new QLabel(preview);
+    info_lbl->setAlignment(Qt::AlignCenter);
+    set_label_role(info_lbl, "infoBanner");
+    lay->addWidget(info_lbl);
+
+    auto* img_lbl = new QLabel(preview);
+    img_lbl->setAlignment(Qt::AlignCenter);
+    img_lbl->setMinimumSize(640, 360);
+    lay->addWidget(img_lbl, 1);
+
+    auto* nav_bar = new QHBoxLayout();
+    auto* prev_spot_btn = new QPushButton(QStringLiteral("<< 上一有光斑帧"), preview);
+    auto* prev_btn = new QPushButton(QStringLiteral("< 上一帧 (←)"), preview);
+    auto* next_btn = new QPushButton(QStringLiteral("下一帧 (→) >"), preview);
+    auto* next_spot_btn = new QPushButton(QStringLiteral("下一有光斑帧 >>"), preview);
+    auto* save_btn = new QPushButton(QStringLiteral("保存当前帧..."), preview);
+    nav_bar->addWidget(prev_spot_btn);
+    nav_bar->addWidget(prev_btn);
+    nav_bar->addWidget(next_btn);
+    nav_bar->addWidget(next_spot_btn);
+    nav_bar->addStretch(1);
+    nav_bar->addWidget(save_btn);
+    lay->addLayout(nav_bar);
+
+    auto cur_idx = std::make_shared<size_t>(record_index);
+    auto cur_img = std::make_shared<QImage>(first_img);
+
+    auto show_index = [this, preview, info_lbl, img_lbl, prev_btn, next_btn,
+                       prev_spot_btn, next_spot_btn, cur_idx, cur_img](
+                          size_t idx, const QImage* preloaded, const QString* preloaded_note) {
+        if (idx >= records_.size()) return;
+        const auto& rec = records_[idx];
+        QString note;
+        QImage img;
+        if (preloaded && !preloaded->isNull()) {
+            img = *preloaded;
+            note = preloaded_note ? *preloaded_note : QString();
+        } else {
+            img = load_record_image(rec, &note);
+        }
+        if (img.isNull()) {
+            QMessageBox::warning(preview, QStringLiteral("读取帧失败"),
+                                 QStringLiteral("无法读取帧 #%1 的图像。").arg(rec.frame_index));
+            return;
+        }
+        *cur_idx = idx;
+        *cur_img = img;
+        preview->setWindowTitle(QStringLiteral("逐帧观察 - 帧 #%1（光斑数：%2） - %3")
+                                    .arg(rec.frame_index)
+                                    .arg(rec.spot_count)
+                                    .arg(note));
+        info_lbl->setText(QStringLiteral("帧 #%1 / %2  |  光斑数：%3  |  经过时间：%4 s  |  来源：%5")
+                              .arg(rec.frame_index)
+                              .arg(records_.back().frame_index)
+                              .arg(rec.spot_count)
+                              .arg(QString::number(rec.elapsed_seconds, 'f', 3))
+                              .arg(note));
+        img_lbl->setPixmap(QPixmap::fromImage(img).scaled(
+            980, 560, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        prev_btn->setEnabled(idx > 0);
+        next_btn->setEnabled(idx + 1 < records_.size());
+
+        bool has_prev_spot = false;
+        for (size_t i = idx; i > 0; --i) {
+            if (records_[i - 1].spot_count > 0) {
+                has_prev_spot = true;
+                break;
+            }
+        }
+        bool has_next_spot = false;
+        for (size_t i = idx + 1; i < records_.size(); ++i) {
+            if (records_[i].spot_count > 0) {
+                has_next_spot = true;
+                break;
+            }
+        }
+        prev_spot_btn->setEnabled(has_prev_spot);
+        next_spot_btn->setEnabled(has_next_spot);
+    };
+
+    connect(prev_btn, &QPushButton::clicked, preview, [cur_idx, show_index]() {
+        if (*cur_idx > 0) show_index(*cur_idx - 1, nullptr, nullptr);
+    });
+    connect(next_btn, &QPushButton::clicked, preview, [this, cur_idx, show_index]() {
+        if (*cur_idx + 1 < records_.size()) show_index(*cur_idx + 1, nullptr, nullptr);
+    });
+    connect(prev_spot_btn, &QPushButton::clicked, preview, [this, cur_idx, show_index]() {
+        for (size_t i = *cur_idx; i > 0; --i) {
+            if (records_[i - 1].spot_count > 0) {
+                show_index(i - 1, nullptr, nullptr);
+                return;
+            }
+        }
+    });
+    connect(next_spot_btn, &QPushButton::clicked, preview, [this, cur_idx, show_index]() {
+        for (size_t i = *cur_idx + 1; i < records_.size(); ++i) {
+            if (records_[i].spot_count > 0) {
+                show_index(i, nullptr, nullptr);
+                return;
+            }
+        }
+    });
+    connect(save_btn, &QPushButton::clicked, preview, [this, preview, cur_idx, cur_img]() {
+        const auto& rec = records_[*cur_idx];
+        const auto default_name = QStringLiteral("frame_%1.jpg").arg(rec.frame_index, 6, 10, QChar('0'));
+        const auto default_path = QString::fromStdString((output_directory_ / "frames" / default_name.toStdString()).string());
+        std::error_code ec;
+        std::filesystem::create_directories(output_directory_ / "frames", ec);
+        const QString save_path = QFileDialog::getSaveFileName(
+            preview, QStringLiteral("保存当前帧图像"), default_path,
+            QStringLiteral("JPEG 图片 (*.jpg);;PNG 图片 (*.png)"));
+        if (save_path.isEmpty()) return;
+        if (!cur_img->save(save_path)) {
+            QMessageBox::warning(preview, QStringLiteral("保存失败"),
+                                 QStringLiteral("无法写入图片：%1").arg(save_path));
+        }
+    });
+
+    auto* left_sc = new QShortcut(QKeySequence(Qt::Key_Left), preview);
+    auto* right_sc = new QShortcut(QKeySequence(Qt::Key_Right), preview);
+    connect(left_sc, &QShortcut::activated, prev_btn, &QPushButton::click);
+    connect(right_sc, &QShortcut::activated, next_btn, &QPushButton::click);
+
+    show_index(record_index, &first_img, &source_note);
     preview->show();
 }
 

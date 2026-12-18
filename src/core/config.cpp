@@ -134,15 +134,45 @@ UsbPuControlSettings parse_usb_pu(const json& obj) {
     return pu;
 }
 
+std::filesystem::path system_temp_directory() {
+#ifndef _WIN32
+    std::error_code ec;
+    if (std::filesystem::exists("/tmp", ec)) {
+        return std::filesystem::path("/tmp");
+    }
+#endif
+    return std::filesystem::temp_directory_path();
+}
+
+std::filesystem::path normalize_comparable(const std::filesystem::path& p) {
+    std::error_code ec;
+    auto abs_p = std::filesystem::absolute(p, ec);
+    if (ec) {
+        return p.lexically_normal();
+    }
+    auto norm = abs_p.lexically_normal();
+    // Strip trailing separator if not root path (e.g. C:\Temp\ vs C:\Temp)
+    if (norm.has_relative_path() && norm.filename().empty()) {
+        norm = norm.parent_path();
+    }
+    return norm;
+}
+
 std::filesystem::path parse_output_root(const json& raw) {
+    const auto fallback = default_output_directory();
+    const auto sys_tmp = normalize_comparable(system_temp_directory());
+
     if (auto it = raw.find("output_root"); it != raw.end() && it->is_string()) {
         const auto s = it->get<std::string>();
         if (!s.empty()) {
-            return expand_user_path(s);
+            const auto configured = expand_user_path(s);
+            if (normalize_comparable(configured) == sys_tmp) {
+                return fallback;
+            }
+            return configured;
         }
     }
 
-    const auto fallback = default_output_directory();
     auto it = raw.find("output_directory");
     if (it == raw.end() || !it->is_string() || it->get<std::string>().empty()) {
         return fallback;
@@ -150,10 +180,15 @@ std::filesystem::path parse_output_root(const json& raw) {
 
     const auto legacy = expand_user_path(it->get<std::string>());
     std::error_code ec;
-    const auto legacy_abs = std::filesystem::absolute(legacy, ec);
+    const auto legacy_abs = normalize_comparable(legacy);
     const auto cwd = std::filesystem::current_path(ec);
     const auto mod = std::filesystem::path(kModuleNoiseDetect);
-    if (!ec && (legacy_abs == cwd / "output" || legacy_abs == cwd / mod || legacy_abs == fallback / mod)) {
+    const auto fallback_norm = normalize_comparable(fallback);
+    if (!ec && (legacy_abs == normalize_comparable(cwd / "output") ||
+                legacy_abs == normalize_comparable(cwd / mod) ||
+                legacy_abs == sys_tmp ||
+                legacy_abs == normalize_comparable(sys_tmp / mod) ||
+                legacy_abs == normalize_comparable(fallback_norm / mod))) {
         return fallback;
     }
     return legacy;
@@ -217,13 +252,7 @@ std::filesystem::path default_config_path() {
 }
 
 std::filesystem::path default_output_directory() {
-#ifndef _WIN32
-    std::error_code ec;
-    if (std::filesystem::exists("/tmp", ec)) {
-        return std::filesystem::path("/tmp");
-    }
-#endif
-    return std::filesystem::temp_directory_path();
+    return system_temp_directory() / std::filesystem::path(kAppTempDirName);
 }
 
 AppConfig AppConfig::load(const std::filesystem::path& path) {

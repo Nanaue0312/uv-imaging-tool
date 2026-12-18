@@ -136,7 +136,6 @@ int run_benchmark_cli(int argc, char** argv) {
         opts.source_fps = 30.0;
         opts.record_video = record_video;
         opts.video_encoder_mode = video_encoder;
-        opts.frame_image_policy = "spots_only";
         recorder = std::make_unique<uv::media::SessionRecorder>(opts);
         if (record_video) {
             recorder->prepare_video_writer(width, height);

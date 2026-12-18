@@ -12,11 +12,6 @@
 #include <sstream>
 #include <stdexcept>
 
-#ifdef UV_HAS_OPENCV
-#include <opencv2/imgcodecs.hpp>
-#include <opencv2/imgproc.hpp>
-#endif
-
 namespace uv::media {
 
 namespace {
@@ -104,14 +99,8 @@ SessionRecorder::SessionRecorder(SessionOptions options)
       started_steady_(std::chrono::steady_clock::now()),
       started_iso_(format_iso_now()) {
     options_.settings.validate();
-    if (options_.frame_image_policy != "spots_only" &&
-        options_.frame_image_policy != "all") {
-        throw std::invalid_argument("Unsupported frame_image_policy: " + options_.frame_image_policy);
-    }
 
     output_directory_ = create_unique_session_dir(options_.output_root, options_.device_name);
-    frames_directory_ = output_directory_ / "frames";
-    std::filesystem::create_directories(frames_directory_);
 
     csv_path_ = output_directory_ / uv::core::build_csv_filename(options_.source_fps);
     session_path_ = output_directory_ / "session.json";
@@ -147,7 +136,9 @@ bool SessionRecorder::prepare_video_writer(int width, int height, std::string* e
         return true;
     }
     encoder_attempted_ = true;
-    const auto stem = output_directory_ / "recording";
+    const std::string dir_name = output_directory_.filename().string();
+    const std::string stem_name = dir_name.empty() ? std::string("recording") : dir_name;
+    const auto stem = output_directory_ / stem_name;
     const bool ok = encoder_.open(stem, width, height, options_.source_fps,
                                   options_.video_encoder_mode, error_out);
     encode_info_ = encoder_.encode_info();
@@ -155,50 +146,6 @@ bool SessionRecorder::prepare_video_writer(int width, int height, std::string* e
         video_path_ = encoder_.output_path();
     }
     return ok;
-}
-
-bool SessionRecorder::save_frame_jpeg(const std::filesystem::path& path,
-                                      const uint8_t* data,
-                                      int width,
-                                      int height,
-                                      int stride_bytes,
-                                      int channels) const {
-#ifdef UV_HAS_OPENCV
-    if (!data || width <= 0 || height <= 0) {
-        return false;
-    }
-    const size_t step = stride_bytes > 0
-        ? static_cast<size_t>(stride_bytes)
-        : static_cast<size_t>(width) * static_cast<size_t>(channels);
-    cv::Mat bgr;
-    if (channels == 1) {
-        cv::Mat gray(height, width, CV_8UC1, const_cast<uint8_t*>(data), step);
-        bgr = gray;
-    } else if (channels == 3) {
-        cv::Mat rgb(height, width, CV_8UC3, const_cast<uint8_t*>(data), step);
-        cv::cvtColor(rgb, bgr, cv::COLOR_RGB2BGR);
-    } else if (channels == 4) {
-        cv::Mat rgba(height, width, CV_8UC4, const_cast<uint8_t*>(data), step);
-        cv::cvtColor(rgba, bgr, cv::COLOR_RGBA2BGR);
-    } else {
-        return false;
-    }
-    std::vector<uint8_t> encoded;
-    const std::vector<int> params = {cv::IMWRITE_JPEG_QUALITY, std::clamp(options_.jpeg_quality, 1, 100)};
-    if (!cv::imencode(".jpg", bgr, encoded, params)) {
-        return false;
-    }
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        return false;
-    }
-    out.write(reinterpret_cast<const char*>(encoded.data()),
-              static_cast<std::streamsize>(encoded.size()));
-    return out.good();
-#else
-    (void)path; (void)data; (void)width; (void)height; (void)stride_bytes; (void)channels;
-    return false;
-#endif
 }
 
 uv::core::FrameRecord SessionRecorder::append(
@@ -232,24 +179,18 @@ uv::core::FrameRecord SessionRecorder::append(
             prepare_video_writer(width, height, error_out);
         }
         if (encoder_.is_open()) {
-            encoder_.write_frame(frame_data, width, height, stride_bytes, channels, error_out);
+            active_stage_.store("video_write", std::memory_order_relaxed);
+            const auto tv0 = std::chrono::steady_clock::now();
+            encoder_.write_frame(
+                frame_data, width, height, stride_bytes, channels, error_out, rec.elapsed_seconds);
+            const double tv_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tv0).count();
+            video_write_stats_.record(tv_ms);
         }
     }
 
-    const bool should_save_image =
-        frame_data && width > 0 && height > 0 &&
-        (options_.frame_image_policy == "all" || spot_count > 0);
-    if (should_save_image) {
-        std::ostringstream fname;
-        fname << "frame_" << std::setw(6) << std::setfill('0') << rec.frame_index << ".jpg";
-        const auto rel = std::string("frames/") + fname.str();
-        const auto full = frames_directory_ / fname.str();
-        if (save_frame_jpeg(full, frame_data, width, height, stride_bytes, channels)) {
-            rec.image_path = rel;
-            ++jpeg_saved_;
-        }
-    }
-
+    active_stage_.store("csv_write", std::memory_order_relaxed);
+    const auto tc0 = std::chrono::steady_clock::now();
     std::ostringstream elapsed_fmt;
     elapsed_fmt << std::fixed << std::setprecision(4) << rec.elapsed_seconds;
 
@@ -267,16 +208,37 @@ uv::core::FrameRecord SessionRecorder::append(
     if ((frame_counter_ % 30) == 0) {
         csv_stream_.flush();
     }
+    const double tc_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - tc0).count();
+    csv_write_stats_.record(tc_ms);
+    active_stage_.store("idle", std::memory_order_relaxed);
 
     records_.push_back(rec);
 
     const double dt_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t0).count();
-    ++frames_recorded_;
+    frames_recorded_.fetch_add(1, std::memory_order_relaxed);
     total_record_ms_ += dt_ms;
     max_record_ms_ = std::max(max_record_ms_, dt_ms);
+    append_total_stats_.record(dt_ms);
 
     return rec;
+}
+
+void SessionRecorder::set_queue_diagnostics(int max_queue_depth,
+                                            int queue_capacity,
+                                            int64_t dropped_frames,
+                                            const std::optional<RecordingOverflowSnapshot>& overflow) {
+    max_queue_depth_ = std::max(max_queue_depth_, max_queue_depth);
+    queue_capacity_ = std::max(queue_capacity_, queue_capacity);
+    frames_dropped_ = std::max<int64_t>(0, dropped_frames);
+    if (overflow.has_value()) {
+        overflow_snapshot_ = overflow;
+    }
+}
+
+const char* SessionRecorder::active_stage() const {
+    return active_stage_.load(std::memory_order_relaxed);
 }
 
 uv::core::SessionSummary SessionRecorder::stop(
@@ -284,14 +246,18 @@ uv::core::SessionSummary SessionRecorder::stop(
     std::optional<std::pair<int, int>> resolution,
     const std::string& status,
     const std::string& source_kind,
-    std::string* error_out) {
+    std::string* error_out,
+    const std::string& failure_reason) {
     if (stopped_) {
         uv::core::SessionSummary s;
         s.output_directory = output_directory_;
         s.csv_path = csv_path_;
         s.session_path = session_path_;
         s.total_frames = static_cast<int>(records_.size());
+        s.dropped_frames = frames_dropped_;
         s.duration_seconds = elapsed_seconds();
+        s.status = status;
+        s.failure_reason = failure_reason;
         return s;
     }
     stopped_ = true;
@@ -308,16 +274,28 @@ uv::core::SessionSummary SessionRecorder::stop(
     const double duration = elapsed_seconds();
     const auto metrics = uv::core::calculate_metrics(records_, duration, options_.source_fps);
 
+    auto stage_to_json = [](const RecordingStageStat& st) -> nlohmann::json {
+        return {
+            {"samples", st.samples},
+            {"mean_ms", st.mean_ms()},
+            {"max_ms", st.max_ms},
+            {"total_ms", st.total_ms},
+        };
+    };
+
     nlohmann::json j;
     j["started_at"] = started_iso_;
     j["ended_at"] = format_iso_now();
     j["status"] = status;
+    if (!failure_reason.empty()) {
+        j["error"] = failure_reason;
+    }
     j["device"] = device_label;
     j["source_kind"] = source_kind;
     j["source_fps"] = options_.source_fps;
     j["duration_seconds"] = duration;
     j["total_frames"] = static_cast<int>(records_.size());
-    j["frame_image_policy"] = options_.frame_image_policy;
+    j["dropped_frames"] = frames_dropped_;
     j["export_spot_coordinates"] = options_.export_spot_coordinates;
     if (resolution.has_value()) {
         j["resolution"] = nlohmann::json::array({resolution->first, resolution->second});
@@ -352,11 +330,39 @@ uv::core::SessionSummary SessionRecorder::stop(
         {"color_range", encode_info_.color_range},
         {"reason", encode_info_.reason},
     };
+    const int64_t recorded_count = frames_recorded_.load(std::memory_order_relaxed);
+    nlohmann::json perf = {
+        {"frames_recorded", recorded_count},
+        {"frames_dropped", frames_dropped_},
+        {"max_queue_depth", max_queue_depth_},
+        {"queue_capacity", queue_capacity_},
+        {"mean_record_ms", recorded_count > 0 ? total_record_ms_ / static_cast<double>(recorded_count) : 0.0},
+        {"max_record_ms", max_record_ms_},
+        {"stages", {
+            {"video_write", stage_to_json(video_write_stats_)},
+            {"csv_write", stage_to_json(csv_write_stats_)},
+            {"append_total", stage_to_json(append_total_stats_)},
+        }},
+    };
+    if (overflow_snapshot_.has_value()) {
+        perf["overflow"] = {
+            {"queue_depth", overflow_snapshot_->queue_depth},
+            {"queue_capacity", overflow_snapshot_->queue_capacity},
+            {"saved_frames", overflow_snapshot_->saved_frames},
+            {"rejected_frame_seq", overflow_snapshot_->rejected_frame_seq},
+            {"elapsed_seconds", overflow_snapshot_->elapsed_seconds},
+            {"active_stage", overflow_snapshot_->active_stage},
+        };
+    }
+    j["performance"] = perf;
+
     nlohmann::json files;
     files["csv"] = csv_path_.filename().string();
-    files["frames_dir"] = "frames";
     if (video_path_.has_value() && std::filesystem::is_regular_file(*video_path_)) {
         files["video"] = video_path_->filename().string();
+    } else if (options_.source_video_path.has_value() &&
+               std::filesystem::is_regular_file(*options_.source_video_path)) {
+        files["video"] = options_.source_video_path->string();
     } else {
         files["video"] = nullptr;
     }
@@ -372,7 +378,10 @@ uv::core::SessionSummary SessionRecorder::stop(
     summary.csv_path = csv_path_;
     summary.session_path = session_path_;
     summary.total_frames = static_cast<int>(records_.size());
+    summary.dropped_frames = frames_dropped_;
     summary.duration_seconds = duration;
+    summary.status = status;
+    summary.failure_reason = failure_reason;
     return summary;
 }
 
@@ -387,12 +396,19 @@ void SessionRecorder::abort() {
 
 RecordingPerformanceSnapshot SessionRecorder::performance_snapshot() const {
     RecordingPerformanceSnapshot snap;
-    snap.frames_recorded = frames_recorded_;
-    snap.jpeg_saved = jpeg_saved_;
-    snap.mean_record_ms = frames_recorded_ > 0
-        ? total_record_ms_ / static_cast<double>(frames_recorded_)
+    const int64_t recorded_count = frames_recorded_.load(std::memory_order_relaxed);
+    snap.frames_recorded = recorded_count;
+    snap.frames_dropped = frames_dropped_;
+    snap.max_queue_depth = max_queue_depth_;
+    snap.queue_capacity = queue_capacity_;
+    snap.mean_record_ms = recorded_count > 0
+        ? total_record_ms_ / static_cast<double>(recorded_count)
         : 0.0;
     snap.max_record_ms = max_record_ms_;
+    snap.video_write = video_write_stats_;
+    snap.csv_write = csv_write_stats_;
+    snap.append_total = append_total_stats_;
+    snap.overflow = overflow_snapshot_;
     return snap;
 }
 

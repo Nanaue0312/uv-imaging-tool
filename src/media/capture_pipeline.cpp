@@ -19,7 +19,123 @@ namespace {
 
 constexpr size_t kPreviewQueueLimit = 2;
 constexpr size_t kRecordingCaptureQueueLimit = 16;
-constexpr size_t kRecorderQueueLimit = 32;
+constexpr size_t kRecorderQueueLimit = 64;
+
+bool materialize_usb_video_frame(FramePacket& pkt) {
+    if (!pkt.video_frame.isValid()) {
+        return !pkt.pixels.empty();
+    }
+    QVideoFrame vf = std::move(pkt.video_frame);
+    pkt.video_frame = QVideoFrame();
+
+    const int w = vf.width();
+    const int h = vf.height();
+    if (w <= 0 || h <= 0) {
+        return false;
+    }
+    pkt.width = w;
+    pkt.height = h;
+
+    const auto pf = vf.pixelFormat();
+    if (vf.map(QVideoFrame::ReadOnly)) {
+        if (pf == QVideoFrameFormat::Format_Y8) {
+            pkt.format = uv::core::PixelFormat::Gray8;
+            pkt.stride = vf.bytesPerLine(0);
+            pkt.pixels.resize(static_cast<size_t>(pkt.stride) * static_cast<size_t>(h));
+            std::memcpy(pkt.pixels.data(), vf.bits(0), pkt.pixels.size());
+            vf.unmap();
+            return true;
+        }
+        if (pf == QVideoFrameFormat::Format_RGBA8888 || pf == QVideoFrameFormat::Format_RGBX8888) {
+            pkt.format = uv::core::PixelFormat::Rgba8;
+            pkt.stride = vf.bytesPerLine(0);
+            pkt.pixels.resize(static_cast<size_t>(pkt.stride) * static_cast<size_t>(h));
+            std::memcpy(pkt.pixels.data(), vf.bits(0), pkt.pixels.size());
+            vf.unmap();
+            return true;
+        }
+        if (pf == QVideoFrameFormat::Format_BGRA8888 || pf == QVideoFrameFormat::Format_BGRX8888) {
+            pkt.format = uv::core::PixelFormat::Bgra8;
+            pkt.stride = vf.bytesPerLine(0);
+            pkt.pixels.resize(static_cast<size_t>(pkt.stride) * static_cast<size_t>(h));
+            std::memcpy(pkt.pixels.data(), vf.bits(0), pkt.pixels.size());
+            vf.unmap();
+            return true;
+        }
+#ifdef UV_HAS_OPENCV
+        if (pf == QVideoFrameFormat::Format_NV12 && vf.planeCount() >= 2) {
+            const int y_stride = vf.bytesPerLine(0);
+            const int uv_stride = vf.bytesPerLine(1);
+            const uint8_t* y_ptr = vf.bits(0);
+            const uint8_t* uv_ptr = vf.bits(1);
+            if (y_ptr && uv_ptr && y_stride >= w && uv_stride >= w) {
+                pkt.format = uv::core::PixelFormat::Rgba8;
+                pkt.stride = w * 4;
+                pkt.pixels.resize(static_cast<size_t>(pkt.stride) * static_cast<size_t>(h));
+                cv::Mat y_mat(h, w, CV_8UC1, const_cast<uint8_t*>(y_ptr), static_cast<size_t>(y_stride));
+                cv::Mat uv_mat(h / 2, w / 2, CV_8UC2, const_cast<uint8_t*>(uv_ptr), static_cast<size_t>(uv_stride));
+                cv::Mat rgba_mat(h, w, CV_8UC4, pkt.pixels.data(), static_cast<size_t>(pkt.stride));
+                cv::cvtColorTwoPlane(y_mat, uv_mat, rgba_mat, cv::COLOR_YUV2RGBA_NV12);
+                vf.unmap();
+                return true;
+            }
+        }
+        if (pf == QVideoFrameFormat::Format_NV21 && vf.planeCount() >= 2) {
+            const int y_stride = vf.bytesPerLine(0);
+            const int uv_stride = vf.bytesPerLine(1);
+            const uint8_t* y_ptr = vf.bits(0);
+            const uint8_t* uv_ptr = vf.bits(1);
+            if (y_ptr && uv_ptr && y_stride >= w && uv_stride >= w) {
+                pkt.format = uv::core::PixelFormat::Rgba8;
+                pkt.stride = w * 4;
+                pkt.pixels.resize(static_cast<size_t>(pkt.stride) * static_cast<size_t>(h));
+                cv::Mat y_mat(h, w, CV_8UC1, const_cast<uint8_t*>(y_ptr), static_cast<size_t>(y_stride));
+                cv::Mat uv_mat(h / 2, w / 2, CV_8UC2, const_cast<uint8_t*>(uv_ptr), static_cast<size_t>(uv_stride));
+                cv::Mat rgba_mat(h, w, CV_8UC4, pkt.pixels.data(), static_cast<size_t>(pkt.stride));
+                cv::cvtColorTwoPlane(y_mat, uv_mat, rgba_mat, cv::COLOR_YUV2RGBA_NV21);
+                vf.unmap();
+                return true;
+            }
+        }
+        if (pf == QVideoFrameFormat::Format_YUYV && vf.bits(0) && vf.bytesPerLine(0) >= w * 2) {
+            pkt.format = uv::core::PixelFormat::Rgba8;
+            pkt.stride = w * 4;
+            pkt.pixels.resize(static_cast<size_t>(pkt.stride) * static_cast<size_t>(h));
+            cv::Mat yuyv_mat(h, w, CV_8UC2, const_cast<uint8_t*>(vf.bits(0)),
+                             static_cast<size_t>(vf.bytesPerLine(0)));
+            cv::Mat rgba_mat(h, w, CV_8UC4, pkt.pixels.data(), static_cast<size_t>(pkt.stride));
+            cv::cvtColor(yuyv_mat, rgba_mat, cv::COLOR_YUV2RGBA_YUY2);
+            vf.unmap();
+            return true;
+        }
+        if (pf == QVideoFrameFormat::Format_UYVY && vf.bits(0) && vf.bytesPerLine(0) >= w * 2) {
+            pkt.format = uv::core::PixelFormat::Rgba8;
+            pkt.stride = w * 4;
+            pkt.pixels.resize(static_cast<size_t>(pkt.stride) * static_cast<size_t>(h));
+            cv::Mat uyvy_mat(h, w, CV_8UC2, const_cast<uint8_t*>(vf.bits(0)),
+                             static_cast<size_t>(vf.bytesPerLine(0)));
+            cv::Mat rgba_mat(h, w, CV_8UC4, pkt.pixels.data(), static_cast<size_t>(pkt.stride));
+            cv::cvtColor(uyvy_mat, rgba_mat, cv::COLOR_YUV2RGBA_UYVY);
+            vf.unmap();
+            return true;
+        }
+#endif
+        vf.unmap();
+    }
+
+    QImage img = vf.toImage();
+    if (img.isNull()) {
+        return false;
+    }
+    if (img.format() != QImage::Format_RGBA8888) {
+        img = img.convertToFormat(QImage::Format_RGBA8888);
+    }
+    pkt.format = uv::core::PixelFormat::Rgba8;
+    pkt.stride = static_cast<int>(img.bytesPerLine());
+    pkt.pixels.resize(static_cast<size_t>(pkt.stride) * static_cast<size_t>(h));
+    std::memcpy(pkt.pixels.data(), img.constBits(), pkt.pixels.size());
+    return true;
+}
 
 void convert_to_rgba_or_r8(const FramePacket& pkt, PreviewFrame& out) {
     out.width = pkt.width;
@@ -27,10 +143,14 @@ void convert_to_rgba_or_r8(const FramePacket& pkt, PreviewFrame& out) {
     if (pkt.format == uv::core::PixelFormat::Gray8) {
         out.channels = 1;
         out.pixels.resize(static_cast<size_t>(pkt.width) * static_cast<size_t>(pkt.height));
-        for (int y = 0; y < pkt.height; ++y) {
-            std::memcpy(out.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.width),
-                        pkt.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.stride),
-                        static_cast<size_t>(pkt.width));
+        if (pkt.stride == pkt.width) {
+            std::memcpy(out.pixels.data(), pkt.pixels.data(), out.pixels.size());
+        } else {
+            for (int y = 0; y < pkt.height; ++y) {
+                std::memcpy(out.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.width),
+                            pkt.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.stride),
+                            static_cast<size_t>(pkt.width));
+            }
         }
         return;
     }
@@ -38,12 +158,23 @@ void convert_to_rgba_or_r8(const FramePacket& pkt, PreviewFrame& out) {
     out.channels = 4;
     out.pixels.resize(static_cast<size_t>(pkt.width) * static_cast<size_t>(pkt.height) * 4ULL);
     if (pkt.format == uv::core::PixelFormat::Rgba8) {
-        for (int y = 0; y < pkt.height; ++y) {
-            std::memcpy(out.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.width) * 4ULL,
-                        pkt.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.stride),
-                        static_cast<size_t>(pkt.width) * 4ULL);
+        const size_t tight_row = static_cast<size_t>(pkt.width) * 4ULL;
+        if (static_cast<size_t>(pkt.stride) == tight_row) {
+            std::memcpy(out.pixels.data(), pkt.pixels.data(), out.pixels.size());
+        } else {
+            for (int y = 0; y < pkt.height; ++y) {
+                std::memcpy(out.pixels.data() + static_cast<size_t>(y) * tight_row,
+                            pkt.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.stride),
+                            tight_row);
+            }
         }
     } else if (pkt.format == uv::core::PixelFormat::Bgra8) {
+#ifdef UV_HAS_OPENCV
+        cv::Mat src(pkt.height, pkt.width, CV_8UC4,
+                    const_cast<uint8_t*>(pkt.pixels.data()), static_cast<size_t>(pkt.stride));
+        cv::Mat dst(pkt.height, pkt.width, CV_8UC4, out.pixels.data());
+        cv::cvtColor(src, dst, cv::COLOR_BGRA2RGBA);
+#else
         for (int y = 0; y < pkt.height; ++y) {
             const uint8_t* src = pkt.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.stride);
             uint8_t* dst = out.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.width) * 4ULL;
@@ -54,7 +185,14 @@ void convert_to_rgba_or_r8(const FramePacket& pkt, PreviewFrame& out) {
                 dst[x * 4 + 3] = 255;
             }
         }
+#endif
     } else if (pkt.format == uv::core::PixelFormat::Rgb8) {
+#ifdef UV_HAS_OPENCV
+        cv::Mat src(pkt.height, pkt.width, CV_8UC3,
+                    const_cast<uint8_t*>(pkt.pixels.data()), static_cast<size_t>(pkt.stride));
+        cv::Mat dst(pkt.height, pkt.width, CV_8UC4, out.pixels.data());
+        cv::cvtColor(src, dst, cv::COLOR_RGB2RGBA);
+#else
         for (int y = 0; y < pkt.height; ++y) {
             const uint8_t* src = pkt.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.stride);
             uint8_t* dst = out.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.width) * 4ULL;
@@ -65,7 +203,14 @@ void convert_to_rgba_or_r8(const FramePacket& pkt, PreviewFrame& out) {
                 dst[x * 4 + 3] = 255;
             }
         }
+#endif
     } else {  // Bgr8
+#ifdef UV_HAS_OPENCV
+        cv::Mat src(pkt.height, pkt.width, CV_8UC3,
+                    const_cast<uint8_t*>(pkt.pixels.data()), static_cast<size_t>(pkt.stride));
+        cv::Mat dst(pkt.height, pkt.width, CV_8UC4, out.pixels.data());
+        cv::cvtColor(src, dst, cv::COLOR_BGR2RGBA);
+#else
         for (int y = 0; y < pkt.height; ++y) {
             const uint8_t* src = pkt.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.stride);
             uint8_t* dst = out.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.width) * 4ULL;
@@ -76,6 +221,7 @@ void convert_to_rgba_or_r8(const FramePacket& pkt, PreviewFrame& out) {
                 dst[x * 4 + 3] = 255;
             }
         }
+#endif
     }
 }
 
@@ -86,12 +232,23 @@ void build_rgb24_for_recording(const FramePacket& pkt,
     rgb_out.resize(n_pixels * 3ULL);
 
     if (pkt.format == uv::core::PixelFormat::Rgb8) {
-        for (int y = 0; y < pkt.height; ++y) {
-            std::memcpy(rgb_out.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.width) * 3ULL,
-                        pkt.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.stride),
-                        static_cast<size_t>(pkt.width) * 3ULL);
+        const size_t tight_row = static_cast<size_t>(pkt.width) * 3ULL;
+        if (static_cast<size_t>(pkt.stride) == tight_row) {
+            std::memcpy(rgb_out.data(), pkt.pixels.data(), rgb_out.size());
+        } else {
+            for (int y = 0; y < pkt.height; ++y) {
+                std::memcpy(rgb_out.data() + static_cast<size_t>(y) * tight_row,
+                            pkt.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.stride),
+                            tight_row);
+            }
         }
     } else if (pkt.format == uv::core::PixelFormat::Gray8) {
+#ifdef UV_HAS_OPENCV
+        cv::Mat src(pkt.height, pkt.width, CV_8UC1,
+                    const_cast<uint8_t*>(pkt.pixels.data()), static_cast<size_t>(pkt.stride));
+        cv::Mat dst(pkt.height, pkt.width, CV_8UC3, rgb_out.data());
+        cv::cvtColor(src, dst, cv::COLOR_GRAY2RGB);
+#else
         for (int y = 0; y < pkt.height; ++y) {
             const uint8_t* src = pkt.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.stride);
             uint8_t* dst = rgb_out.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.width) * 3ULL;
@@ -102,7 +259,14 @@ void build_rgb24_for_recording(const FramePacket& pkt,
                 dst[x * 3 + 2] = v;
             }
         }
+#endif
     } else if (pkt.format == uv::core::PixelFormat::Rgba8) {
+#ifdef UV_HAS_OPENCV
+        cv::Mat src(pkt.height, pkt.width, CV_8UC4,
+                    const_cast<uint8_t*>(pkt.pixels.data()), static_cast<size_t>(pkt.stride));
+        cv::Mat dst(pkt.height, pkt.width, CV_8UC3, rgb_out.data());
+        cv::cvtColor(src, dst, cv::COLOR_RGBA2RGB);
+#else
         for (int y = 0; y < pkt.height; ++y) {
             const uint8_t* src = pkt.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.stride);
             uint8_t* dst = rgb_out.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.width) * 3ULL;
@@ -112,7 +276,14 @@ void build_rgb24_for_recording(const FramePacket& pkt,
                 dst[x * 3 + 2] = src[x * 4 + 2];
             }
         }
+#endif
     } else if (pkt.format == uv::core::PixelFormat::Bgra8) {
+#ifdef UV_HAS_OPENCV
+        cv::Mat src(pkt.height, pkt.width, CV_8UC4,
+                    const_cast<uint8_t*>(pkt.pixels.data()), static_cast<size_t>(pkt.stride));
+        cv::Mat dst(pkt.height, pkt.width, CV_8UC3, rgb_out.data());
+        cv::cvtColor(src, dst, cv::COLOR_BGRA2RGB);
+#else
         for (int y = 0; y < pkt.height; ++y) {
             const uint8_t* src = pkt.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.stride);
             uint8_t* dst = rgb_out.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.width) * 3ULL;
@@ -122,7 +293,14 @@ void build_rgb24_for_recording(const FramePacket& pkt,
                 dst[x * 3 + 2] = src[x * 4 + 0];
             }
         }
+#endif
     } else {  // Bgr8
+#ifdef UV_HAS_OPENCV
+        cv::Mat src(pkt.height, pkt.width, CV_8UC3,
+                    const_cast<uint8_t*>(pkt.pixels.data()), static_cast<size_t>(pkt.stride));
+        cv::Mat dst(pkt.height, pkt.width, CV_8UC3, rgb_out.data());
+        cv::cvtColor(src, dst, cv::COLOR_BGR2RGB);
+#else
         for (int y = 0; y < pkt.height; ++y) {
             const uint8_t* src = pkt.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.stride);
             uint8_t* dst = rgb_out.data() + static_cast<size_t>(y) * static_cast<size_t>(pkt.width) * 3ULL;
@@ -132,6 +310,7 @@ void build_rgb24_for_recording(const FramePacket& pkt,
                 dst[x * 3 + 2] = src[x * 3 + 0];
             }
         }
+#endif
     }
 
 #ifdef UV_HAS_OPENCV
@@ -334,7 +513,14 @@ bool CapturePipeline::start_recording(const SessionOptions& options, QString* er
     {
         std::lock_guard<std::mutex> lock(rec_mtx_);
         rec_queue_.clear();
+        recording_overflow_snapshot_.reset();
+        recording_failure_reason_.clear();
     }
+    recording_dropped_.store(0);
+    recording_max_queue_depth_.store(0);
+    recording_overflowed_.store(false);
+    recording_record_video_.store(options.record_video);
+    recording_started_at_ = std::chrono::steady_clock::now();
     recording_stopping_.store(false);
     recording_active_.store(true);
     recorder_thread_ = std::thread(&CapturePipeline::recorder_loop, this);
@@ -367,84 +553,37 @@ void CapturePipeline::on_usb_video_frame(const QVideoFrame& frame) {
     if (!frame.isValid() || !analysis_running_.load()) {
         return;
     }
-    QVideoFrame copy = frame;
-    if (!copy.map(QVideoFrame::ReadOnly)) {
+    const int w = frame.width();
+    const int h = frame.height();
+    if (w <= 0 || h <= 0) {
         return;
     }
-
-    const int w = copy.width();
-    const int h = copy.height();
     cur_width_.store(w);
     cur_height_.store(h);
 
     FramePacket pkt;
+    pkt.video_frame = frame;
     pkt.width = w;
     pkt.height = h;
     pkt.source_fps = cur_fps_.load();
     pkt.frame_seq = ++capture_seq_;
-
-    const auto pf = copy.pixelFormat();
-    if (pf == QVideoFrameFormat::Format_Y8) {
-        pkt.format = uv::core::PixelFormat::Gray8;
-        pkt.stride = copy.bytesPerLine(0);
-        pkt.pixels.resize(static_cast<size_t>(pkt.stride) * static_cast<size_t>(h));
-        std::memcpy(pkt.pixels.data(), copy.bits(0), pkt.pixels.size());
-        copy.unmap();
-    } else if (pf == QVideoFrameFormat::Format_NV12 || pf == QVideoFrameFormat::Format_YUV420P) {
-        // Fast path for monochrome UV cameras delivered as NV12/I420:
-        // Y plane is already full-resolution 8-bit grayscale!
-        // For color scenes, convert via toImage() only when needed.
-        // Here we extract full RGBA via toImage() to preserve color USB cameras faithfully.
-        copy.unmap();
-        QImage img = frame.toImage();
-        if (img.isNull()) return;
-        if (img.format() != QImage::Format_RGBA8888) {
-            img = img.convertToFormat(QImage::Format_RGBA8888);
-        }
-        pkt.format = uv::core::PixelFormat::Rgba8;
-        pkt.stride = static_cast<int>(img.bytesPerLine());
-        pkt.pixels.resize(static_cast<size_t>(pkt.stride) * static_cast<size_t>(h));
-        std::memcpy(pkt.pixels.data(), img.constBits(), pkt.pixels.size());
-    } else {
-        copy.unmap();
-        QImage img = frame.toImage();
-        if (img.isNull()) return;
-        if (img.format() != QImage::Format_RGBA8888) {
-            img = img.convertToFormat(QImage::Format_RGBA8888);
-        }
-        pkt.format = uv::core::PixelFormat::Rgba8;
-        pkt.stride = static_cast<int>(img.bytesPerLine());
-        pkt.pixels.resize(static_cast<size_t>(pkt.stride) * static_cast<size_t>(h));
-        std::memcpy(pkt.pixels.data(), img.constBits(), pkt.pixels.size());
-    }
+    pkt.captured_at = std::chrono::steady_clock::now();
 
     enqueue_capture_frame(std::move(pkt));
 }
 
 void CapturePipeline::enqueue_capture_frame(FramePacket&& packet) {
-    {
-        std::shared_ptr<uv::calibration::FrameCapture> tap;
-        {
-            std::lock_guard<std::mutex> lock(tap_mtx_);
-            tap = raw_frame_tap_;
-        }
-        if (tap && tap->is_running()) {
-            const int channels = (packet.format == uv::core::PixelFormat::Gray8)
-                ? 1
-                : (packet.format == uv::core::PixelFormat::Rgba8 ? 4 : 3);
-            tap->submit_frame(packet.pixels.data(),
-                              packet.width,
-                              packet.height,
-                              channels,
-                              packet.stride,
-                              packet.frame_seq);
-        }
+    if (packet.captured_at == std::chrono::steady_clock::time_point{}) {
+        packet.captured_at = std::chrono::steady_clock::now();
     }
 
     const size_t limit = recording_active_.load() ? kRecordingCaptureQueueLimit : kPreviewQueueLimit;
     {
         std::lock_guard<std::mutex> lock(capture_mtx_);
         while (capture_queue_.size() >= limit) {
+            if (recording_active_.load() && !recording_stopping_.load()) {
+                recording_dropped_.fetch_add(1, std::memory_order_relaxed);
+            }
             capture_queue_.pop_front();
         }
         capture_queue_.push_back(std::move(packet));
@@ -572,6 +711,30 @@ void CapturePipeline::analysis_loop() {
             capture_queue_.pop_front();
         }
 
+        if (!materialize_usb_video_frame(pkt)) {
+            continue;
+        }
+
+        {
+            std::shared_ptr<uv::calibration::FrameCapture> tap;
+            {
+                std::lock_guard<std::mutex> lock(tap_mtx_);
+                tap = raw_frame_tap_;
+            }
+            if (tap && tap->is_running()) {
+                const int channels = (pkt.format == uv::core::PixelFormat::Gray8)
+                    ? 1
+                    : (pkt.format == uv::core::PixelFormat::Rgba8 ? 4 : 3);
+                tap->submit_frame(pkt.pixels.data(),
+                                  pkt.width,
+                                  pkt.height,
+                                  channels,
+                                  pkt.stride,
+                                  pkt.frame_seq,
+                                  pkt.captured_at);
+            }
+        }
+
         uv::core::DetectionSettings settings;
         {
             std::lock_guard<std::mutex> lock(settings_mtx_);
@@ -601,11 +764,13 @@ void CapturePipeline::analysis_loop() {
 
         // Submit to recording queue if active
         if (recording_active_.load() && !recording_stopping_.load()) {
+            const double frame_elapsed = std::max(
+                0.0,
+                std::chrono::duration<double>(pkt.captured_at - recording_started_at_).count());
+
             RecordTask task;
             task.width = pkt.width;
             task.height = pkt.height;
-            task.stride = pkt.width * 3;
-            task.channels = 3;
             task.spot_count = det.spot_count;
             task.boxes = det.bounding_boxes;
             task.spot_coords = det.spot_coordinates();
@@ -614,15 +779,55 @@ void CapturePipeline::analysis_loop() {
                 task.frame_seq = det.device_marker->frame_seq;
             }
             task.marker_checked = det.device_marker_checked;
-            build_rgb24_for_recording(pkt, det.bounding_boxes, task.rgb_pixels);
+            task.elapsed_seconds = frame_elapsed;
+            if (recording_record_video_.load(std::memory_order_relaxed)) {
+                task.stride = pkt.width * 3;
+                task.channels = 3;
+                build_rgb24_for_recording(pkt, det.bounding_boxes, task.rgb_pixels);
+            } else {
+                task.stride = 0;
+                task.channels = 0;
+            }
 
+            bool overflow_triggered = false;
+            QString overflow_message;
             {
                 std::lock_guard<std::mutex> lock(rec_mtx_);
-                if (rec_queue_.size() < kRecorderQueueLimit) {
-                    rec_queue_.push_back(std::move(task));
+                if (!recording_stopping_.load()) {
+                    if (rec_queue_.size() < kRecorderQueueLimit) {
+                        rec_queue_.push_back(std::move(task));
+                        const int depth = static_cast<int>(rec_queue_.size());
+                        int prev_max = recording_max_queue_depth_.load(std::memory_order_relaxed);
+                        while (depth > prev_max &&
+                               !recording_max_queue_depth_.compare_exchange_weak(
+                                   prev_max, depth, std::memory_order_relaxed)) {
+                        }
+                    } else {
+                        recording_dropped_.fetch_add(1, std::memory_order_relaxed);
+                        if (!recording_overflowed_.exchange(true)) {
+                            RecordingOverflowSnapshot snap;
+                            snap.queue_depth = static_cast<int>(rec_queue_.size());
+                            snap.queue_capacity = static_cast<int>(kRecorderQueueLimit);
+                            snap.saved_frames = recorder_ ? recorder_->frames_recorded_count() : 0;
+                            snap.rejected_frame_seq = pkt.frame_seq;
+                            snap.elapsed_seconds = frame_elapsed;
+                            snap.active_stage = recorder_ ? recorder_->active_stage() : "unknown";
+                            recording_overflow_snapshot_ = snap;
+                            recording_failure_reason_ =
+                                "录像写入队列已满（" + std::to_string(kRecorderQueueLimit) +
+                                " 帧，卡顿阶段：" + snap.active_stage +
+                                "），已停止新帧入队并排空保存队列中已接收的帧。";
+                            overflow_message = QString::fromStdString(recording_failure_reason_);
+                            recording_stopping_.store(true);
+                            overflow_triggered = true;
+                        }
+                    }
                 }
             }
             rec_cv_.notify_one();
+            if (overflow_triggered) {
+                emit error_occurred(overflow_message);
+            }
         }
 
         // Throttle preview emits to <= 60 Hz so the Qt event queue never backs up on N100
@@ -664,7 +869,7 @@ void CapturePipeline::recorder_loop() {
         if (recorder_) {
             recorder_->append(
                 task.spot_count,
-                task.rgb_pixels.data(),
+                task.rgb_pixels.empty() ? nullptr : task.rgb_pixels.data(),
                 task.width,
                 task.height,
                 task.stride,
@@ -673,7 +878,7 @@ void CapturePipeline::recorder_loop() {
                 task.stream_id,
                 task.frame_seq,
                 task.marker_checked,
-                std::nullopt,
+                task.elapsed_seconds,
                 &last_err);
             if (!encoder_notified && !recorder_->encode_info().codec.empty()) {
                 encoder_notified = true;
@@ -689,7 +894,21 @@ void CapturePipeline::recorder_loop() {
         if (last_w > 0 && last_h > 0) {
             res = std::make_pair(last_w, last_h);
         }
-        summary = recorder_->stop(recording_device_label_, res, "completed", recording_source_kind_, &last_err);
+        std::optional<RecordingOverflowSnapshot> overflow_snap;
+        std::string failure_reason;
+        {
+            std::lock_guard<std::mutex> lock(rec_mtx_);
+            overflow_snap = recording_overflow_snapshot_;
+            failure_reason = recording_failure_reason_;
+        }
+        const int64_t dropped = recording_dropped_.load(std::memory_order_relaxed);
+        const int max_depth = recording_max_queue_depth_.load(std::memory_order_relaxed);
+        recorder_->set_queue_diagnostics(
+            max_depth, static_cast<int>(kRecorderQueueLimit), dropped, overflow_snap);
+
+        const std::string status = recording_overflowed_.load() ? "failed" : "completed";
+        summary = recorder_->stop(
+            recording_device_label_, res, status, recording_source_kind_, &last_err, failure_reason);
         records = recorder_->records();
         recorder_.reset();
     }

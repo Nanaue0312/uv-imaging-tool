@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace uv::media {
@@ -34,6 +35,9 @@ public:
      * Open encoder and output container.
      * `output_stem` should be the directory / "recording" without extension;
      * the actual output path (.mp4) is returned via `output_path()`.
+     * Supported `preferred_mode` values:
+     *   "auto", "nvenc", "qsv", "amf", "mf", "videotoolbox", "software",
+     *   "lossless" (bit-exact RGB24 lossless encoding via libx264rgb -preset ultrafast -qp 0).
      */
     bool open(const std::filesystem::path& output_stem,
               int width,
@@ -43,14 +47,17 @@ public:
               std::string* error_out = nullptr);
 
     /**
-     * Write one RGB24 (channels==3) or GRAY8 (channels==1) frame.
+     * Write one RGB24 (channels==3), RGBA (channels==4), or GRAY8 (channels==1) frame.
+     * When `pts_seconds` is provided, real elapsed timestamps are encoded on a high-precision
+     * timebase so variable-FPS cameras never distort output duration or playback speed.
      */
     bool write_frame(const uint8_t* data,
                      int width,
                      int height,
                      int stride_bytes,
                      int channels,
-                     std::string* error_out = nullptr);
+                     std::string* error_out = nullptr,
+                     std::optional<double> pts_seconds = std::nullopt);
 
     /**
      * Flush encoder, finalize container, and run faststart remux if small enough.

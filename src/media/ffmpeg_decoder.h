@@ -74,11 +74,13 @@ public:
     const DecodeInfo& decode_info() const;
 
     /**
-     * Extract a single RGB24 frame by 1-based frame index from a recorded MP4/AVI file.
+     * Extract a single RGB24 frame by 1-based frame index (and optional elapsed timestamp
+     * for variable-FPS recordings) from a recorded MP4/AVI file.
      */
     static std::optional<DecodedFrame> extract_frame_rgb(
         const std::filesystem::path& video_path,
-        int frame_index_1based);
+        int frame_index_1based,
+        std::optional<double> target_elapsed_seconds = std::nullopt);
 
     /**
      * Sanitize an RTSP URL into a credential-free `RTSP (host:port)` label.

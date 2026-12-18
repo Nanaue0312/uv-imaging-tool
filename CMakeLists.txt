@@ -97,6 +97,8 @@ add_library(uv_core STATIC
     src/calibration/adb_deploy.cpp
     src/dac/dac_session.h
     src/dac/dac_session.cpp
+    src/dac/dac_auto_calibrator.h
+    src/dac/dac_auto_calibrator.cpp
     src/platform/device_control.h
     src/media/recording_types.h
     src/media/result_loader.cpp
@@ -166,6 +168,8 @@ set(UV_APP_SOURCES
     src/ui/calibration_deploy.cpp
     src/ui/dataset_panel.h
     src/ui/dataset_panel.cpp
+    src/ui/usb_pu_control_widget.h
+    src/ui/usb_pu_control_widget.cpp
     src/ui/dac_panel.h
     src/ui/dac_panel.cpp
     src/ui/results_dialog.h

@@ -4,6 +4,7 @@
 #include "media/recording_types.h"
 #include "media/video_encoder.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -22,18 +23,19 @@ struct SessionOptions {
     double source_fps = 30.0;
     bool record_video = true;
     bool export_spot_coordinates = false;
-    std::string frame_image_policy = "spots_only";  // "spots_only" | "all"
     std::string video_encoder_mode = "auto";
-    int jpeg_quality = 90;
+    // Optional path to an existing source video (e.g. offline video analysis)
+    // so session.json links to it for frame-by-frame inspection / frame unpacking.
+    std::optional<std::filesystem::path> source_video_path;
 };
 
 /**
  * Noise-monitoring recording session writer.
  *
- * Produces byte-and-schema compatible artifacts with Python RecordingSession:
+ * Produces session artifacts without writing per-frame JPEGs during recording
+ * (frame images are unpacked on demand from the session video / source video):
  * - <output_dir>/spot_counts_fps_<N>.csv (UTF-8 BOM)
- * - <output_dir>/frames/frame_<06d>.jpg (under spots_only or all policy)
- * - <output_dir>/recording.mp4 (when record_video == true)
+ * - <output_dir>/<session_name>.mp4 (when record_video == true)
  * - <output_dir>/session.json (written on stop(), never containing RTSP URLs/credentials)
  */
 class SessionRecorder {
@@ -68,6 +70,21 @@ public:
         std::string* error_out = nullptr);
 
     /**
+     * Record queue / drop diagnostics reported by the caller (e.g. CapturePipeline).
+     */
+    void set_queue_diagnostics(int max_queue_depth,
+                               int queue_capacity,
+                               int64_t dropped_frames,
+                               const std::optional<RecordingOverflowSnapshot>& overflow = std::nullopt);
+
+    /**
+     * Thread-safe name of the currently executing write stage ("video_write",
+     * "csv_write", or "idle") for overflow diagnostics.
+     */
+    const char* active_stage() const;
+    int64_t frames_recorded_count() const { return frames_recorded_.load(std::memory_order_relaxed); }
+
+    /**
      * Finalize CSV, video encoder, and write session.json.
      */
     uv::core::SessionSummary stop(
@@ -75,7 +92,8 @@ public:
         std::optional<std::pair<int, int>> resolution = std::nullopt,
         const std::string& status = "completed",
         const std::string& source_kind = "usb",
-        std::string* error_out = nullptr);
+        std::string* error_out = nullptr,
+        const std::string& failure_reason = {});
 
     void abort();
 
@@ -88,16 +106,8 @@ public:
     double elapsed_seconds() const;
 
 private:
-    bool save_frame_jpeg(const std::filesystem::path& path,
-                         const uint8_t* data,
-                         int width,
-                         int height,
-                         int stride_bytes,
-                         int channels) const;
-
     SessionOptions options_;
     std::filesystem::path output_directory_;
-    std::filesystem::path frames_directory_;
     std::filesystem::path csv_path_;
     std::filesystem::path session_path_;
     std::ofstream csv_stream_;
@@ -113,10 +123,17 @@ private:
     EncodeInfo encode_info_;
     std::optional<std::filesystem::path> video_path_;
 
-    int64_t frames_recorded_ = 0;
-    int64_t jpeg_saved_ = 0;
+    std::atomic<int64_t> frames_recorded_{0};
+    int64_t frames_dropped_ = 0;
+    int max_queue_depth_ = 0;
+    int queue_capacity_ = 0;
     double total_record_ms_ = 0.0;
     double max_record_ms_ = 0.0;
+    RecordingStageStat video_write_stats_;
+    RecordingStageStat csv_write_stats_;
+    RecordingStageStat append_total_stats_;
+    std::optional<RecordingOverflowSnapshot> overflow_snapshot_;
+    std::atomic<const char*> active_stage_{"idle"};
 };
 
 }  // namespace uv::media

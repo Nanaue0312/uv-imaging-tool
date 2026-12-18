@@ -1,7 +1,9 @@
 #pragma once
 
+#include "core/dac_calibration.h"
 #include "core/region_table.h"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -13,6 +15,7 @@
 namespace uv::calibration {
 
 inline constexpr const char* kBoardRegionTarget = "/userdata/uvc-calibration/regions_1920x1080.bin";
+inline constexpr const char* kBoardDacCurveTarget = "/userdata/dac_curve.bin";
 
 class DeployError : public std::runtime_error {
 public:
@@ -71,6 +74,9 @@ public:
     DeployReceipt deploy_npz(const uv::core::FlatfieldAssetData& asset,
                              const AdbDevice& device,
                              const std::string& board_y_domain = "decoded-full") const;
+
+    DeployReceipt deploy_dac_lut(const std::array<uint16_t, uv::core::kDacLutSize>& lut,
+                                 const AdbDevice& device) const;
 
     void check_reload(const AdbDevice& device, const DeployReceipt& receipt) const;
     void reload_camera(const AdbDevice& device, const DeployReceipt& receipt) const;

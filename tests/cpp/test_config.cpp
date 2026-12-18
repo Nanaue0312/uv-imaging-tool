@@ -88,6 +88,26 @@ TEST_CASE("AppConfig loads legacy output_directory and string bool safely", "[co
     std::filesystem::remove_all(tmp_dir);
 }
 
+TEST_CASE("default_output_directory uses dedicated app subfolder under system temp and migrates raw temp", "[config]") {
+    const auto def_dir = default_output_directory();
+    REQUIRE(def_dir.filename() == kAppTempDirName);
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "uv_cpp_test_temp_migrate";
+    std::filesystem::create_directories(tmp_dir);
+    const auto cfg_path = tmp_dir / "raw_temp.json";
+
+    const auto raw_temp = def_dir.parent_path();
+    {
+        std::ofstream out(cfg_path);
+        out << "{\"output_root\": \"" << raw_temp.generic_string() << "\"}";
+    }
+
+    const AppConfig loaded = AppConfig::load(cfg_path);
+    REQUIRE(loaded.output_directory == def_dir);
+
+    std::filesystem::remove_all(tmp_dir);
+}
+
 TEST_CASE("BoundingBox computes exact pixel center matching Python DetectionResult", "[models]") {
     const BoundingBox box{20, 10, 5, 5};
     const auto [cx, cy] = box.center();

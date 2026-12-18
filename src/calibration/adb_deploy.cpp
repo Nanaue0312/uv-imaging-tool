@@ -310,6 +310,23 @@ DeployReceipt AdbClient::deploy_npz(const uv::core::FlatfieldAssetData& asset,
     return publish_bytes(payload, kBoardRegionTarget, device, id_opt);
 }
 
+DeployReceipt AdbClient::deploy_dac_lut(const std::array<uint16_t, uv::core::kDacLutSize>& lut,
+                                        const AdbDevice& device) const {
+    for (size_t i = 0; i < uv::core::kDacLutSize; ++i) {
+        if (lut[i] > 4095) {
+            throw DeployError("DAC LUT 存在超出 0..4095 范围的值，拒绝部署。");
+        }
+        if (i > 0 && lut[i] < lut[i - 1]) {
+            throw DeployError("DAC LUT 存在非单调下降项，拒绝部署。");
+        }
+    }
+    const auto payload = uv::core::serialize_dac_lut_bin(lut);
+    if (payload.size() != uv::core::kDacLutSize * 2) {
+        throw DeployError("DAC LUT 二进制长度异常（预期 8192 字节）。");
+    }
+    return publish_bytes(payload, kBoardDacCurveTarget, device, std::nullopt);
+}
+
 void AdbClient::check_reload(const AdbDevice& device, const DeployReceipt& receipt) const {
     camera_service_op(device, receipt, /*restart=*/false);
 }
@@ -324,9 +341,10 @@ void AdbClient::camera_service_op(const AdbDevice& device,
     static const std::regex kTransportRe(R"((?:^|\s)transport_id:([1-9][0-9]*)(?:\s|$))");
     static const std::regex kShaRe(R"(^[0-9a-f]{64}$)");
     std::smatch m;
+    const bool valid_target = (receipt.target == kBoardRegionTarget || receipt.target == kBoardDacCurveTarget);
     if (!std::regex_search(device.details, m, kTransportRe) ||
         receipt.serial != device.serial ||
-        receipt.target != kBoardRegionTarget ||
+        !valid_target ||
         !valid_adb_serial(device.serial) ||
         !std::regex_match(receipt.sha256, kShaRe)) {
         throw DeployError("无法绑定本次部署回执与 ADB 连接，不允许自动重载。");

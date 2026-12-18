@@ -6,6 +6,7 @@
 #include "ui/results_dialog.h"
 #include "ui/rhi_video_widget.h"
 #include "ui/theme.h"
+#include "ui/usb_pu_control_widget.h"
 
 #include <QCameraFormat>
 #include <QCheckBox>
@@ -35,28 +36,6 @@
 #include <set>
 
 namespace uv::ui {
-
-namespace {
-
-struct PuUiSpec {
-    const char* key;
-    const char* label;
-    const char* tooltip;
-};
-
-constexpr PuUiSpec kPuUiSpecs[] = {
-    {"brightness", "亮度", "调整画面整体明暗基准（硬件 PU 控制）"},
-    {"contrast", "对比度", "调整画面明暗反差强度（硬件 PU 控制）"},
-    {"saturation", "饱和度", "调整色彩鲜艳度（硬件 PU 控制）"},
-    {"hue", "色调", "调整画面色相偏移（硬件 PU 控制）"},
-    {"sharpness", "锐度", "调整边缘锐化强度（硬件 PU 控制）"},
-    {"gamma", "Gamma", "调整硬件 Gamma 亮度响应曲线"},
-    {"gain", "增益", "调整传感器信号增益"},
-    {"backlight_compensation", "背光补偿", "调整强背光场景亮度补偿"},
-    {"white_balance_temperature", "白平衡色温", "手动设定白平衡色温"},
-};
-
-}  // namespace
 
 MainWindow::MainWindow(const uv::core::AppConfig& config, QWidget* parent)
     : QMainWindow(parent),
@@ -280,7 +259,7 @@ QWidget* MainWindow::build_noise_monitor_tab() {
     auto* rec_layout = new QVBoxLayout(rec_group);
     rec_layout->setSpacing(6);
 
-    record_video_check_ = new QCheckBox(QStringLiteral("同步录制 MP4 视频（硬编优先）"), rec_group);
+    record_video_check_ = new QCheckBox(QStringLiteral("同步录制 MP4 视频"), rec_group);
     record_video_check_->setChecked(true);
     export_coords_check_ = new QCheckBox(QStringLiteral("CSV 导出光斑中心坐标"), rec_group);
     export_coords_check_->setChecked(config_.export_spot_coordinates);
@@ -366,43 +345,12 @@ QWidget* MainWindow::build_noise_monitor_tab() {
     panel_layout->addWidget(det_group);
 
     // 3. USB PU hardware controls (strictly read-only on camera open; write only when user changes)
-    auto* pu_group = new QGroupBox(QStringLiteral("USB 相机硬件 PU 参数（仅手动生效）"), panel);
-    auto* pu_grid = new QGridLayout(pu_group);
-    pu_grid->setSpacing(4);
-    for (size_t i = 0; i < std::size(kPuUiSpecs); ++i) {
-        const auto& spec = kPuUiSpecs[i];
-        auto* chk = new QCheckBox(QString::fromUtf8(spec.label), pu_group);
-        chk->setToolTip(QString::fromUtf8(spec.tooltip));
-        chk->setEnabled(false);
-
-        auto* spin = new QDoubleSpinBox(pu_group);
-        spin->setDecimals(0);
-        spin->setRange(-10000, 10000);
-        spin->setEnabled(false);
-
-        auto* rng = new QLabel(QStringLiteral("--"), pu_group);
-        set_label_role(rng, "muted");
-
-        const std::string key = spec.key;
-        connect(chk, &QCheckBox::toggled, this, [this, key, spin](bool checked) {
-            if (updating_pu_ui_) return;
-            spin->setEnabled(checked);
-            if (checked) {
-                apply_single_pu_control(key);
-            }
-        });
-        connect(spin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this, key](double) {
-            if (updating_pu_ui_) return;
-            apply_single_pu_control(key);
-        });
-
-        const int row = static_cast<int>(i);
-        pu_grid->addWidget(chk, row, 0);
-        pu_grid->addWidget(spin, row, 1);
-        pu_grid->addWidget(rng, row, 2);
-        pu_rows_[key] = PuWidgetRow{chk, spin, rng};
-    }
-    panel_layout->addWidget(pu_group);
+    monitor_pu_widget_ = new UsbPuControlWidget(panel);
+    connect(monitor_pu_widget_, &UsbPuControlWidget::control_applied,
+            this, [this](const std::string& key, bool enabled, double value) {
+                apply_single_pu_control(key, enabled, value, /*from_dataset_panel=*/false);
+            });
+    panel_layout->addWidget(monitor_pu_widget_);
     panel_layout->addStretch(1);
 
     scroll->setWidget(panel);
@@ -419,6 +367,10 @@ QWidget* MainWindow::build_dataset_calib_tab() {
             this, [this](const QString& msg, int ms) { statusBar()->showMessage(msg, ms); });
     connect(dataset_panel_, &DatasetPanel::capture_state_changed,
             this, [this](bool) { update_control_states(); });
+    connect(dataset_panel_, &DatasetPanel::usb_pu_control_changed,
+            this, [this](const std::string& key, bool enabled, double value) {
+                apply_single_pu_control(key, enabled, value, /*from_dataset_panel=*/true);
+            });
     dataset_panel_->set_preview_pause_resume_hooks(
         [this]() -> bool {
             if (!pipeline_->is_running() || pipeline_->source_kind() == uv::media::SourceKind::SyntheticTest) {
@@ -535,14 +487,7 @@ void MainWindow::on_usb_device_changed() {
 }
 
 void MainWindow::load_pu_controls_for_selected_camera() {
-    updating_pu_ui_ = true;
     active_pu_states_.clear();
-    for (auto& [key, row] : pu_rows_) {
-        row.enable_check->setChecked(false);
-        row.enable_check->setEnabled(false);
-        row.value_spin->setEnabled(false);
-        row.range_label->setText(QStringLiteral("--"));
-    }
 
     const int idx = device_combo_->currentIndex();
     if (idx >= 0 && idx < qt_cameras_.size()) {
@@ -550,34 +495,39 @@ void MainWindow::load_pu_controls_for_selected_camera() {
         if (!dev_id.empty()) {
             // Strictly read-only query: never auto-writes saved PU controls on open!
             active_pu_states_ = uv::platform::read_pu_controls_readonly(dev_id);
-            for (const auto& [key, state] : active_pu_states_) {
-                auto it = pu_rows_.find(key);
-                if (it == pu_rows_.end() || !state.range.supports_manual) {
-                    continue;
-                }
-                auto& row = it->second;
-                row.enable_check->setEnabled(true);
-                row.value_spin->setRange(state.range.minimum, state.range.maximum);
-                row.value_spin->setSingleStep(std::max(1, state.range.step));
-                if (state.current_value.has_value()) {
-                    row.value_spin->setValue(*state.current_value);
-                }
-                row.range_label->setText(
-                    QStringLiteral("[%1, %2]").arg(state.range.minimum).arg(state.range.maximum));
-            }
         }
     }
-    updating_pu_ui_ = false;
+
+    if (monitor_pu_widget_) {
+        monitor_pu_widget_->set_states(active_pu_states_);
+    }
+    if (dataset_panel_) {
+        dataset_panel_->set_usb_pu_states(active_pu_states_);
+    }
 }
 
-void MainWindow::apply_single_pu_control(const std::string& key) {
+void MainWindow::apply_single_pu_control(const std::string& key,
+                                         bool enabled,
+                                         double raw_value,
+                                         bool from_dataset_panel) {
+    // Keep Tab 0 and Tab 1 PU control widgets synchronized
+    if (from_dataset_panel) {
+        if (monitor_pu_widget_) {
+            monitor_pu_widget_->sync_control_value(key, enabled, raw_value);
+        }
+    } else {
+        if (dataset_panel_) {
+            dataset_panel_->sync_usb_pu_control(key, enabled, raw_value);
+        }
+    }
+
+    if (!enabled) return;
+
     const int idx = device_combo_->currentIndex();
     if (idx < 0 || idx >= qt_cameras_.size()) return;
-    auto it = pu_rows_.find(key);
-    if (it == pu_rows_.end() || !it->second.enable_check->isChecked()) return;
 
     const std::string dev_id = resolve_native_device_id(qt_cameras_[idx]);
-    const int32_t value = static_cast<int32_t>(std::llround(it->second.value_spin->value()));
+    const int32_t value = static_cast<int32_t>(std::llround(raw_value));
     std::string err;
     if (!uv::platform::write_pu_control(dev_id, key, value, &err)) {
         statusBar()->showMessage(QString::fromStdString("PU 控制写入失败：" + err), 4000);
@@ -601,7 +551,7 @@ void MainWindow::toggle_stream() {
         const bool is_rtsp = (source_mode_combo_->currentData().toString() == QStringLiteral("rtsp"));
         if (is_rtsp) {
             QMessageBox::warning(this, QStringLiteral("不支持 RTSP"),
-                                 QStringLiteral("DAC 曲线标定仅支持双 USB 相机设备，请先切换为 USB 模式。"));
+                                 QStringLiteral("DAC 曲线标定仅支持 USB 相机设备，请先切换为 USB 模式。"));
             return;
         }
         const int idx = device_combo_->currentIndex();
@@ -618,7 +568,7 @@ void MainWindow::toggle_stream() {
             const QSize pref_res = resolution_combo_->currentData().toSize();
             dac_panel_->open_target(qt_cameras_[idx], pref_res);
         } catch (const std::exception& ex) {
-            QMessageBox::warning(this, QStringLiteral("打开双路标定设备失败"), QString::fromUtf8(ex.what()));
+            QMessageBox::warning(this, QStringLiteral("打开 DAC 标定设备失败"), QString::fromUtf8(ex.what()));
         }
         update_control_states();
         return;
@@ -690,7 +640,6 @@ void MainWindow::toggle_recording() {
     opts.source_fps = pipeline_->current_source_fps();
     opts.record_video = record_video_check_->isChecked();
     opts.export_spot_coordinates = export_coords_check_->isChecked();
-    opts.frame_image_policy = "spots_only";
 
     QString err;
     if (!pipeline_->start_recording(opts, &err)) {
@@ -699,6 +648,7 @@ void MainWindow::toggle_recording() {
     }
 
     rec_started_at_ = std::chrono::steady_clock::now();
+    set_label_role(record_elapsed_label_, "statusNeutral");
     elapsed_timer_.start();
     update_control_states();
 }
@@ -772,7 +722,6 @@ void MainWindow::on_analyze_video_file() {
     opts.settings = current_detection_settings();
     opts.export_spot_coordinates = export_coords_check_->isChecked();
     opts.record_video = false;
-    opts.frame_image_policy = "spots_only";
 
     QString err;
     if (!analysis_worker_->start(std::filesystem::path(video_file.toStdString()), opts, &err)) {
@@ -829,7 +778,19 @@ void MainWindow::on_recording_finished(const uv::core::SessionSummary& summary,
                                        const std::vector<uv::core::FrameRecord>& records,
                                        double source_fps) {
     elapsed_timer_.stop();
-    record_elapsed_label_->setText(QStringLiteral("录制：已完成 (%1 帧)").arg(summary.total_frames));
+    if (summary.status != "completed" || summary.dropped_frames > 0) {
+        record_elapsed_label_->setText(
+            QStringLiteral("录制：异常中止 (%1 帧，丢帧 %2)")
+                .arg(summary.total_frames)
+                .arg(summary.dropped_frames));
+        set_label_role(record_elapsed_label_, "statusWarning");
+        if (!summary.failure_reason.empty()) {
+            statusBar()->showMessage(QString::fromStdString(summary.failure_reason), 8000);
+        }
+    } else {
+        record_elapsed_label_->setText(QStringLiteral("录制：已完成 (%1 帧)").arg(summary.total_frames));
+        set_label_role(record_elapsed_label_, "statusSuccess");
+    }
     last_results_path_ = summary.output_directory;
     update_control_states();
 

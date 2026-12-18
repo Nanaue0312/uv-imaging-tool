@@ -321,35 +321,51 @@ struct FfmpegDecoder::Impl {
         const AVPixelFormat src_fmt = static_cast<AVPixelFormat>(src->format);
         const AVPixelFormat dst_fmt = grayscale_only ? AV_PIX_FMT_GRAY8 : AV_PIX_FMT_RGB24;
 
-        if (!sws_ctx || last_src_fmt != src_fmt || last_dst_channels != dst_ch ||
-            last_src_w != w || last_src_h != h) {
-            if (sws_ctx) {
-                sws_freeContext(sws_ctx);
-            }
-            sws_ctx = sws_getContext(w, h, src_fmt, w, h, dst_fmt,
-                                     SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
-            if (!sws_ctx) {
-                if (error_out) *error_out = "无法初始化解码格式转换器";
-                return false;
-            }
-            const int src_full = (src->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
-            const int* coeffs = sws_getCoefficients(SWS_CS_ITU709);
-            sws_setColorspaceDetails(sws_ctx, coeffs, src_full, coeffs, 1, 0, 1 << 16, 1 << 16);
-            last_src_fmt = src_fmt;
-            last_dst_channels = dst_ch;
-            last_src_w = w;
-            last_src_h = h;
-        }
-
         out.width = w;
         out.height = h;
         out.channels = dst_ch;
         out.stride = w * dst_ch;
         out.data.resize(static_cast<size_t>(out.stride) * static_cast<size_t>(h));
 
-        uint8_t* dst_slices[1] = {out.data.data()};
-        int dst_strides[1] = {out.stride};
-        sws_scale(sws_ctx, src->data, src->linesize, 0, h, dst_slices, dst_strides);
+        if (!grayscale_only && src_fmt == AV_PIX_FMT_GBRP &&
+            src->data[0] && src->data[1] && src->data[2]) {
+            // Exact lossless planar GBR -> packed RGB24 reorder (used by libx264rgb lossless streams)
+            for (int y = 0; y < h; ++y) {
+                const uint8_t* g_row = src->data[0] + static_cast<size_t>(y) * static_cast<size_t>(src->linesize[0]);
+                const uint8_t* b_row = src->data[1] + static_cast<size_t>(y) * static_cast<size_t>(src->linesize[1]);
+                const uint8_t* r_row = src->data[2] + static_cast<size_t>(y) * static_cast<size_t>(src->linesize[2]);
+                uint8_t* dst = out.data.data() + static_cast<size_t>(y) * static_cast<size_t>(out.stride);
+                for (int x = 0; x < w; ++x) {
+                    dst[x * 3 + 0] = r_row[x];
+                    dst[x * 3 + 1] = g_row[x];
+                    dst[x * 3 + 2] = b_row[x];
+                }
+            }
+        } else {
+            if (!sws_ctx || last_src_fmt != src_fmt || last_dst_channels != dst_ch ||
+                last_src_w != w || last_src_h != h) {
+                if (sws_ctx) {
+                    sws_freeContext(sws_ctx);
+                }
+                sws_ctx = sws_getContext(w, h, src_fmt, w, h, dst_fmt,
+                                         SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+                if (!sws_ctx) {
+                    if (error_out) *error_out = "无法初始化解码格式转换器";
+                    return false;
+                }
+                const int src_full = (src->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
+                const int* coeffs = sws_getCoefficients(SWS_CS_ITU709);
+                sws_setColorspaceDetails(sws_ctx, coeffs, src_full, coeffs, 1, 0, 1 << 16, 1 << 16);
+                last_src_fmt = src_fmt;
+                last_dst_channels = dst_ch;
+                last_src_w = w;
+                last_src_h = h;
+            }
+
+            uint8_t* dst_slices[1] = {out.data.data()};
+            int dst_strides[1] = {out.stride};
+            sws_scale(sws_ctx, src->data, src->linesize, 0, h, dst_slices, dst_strides);
+        }
 
         AVStream* stream = fmt_ctx->streams[video_stream_idx];
         if (decoded->pts != AV_NOPTS_VALUE) {
@@ -455,7 +471,8 @@ const DecodeInfo& FfmpegDecoder::decode_info() const { return impl_->info; }
 
 std::optional<DecodedFrame> FfmpegDecoder::extract_frame_rgb(
     const std::filesystem::path& video_path,
-    int frame_index_1based) {
+    int frame_index_1based,
+    std::optional<double> target_elapsed_seconds) {
     FfmpegDecoder decoder;
     if (!decoder.open_file(video_path, false)) {
         return std::nullopt;
@@ -463,11 +480,19 @@ std::optional<DecodedFrame> FfmpegDecoder::extract_frame_rgb(
 
     const int target_zero = std::max(0, frame_index_1based - 1);
     const double fps_val = decoder.fps();
+    const bool use_timestamp = target_elapsed_seconds.has_value() &&
+                               std::isfinite(*target_elapsed_seconds) &&
+                               *target_elapsed_seconds >= 0.0;
+    const double desired_pts = use_timestamp
+        ? *target_elapsed_seconds
+        : ((fps_val > 0.0) ? (static_cast<double>(target_zero) / fps_val) : 0.0);
 
     // Seek close to target timestamp when jumping deep into the file
-    if (target_zero > 60 && fps_val > 0.0) {
+    const bool should_seek = use_timestamp ? (desired_pts > 2.0) : (target_zero > 60 && fps_val > 0.0);
+    if (should_seek) {
         AVStream* stream = decoder.impl_->fmt_ctx->streams[decoder.impl_->video_stream_idx];
-        const double target_sec = std::max(0.0, (static_cast<double>(target_zero) - 10.0) / fps_val);
+        const double lead_sec = use_timestamp ? 0.5 : (10.0 / std::max(1.0, fps_val));
+        const double target_sec = std::max(0.0, desired_pts - lead_sec);
         const int64_t seek_ts = static_cast<int64_t>(target_sec / av_q2d(stream->time_base));
         if (av_seek_frame(decoder.impl_->fmt_ctx, decoder.impl_->video_stream_idx,
                           seek_ts, AVSEEK_FLAG_BACKWARD) >= 0) {
@@ -475,13 +500,12 @@ std::optional<DecodedFrame> FfmpegDecoder::extract_frame_rgb(
         }
     }
 
-    const double desired_pts = (fps_val > 0.0) ? (static_cast<double>(target_zero) / fps_val) : 0.0;
     DecodedFrame frame;
     DecodedFrame last_good;
     int decoded_count = 0;
     while (decoder.read_frame(frame, false)) {
         last_good = frame;
-        if (target_zero <= 60) {
+        if (!use_timestamp && target_zero <= 60) {
             if (decoded_count == target_zero) {
                 return frame;
             }
@@ -527,7 +551,7 @@ int FfmpegDecoder::width() const { return 0; }
 int FfmpegDecoder::height() const { return 0; }
 int64_t FfmpegDecoder::estimated_total_frames() const { return 0; }
 const DecodeInfo& FfmpegDecoder::decode_info() const { return impl_->info; }
-std::optional<DecodedFrame> FfmpegDecoder::extract_frame_rgb(const std::filesystem::path&, int) {
+std::optional<DecodedFrame> FfmpegDecoder::extract_frame_rgb(const std::filesystem::path&, int, std::optional<double>) {
     return std::nullopt;
 }
 

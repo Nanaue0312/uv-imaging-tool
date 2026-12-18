@@ -33,6 +33,7 @@ namespace uv::ui {
 class DacPanel;
 class DatasetPanel;
 class RhiVideoWidget;
+class UsbPuControlWidget;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -73,7 +74,7 @@ private:
     QWidget* build_dataset_calib_tab();
     QWidget* build_dac_calib_tab();
     void load_pu_controls_for_selected_camera();
-    void apply_single_pu_control(const std::string& key);
+    void apply_single_pu_control(const std::string& key, bool enabled, double value, bool from_dataset_panel);
     void update_control_states();
     void sync_dataset_panel_source();
     void save_config_silent();
@@ -130,13 +131,7 @@ private:
     QLabel* output_dir_label_ = nullptr;
     QProgressBar* analysis_progress_ = nullptr;
 
-    struct PuWidgetRow {
-        QCheckBox* enable_check = nullptr;
-        QDoubleSpinBox* value_spin = nullptr;
-        QLabel* range_label = nullptr;
-    };
-    std::map<std::string, PuWidgetRow> pu_rows_;
-    bool updating_pu_ui_ = false;
+    UsbPuControlWidget* monitor_pu_widget_ = nullptr;
 
     QTimer elapsed_timer_;
     std::chrono::steady_clock::time_point rec_started_at_;

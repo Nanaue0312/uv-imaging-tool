@@ -1,6 +1,8 @@
 #pragma once
 
+#include "calibration/adb_deploy.h"
 #include "core/dac_calibration.h"
+#include "dac/dac_auto_calibrator.h"
 #include "dac/dac_preview.h"
 #include "dac/dac_session.h"
 
@@ -11,6 +13,7 @@
 #include <QTimer>
 #include <QWidget>
 
+#include <atomic>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -19,9 +22,13 @@
 #include <string>
 #include <vector>
 
+class QCheckBox;
 class QComboBox;
 class QCustomPlot;
+class QDoubleSpinBox;
+class QFrame;
 class QLabel;
+class QProgressBar;
 class QPushButton;
 class QSlider;
 class QSpinBox;
@@ -32,13 +39,14 @@ namespace uv::ui {
 class RhiVideoWidget;
 
 /**
- * Manual DAC brightness calibration workspace (Tab 2: "DAC 曲线标定").
- * Mirrors Python `noise_detect.ui.dac_panel.DacPanel`:
- * - Dual-camera QRhi preview (Reference + Target) with whole-frame mean gray readout
- * - Read-only `dac-mode-v1` XU + Saturation discovery
- * - Off-UI-thread serialized device control (`QThread` job)
- * - 17-point manual brightness calibration table + QCustomPlot transfer curve
- * - 4096-entry LUT ZIP (`dac-lut.zip`) export (no removed project.json flow)
+ * DAC brightness calibration workspace (Tab 2: "DAC 曲线标定").
+ * Supports:
+ * - Dual-camera real-time reference mode AND single-camera unified target brightness curve mode
+ * - Whole-frame mean/stddev/clipping metering
+ * - Automated sweep -> PAVA isotonic regression -> monotone inversion -> closed-loop refinement
+ * - Per-node single-point auto-approach + manual fine-tuning & review
+ * - Dual curve visualization (Transfer curve y(x) vs Brightness consistency L_ref(x) / L_tgt(x))
+ * - 4096-entry LUT ZIP export + one-click ADB deployment (/userdata/dac_curve.bin) + reload + NORMAL-mode verification
  */
 class DacPanel : public QWidget {
     Q_OBJECT
@@ -53,9 +61,12 @@ public:
     bool is_connected() const { return !previews_.empty(); }
     bool is_active() const { return session_ && session_->is_active(); }
     bool is_busy() const { return job_ != nullptr; }
+    uv::core::DacReferenceMode reference_mode() const { return ref_mode_; }
 
     /**
-     * Open dual-camera preview & DAC control connections (target from top bar + reference from this tab).
+     * Open DAC preview & control connections:
+     * - DualCamera mode: target (from top bar) + reference (from this tab)
+     * - TargetCurve mode: target only
      * Throws std::runtime_error / std::invalid_argument on validation or hardware failure.
      */
     void open_target(const QCameraDevice& target_camera, const QSize& target_resolution = {});
@@ -67,19 +78,33 @@ signals:
     void status_message(const QString& message, int timeout_ms = 4000);
 
 private slots:
+    void on_reference_mode_changed();
     void on_reference_camera_changed();
     void on_reference_resolution_changed();
+    void on_configure_target_curve();
+    void on_save_curve_from_points();
+    void on_load_target_curve();
     void on_scan_devices();
     void on_begin_calibration();
     void on_recover_modes();
     void on_cancel_calibration();
     void on_finish_calibration();
+    void on_auto_calibrate();
+    void on_cancel_auto_task();
+    void on_refine_current_node();
     void on_select_point();
     void on_choose_row(int row);
     void on_adjust_target();
     void on_record_point();
+    void on_next_node();
     void on_clear_points();
     void on_export_lut();
+    void on_plot_mode_changed();
+    void on_refresh_adb_devices();
+    void on_deploy_adb();
+    void on_reload_camera();
+    void on_copy_recovery_command();
+    void on_run_verification();
     void on_poll_previews();
     void on_job_finished();
 
@@ -93,77 +118,154 @@ private:
         Record,
         Stop,
         RecoverModes,
+        AutoCalibrate,
+        RefineNode,
+        AdbDevices,
+        AdbDeploy,
+        AdbCheckReload,
+        AdbReload,
+        VerifyNormal,
     };
 
-    void run_job(JobKind kind, std::function<void()> action);
+    enum class ReloadStage {
+        None,
+        Checking,
+        Ready,
+        Restarting,
+        Done,
+        Unavailable,
+    };
+
+    void run_job(JobKind kind, std::function<void()> action, bool cancellable = false);
     void close_streams();
     void connection_lost(const QString& text);
     void check_hotplug_disconnect(const QList<QCameraDevice>& cameras);
     void refresh_reference_resolutions();
     void update_resolution_displays();
+    void update_target_curve_summary();
     void render_project();
     void render_curve_plot();
     void update_controls();
     bool fresh_samples() const;
     bool can_record() const;
+    bool can_auto_calibrate() const;
     void show_restore_result(const std::vector<std::string>& errors);
+    void show_verification_dialog(const uv::dac::VerificationReport& report);
     std::optional<uv::dac::DacDeviceEndpoint> match_endpoint(const QCameraDevice& cam) const;
+    std::optional<uv::calibration::AdbDevice> selected_adb_device() const;
+    uv::dac::AutoCalibrationOptions current_auto_options() const;
+    int target_preview_index() const { return is_dual_mode() ? 1 : 0; }
+    bool is_dual_mode() const { return ref_mode_ == uv::core::DacReferenceMode::DualCamera; }
 
     std::filesystem::path output_root_;
     QList<QCameraDevice> cameras_;
     std::vector<uv::dac::DacDeviceEndpoint> catalog_;
     std::map<std::string, QSize> ref_res_selections_;
 
-    // Active dual-camera state (index 0 = reference, index 1 = target)
+    // Reference mode & target brightness curve
+    uv::core::DacReferenceMode ref_mode_ = uv::core::DacReferenceMode::DualCamera;
+    uv::core::TargetBrightnessCurve target_curve_ = uv::core::TargetBrightnessCurve::make_linear(15.0, 230.0);
+
+    // Active preview & hardware state:
+    // DualCamera mode: previews_[0] = reference, previews_[1] = target
+    // TargetCurve mode: previews_[0] = target
     std::vector<std::unique_ptr<uv::dac::DacCameraPreview>> previews_;
     std::shared_ptr<uv::dac::SetpointDevice> target_conn_;
     std::shared_ptr<uv::dac::SetpointDevice> reference_conn_;
     std::string target_identity_;
+    std::string target_serial_;
     std::string reference_identity_;
     std::map<int, uv::dac::BrightnessSample> samples_;
     std::map<int, QSize> actual_resolutions_;
     double opened_at_sec_ = 0.0;
     bool fault_ = false;
 
-    // Calibration data & session
+    // Calibration data, session & verification summary
     std::map<uint16_t, uv::core::DacManualPoint> points_;
     std::unique_ptr<uv::dac::ManualDacSession> session_;
+    std::optional<uv::dac::VerificationReport> last_verification_;
+
+    // ADB deploy state
+    uv::calibration::AdbClient adb_;
+    std::vector<uv::calibration::AdbDevice> adb_devices_;
+    std::optional<uv::calibration::AdbDevice> deployed_adb_device_;
+    std::optional<uv::calibration::DeployReceipt> deploy_receipt_;
+    ReloadStage reload_stage_ = ReloadStage::None;
 
     // Serialized control job thread
     QThread* job_ = nullptr;
     JobKind job_kind_ = JobKind::None;
+    bool job_cancellable_ = false;
+    std::atomic<bool> cancel_flag_{false};
     QString job_error_;
     std::vector<uv::dac::DacDeviceEndpoint> job_scan_result_;
     std::vector<std::string> job_restore_errors_;
+    std::optional<uv::dac::AutoCalibrationReport> job_auto_report_;
+    std::optional<uv::dac::SinglePointRefineResult> job_refine_result_;
+    std::vector<uv::calibration::AdbDevice> job_adb_devices_;
+    std::optional<uv::calibration::DeployReceipt> job_deploy_receipt_;
+    std::optional<uv::dac::VerificationReport> job_verify_report_;
 
     QTimer poll_timer_;
 
-    // UI widgets
+    // Top compact configuration bar
+    QComboBox* ref_mode_combo_ = nullptr;
+    QPushButton* scan_button_ = nullptr;
+
+    QWidget* dual_ref_container_ = nullptr;
     QComboBox* reference_combo_ = nullptr;
     QComboBox* reference_res_combo_ = nullptr;
-    QLabel* reference_res_status_ = nullptr;
-    QPushButton* scan_button_ = nullptr;
-    QPushButton* clear_button_ = nullptr;
-    QPushButton* export_button_ = nullptr;
-    QLabel* output_dir_label_ = nullptr;
 
+    QWidget* target_curve_container_ = nullptr;
+    QLabel* target_curve_label_ = nullptr;
+    QPushButton* config_curve_button_ = nullptr;
+    QPushButton* load_curve_button_ = nullptr;
+    QPushButton* save_curve_button_ = nullptr;
+
+    // Preview widgets
+    QWidget* ref_preview_container_ = nullptr;
     RhiVideoWidget* preview_widgets_[2] = {nullptr, nullptr};
     QLabel* preview_res_labels_[2] = {nullptr, nullptr};
     QLabel* brightness_label_ = nullptr;
 
+    // Calibration control widgets
     QPushButton* begin_button_ = nullptr;
+    QPushButton* auto_calib_button_ = nullptr;
+    QPushButton* cancel_auto_button_ = nullptr;
     QPushButton* cancel_button_ = nullptr;
     QPushButton* recover_mode_button_ = nullptr;
+
+    QComboBox* sweep_density_combo_ = nullptr;
+    QSpinBox* steady_frames_spin_ = nullptr;
+    QDoubleSpinBox* tolerance_spin_ = nullptr;
+    QCheckBox* refine_check_ = nullptr;
+    QProgressBar* auto_progress_bar_ = nullptr;
+
     QComboBox* point_combo_ = nullptr;
     QSpinBox* target_spin_ = nullptr;
     QSlider* target_slider_ = nullptr;
     QPushButton* apply_button_ = nullptr;
+    QPushButton* refine_node_button_ = nullptr;
     QSpinBox* settle_spin_ = nullptr;
     QPushButton* record_button_ = nullptr;
+    QPushButton* next_node_button_ = nullptr;
     QPushButton* finish_button_ = nullptr;
 
+    // Table + plot widgets
     QTableWidget* table_ = nullptr;
+    QComboBox* plot_mode_combo_ = nullptr;
     QCustomPlot* plot_ = nullptr;
+
+    // Export / ADB deploy / verification widgets
+    QPushButton* clear_button_ = nullptr;
+    QPushButton* export_button_ = nullptr;
+    QComboBox* adb_device_combo_ = nullptr;
+    QPushButton* adb_refresh_button_ = nullptr;
+    QPushButton* adb_deploy_button_ = nullptr;
+    QPushButton* adb_reload_button_ = nullptr;
+    QPushButton* verify_button_ = nullptr;
+    QPushButton* copy_recovery_button_ = nullptr;
+
     QLabel* status_label_ = nullptr;
 };
 

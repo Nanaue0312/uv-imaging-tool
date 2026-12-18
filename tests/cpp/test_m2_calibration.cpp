@@ -114,7 +114,7 @@ void write_synthetic_dataset(const std::filesystem::path& dir,
 
 }  // namespace
 
-TEST_CASE("M2 FrameCapture writes 1920x1080 BMP dataset and capture.json", "[m2][capture]") {
+TEST_CASE("M2 FrameCapture writes lossless 1920x1080 video dataset and capture.json", "[m2][capture]") {
     const auto parent = make_temp_dir("capture");
     const auto bad_dir = parent / "capture-bad";
     {
@@ -129,17 +129,26 @@ TEST_CASE("M2 FrameCapture writes 1920x1080 BMP dataset and capture.json", "[m2]
         REQUIRE(bad_cap.saved_count() == 0);
     }
 
-    const auto dir = parent / "capture-unit01";
+    const auto dir = uv::calibration::next_capture_directory(parent, "uniform_dark");
     {
         // Use short 0.15s duration so normal completion happens cleanly after deadline
         uv::calibration::FrameCapture cap(dir, 0.15, "usb", std::string("usb:unit-01"), 8);
         cap.start();
 
-        // 1920x1080 grayscale frame should be accepted and saved as 24-bit BMP
+        // 1920x1080 RGB frame with distinct R/G/B values to verify bit-exact lossless round-trip
+        std::vector<uint8_t> rgb(1920u * 1080u * 3u, 123);
+        rgb[0] = 42;
+        rgb[1] = 43;
+        rgb[2] = 44;
+        rgb[1919 * 3 + 0] = 200;
+        rgb[1919 * 3 + 1] = 150;
+        rgb[1919 * 3 + 2] = 100;
+        REQUIRE(cap.submit_rgb(rgb.data(), 1920, 1080, 1920 * 3, 10));
+
+        // 1920x1080 grayscale frame should also be accepted and converted cleanly
         std::vector<uint8_t> gray(1920u * 1080u, 123);
         gray[0] = 42;
         gray[1919] = 200;
-        REQUIRE(cap.submit_frame(gray.data(), 1920, 1080, 1, 1920, 10));
         REQUIRE(cap.submit_frame(gray.data(), 1920, 1080, 1, 1920, 11));
 
         // Let the capture run to its natural deadline (matching normal completion)
@@ -149,11 +158,22 @@ TEST_CASE("M2 FrameCapture writes 1920x1080 BMP dataset and capture.json", "[m2]
         REQUIRE(cap.saved_count() == 2);
     }
 
-    // Verify discover_datasets + inspect_dataset + pixel lossless round-trip
+    const std::string expected_video = dir.filename().string() + ".mp4";
+    REQUIRE(dir.filename().string().find("_uniform_dark") != std::string::npos);
+    REQUIRE(std::filesystem::is_regular_file(dir / expected_video));
+    REQUIRE_FALSE(std::filesystem::exists(dir / "capture.mp4"));
+    REQUIRE(std::filesystem::is_regular_file(dir / "capture.json"));
+    REQUIRE_FALSE(std::filesystem::exists(dir / "frame-000001.bmp"));
+
+    // Verify discover_datasets + inspect_dataset + bit-exact pixel lossless round-trip
     const auto found = uv::calibration::discover_datasets(dir);
     REQUIRE(found.size() == 1);
     const auto info = uv::calibration::inspect_dataset(found[0]);
     REQUIRE(info.frame_count == 2);
+    REQUIRE(info.width == 1920);
+    REQUIRE(info.height == 1080);
+    REQUIRE(info.has_manifest);
+    REQUIRE_FALSE(info.manifest_error.has_value());
     REQUIRE(info.source_kind.has_value());
     REQUIRE(*info.source_kind == "usb");
     REQUIRE(info.source_identity.has_value());
@@ -163,11 +183,64 @@ TEST_CASE("M2 FrameCapture writes 1920x1080 BMP dataset and capture.json", "[m2]
     REQUIRE(ref.width == 1920);
     REQUIRE(ref.height == 1080);
     REQUIRE(ref.data[0] == 42);
-    REQUIRE(ref.data[1] == 42);
-    REQUIRE(ref.data[2] == 42);
-    REQUIRE(ref.data[1919 * 3] == 200);
+    REQUIRE(ref.data[1] == 43);
+    REQUIRE(ref.data[2] == 44);
+    REQUIRE(ref.data[1919 * 3 + 0] == 200);
+    REQUIRE(ref.data[1919 * 3 + 1] == 150);
+    REQUIRE(ref.data[1919 * 3 + 2] == 100);
 
     std::filesystem::remove_all(parent);
+}
+
+TEST_CASE("M2 Flatfield scan_datasets works end-to-end on FrameCapture lossless video datasets", "[m2][capture][flatfield]") {
+    const auto root = make_temp_dir("video_flatfield");
+    auto capture_level = [&](const std::string& name, uint8_t base_level) {
+        const auto dir = root / name;
+        uv::calibration::FrameCapture cap(dir, 0.2, "usb", std::string("usb:video-cam"), 16);
+        cap.start();
+
+        std::vector<uint8_t> rgb(1920u * 1080u * 3u, base_level);
+        // Dead pixel at (300, 200)
+        const size_t dead_idx = (200u * 1920u + 300u) * 3u;
+        rgb[dead_idx] = rgb[dead_idx + 1] = rgb[dead_idx + 2] = 0;
+        // Hot pixel at (600, 400)
+        const size_t hot_idx = (400u * 1920u + 600u) * 3u;
+        rgb[hot_idx] = rgb[hot_idx + 1] = rgb[hot_idx + 2] = 255;
+
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 6; ++i) {
+            const auto ts = t0 + std::chrono::milliseconds(i * 15);
+            REQUIRE(cap.submit_rgb(rgb.data(), 1920, 1080, 1920 * 3, i + 1, ts));
+        }
+        cap.wait();
+        REQUIRE(cap.error().empty());
+        REQUIRE(cap.saved_count() == 6);
+        return dir;
+    };
+
+    const auto ds1 = capture_level("lvl_060", 60);
+    const auto ds2 = capture_level("lvl_120", 120);
+    const auto ds3 = capture_level("lvl_180", 180);
+
+    const auto scan_out = uv::calibration::scan_datasets({ds1, ds2, ds3}, true, false, 6);
+    REQUIRE(scan_out.result.asset.width == 1920);
+    REQUIRE(scan_out.result.asset.height == 1080);
+    REQUIRE(scan_out.ordered_paths.size() == 3);
+
+    bool found_dark = false;
+    bool found_bright = false;
+    for (const auto& c : scan_out.result.candidates) {
+        if (std::abs(c.x - 300) <= 1 && std::abs(c.y - 200) <= 1 && (c.kind == "dark" || c.kind == "soft")) {
+            found_dark = true;
+        }
+        if (std::abs(c.x - 600) <= 1 && std::abs(c.y - 400) <= 1 && c.kind == "bright") {
+            found_bright = true;
+        }
+    }
+    REQUIRE(found_dark);
+    REQUIRE(found_bright);
+
+    std::filesystem::remove_all(root);
 }
 
 TEST_CASE("M2 Flatfield scan_datasets detects bright/dark/soft defects and apply_asset_rgb corrects them",
@@ -441,4 +514,87 @@ TEST_CASE("M2 AdbClient SHA-256, device discovery, safe publish, and reload veri
     REQUIRE_FALSE(service_restarted);
     REQUIRE_NOTHROW(adb.reload_camera(devs[0], receipt));
     REQUIRE(service_restarted);
+
+    // 3. Also verify DAC LUT deployment to /userdata/dac_curve.bin + reload
+    std::map<std::string, std::vector<uint8_t>> dac_fs;
+    dac_fs[uv::calibration::kBoardDacCurveTarget] = {'P', 'R', 'E'};
+    bool dac_restarted = false;
+    uv::calibration::CommandRunner dac_runner = [&](const std::vector<std::string>& args, int) {
+        uv::calibration::CommandResult res;
+        res.exit_code = 0;
+        auto has = [&](const std::string& token) {
+            return std::find(args.begin(), args.end(), token) != args.end();
+        };
+        if (has("devices") && has("-l")) {
+            res.stdout_text =
+                "List of devices attached\n"
+                "SN-UNIT-42             device usb:1-1 product:rv1126 model:uvcam transport_id:7\n";
+            return res;
+        }
+        if (has("push")) {
+            const auto it = std::find(args.begin(), args.end(), "push");
+            const std::filesystem::path src(*(it + 1));
+            const std::string dst = *(it + 2);
+            std::ifstream ifs(src, std::ios::binary | std::ios::ate);
+            const auto sz = ifs.tellg();
+            std::vector<uint8_t> data(static_cast<size_t>(sz));
+            ifs.seekg(0);
+            ifs.read(reinterpret_cast<char*>(data.data()), sz);
+            dac_fs[dst] = std::move(data);
+            return res;
+        }
+        if (has("pull")) {
+            const auto it = std::find(args.begin(), args.end(), "pull");
+            const std::string src = *(it + 1);
+            const std::filesystem::path dst(*(it + 2));
+            std::ofstream ofs(dst, std::ios::binary);
+            const auto& data = dac_fs.at(src);
+            ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+            return res;
+        }
+        if (has("shell")) {
+            const std::string cmd = args.back();
+            if (cmd.find("elif [ -f ") != std::string::npos) {
+                res.stdout_text = dac_fs.count(uv::calibration::kBoardDacCurveTarget) ? "file\n" : "absent\n";
+                return res;
+            }
+            if (cmd.find("mv -f ") != std::string::npos) {
+                std::string tmp_path;
+                for (const auto& [k, v] : dac_fs) {
+                    if (k.find(".tmp") != std::string::npos) tmp_path = k;
+                }
+                dac_fs[uv::calibration::kBoardDacCurveTarget] = dac_fs[tmp_path];
+                dac_fs.erase(tmp_path);
+                res.stdout_text = "DEPLOY_OK\n";
+                return res;
+            }
+            if (cmd.find("S21appinit") != std::string::npos) {
+                if (cmd.find("restart") != std::string::npos) {
+                    dac_restarted = true;
+                    res.stdout_text = "CAMERA_UP\n";
+                } else {
+                    res.stdout_text = "READY\n";
+                }
+                return res;
+            }
+            res.stdout_text = "DEPLOY_OK\n";
+            return res;
+        }
+        return res;
+    };
+
+    uv::calibration::AdbClient dac_adb(dac_runner);
+    std::array<uint16_t, uv::core::kDacLutSize> lut{};
+    for (size_t i = 0; i < uv::core::kDacLutSize; ++i) lut[i] = static_cast<uint16_t>(i);
+    const auto dac_receipt = dac_adb.deploy_dac_lut(lut, devs[0]);
+    REQUIRE(dac_receipt.target == uv::calibration::kBoardDacCurveTarget);
+    REQUIRE(dac_receipt.backup.has_value());
+    REQUIRE(dac_fs.at(uv::calibration::kBoardDacCurveTarget).size() == 8192);
+    REQUIRE_NOTHROW(dac_adb.check_reload(devs[0], dac_receipt));
+    REQUIRE_NOTHROW(dac_adb.reload_camera(devs[0], dac_receipt));
+    REQUIRE(dac_restarted);
+
+    // Non-monotonic LUT must be rejected
+    lut[100] = 50;
+    REQUIRE_THROWS_AS(dac_adb.deploy_dac_lut(lut, devs[0]), uv::calibration::DeployError);
 }
