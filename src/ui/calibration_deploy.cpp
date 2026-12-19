@@ -102,7 +102,7 @@ CalibrationDeployWidget::CalibrationDeployWidget(const std::filesystem::path& ou
     auto* deploy_title = new QLabel(QStringLiteral("2. 在线部署到设备（ADB）"), deploy_card);
     set_label_role(deploy_title, "sectionTitle");
     auto* deploy_sub = new QLabel(
-        QStringLiteral("目标路径：%1（自动转换 NPZ、备份旧表并做 SHA-256 校验）")
+        QStringLiteral("目标路径：%1（支持自动转换上传或删除已有表，操作前均自动备份旧表）")
             .arg(QString::fromLatin1(uv::calibration::kBoardRegionTarget)),
         deploy_card);
     set_label_role(deploy_sub, "muted");
@@ -147,17 +147,27 @@ CalibrationDeployWidget::CalibrationDeployWidget(const std::filesystem::path& ou
     auto* upload_col = new QVBoxLayout(step_upload_card_);
     upload_col->setContentsMargins(10, 8, 10, 8);
     upload_col->setSpacing(4);
-    auto* upload_title = new QLabel(QStringLiteral("① 转换并上传到设备"), step_upload_card_);
+    auto* upload_title = new QLabel(QStringLiteral("① 上传或删除板端区域表"), step_upload_card_);
     set_label_role(upload_title, "sectionTitle");
     upload_hint_label_ = new QLabel(QStringLiteral("自动转换 NPZ、备份旧表、推送并做 SHA-256 回读校验。"), step_upload_card_);
     upload_hint_label_->setWordWrap(true);
     set_label_role(upload_hint_label_, "muted");
+    auto* upload_btn_row = new QHBoxLayout();
+    upload_btn_row->setSpacing(6);
     upload_button_ = new QPushButton(QStringLiteral("转换并上传到设备"), step_upload_card_);
     set_button_role(upload_button_, "success");
     connect(upload_button_, &QPushButton::clicked, this, &CalibrationDeployWidget::on_upload_to_device);
+    delete_bin_button_ = new QPushButton(QStringLiteral("删除已有 .bin"), step_upload_card_);
+    set_button_role(delete_bin_button_, "danger");
+    delete_bin_button_->setToolTip(
+        QStringLiteral("删除所选设备上的 %1（自动创建 .bak 备份，需重载相机服务或重启后生效）")
+            .arg(QString::fromLatin1(uv::calibration::kBoardRegionTarget)));
+    connect(delete_bin_button_, &QPushButton::clicked, this, &CalibrationDeployWidget::on_delete_device_bin);
+    upload_btn_row->addWidget(upload_button_, 1);
+    upload_btn_row->addWidget(delete_bin_button_);
     upload_col->addWidget(upload_title);
     upload_col->addWidget(upload_hint_label_, 1);
-    upload_col->addWidget(upload_button_);
+    upload_col->addLayout(upload_btn_row);
     steps_row->addWidget(step_upload_card_, 1);
 
     auto* arrow = new QLabel(QStringLiteral("→"), deploy_card);
@@ -173,7 +183,7 @@ CalibrationDeployWidget::CalibrationDeployWidget(const std::filesystem::path& ou
     reload_col->setSpacing(4);
     auto* reload_title = new QLabel(QStringLiteral("② 重启相机服务生效"), step_reload_card_);
     set_label_role(reload_title, "sectionTitle");
-    reload_hint_label_ = new QLabel(QStringLiteral("上传校验通过后可在此一键重启视频服务使新校正表生效。"), step_reload_card_);
+    reload_hint_label_ = new QLabel(QStringLiteral("上传或删除完成后可在此一键重启视频服务使变更生效。"), step_reload_card_);
     reload_hint_label_->setWordWrap(true);
     set_label_role(reload_hint_label_, "muted");
     auto* reload_btn_row = new QHBoxLayout();
@@ -228,7 +238,9 @@ CalibrationDeployWidget::CalibrationDeployWidget(const std::filesystem::path& ou
     offline_header->setSpacing(8);
     auto* offline_title = new QLabel(QStringLiteral("离线导出 .bin 文件（可选）"), offline_card);
     set_label_role(offline_title, "sectionTitle");
-    auto* offline_sub = new QLabel(QStringLiteral("在线上传会自动转换，无需此步；仅本地留档或离线烧录时使用"), offline_card);
+    auto* offline_sub = new QLabel(
+        QStringLiteral("支持直接从已连接设备导出已有 .bin 到本地，或将已加载 NPZ 离线转换为 .bin 保存"),
+        offline_card);
     set_label_role(offline_sub, "muted");
     offline_header->addWidget(offline_title);
     offline_header->addWidget(offline_sub, 1);
@@ -240,9 +252,15 @@ CalibrationDeployWidget::CalibrationDeployWidget(const std::filesystem::path& ou
     target_serial_edit_ = new QLineEdit(offline_card);
     target_serial_edit_->setPlaceholderText(QStringLiteral("选设备自动填入，或手动填写用于离线导出 .bin"));
     connect(target_serial_edit_, &QLineEdit::textChanged, this, &CalibrationDeployWidget::update_controls);
+    pull_device_bin_button_ = new QPushButton(QStringLiteral("从设备导出 .bin…"), offline_card);
+    pull_device_bin_button_->setToolTip(
+        QStringLiteral("从所选 ADB 设备拉取 %1 并保存到本地（只要连接设备即可使用）")
+            .arg(QString::fromLatin1(uv::calibration::kBoardRegionTarget)));
+    connect(pull_device_bin_button_, &QPushButton::clicked, this, &CalibrationDeployWidget::on_pull_device_bin);
     export_bin_button_ = new QPushButton(QStringLiteral("转换为 .bin 并保存…"), offline_card);
     connect(export_bin_button_, &QPushButton::clicked, this, &CalibrationDeployWidget::on_export_bin);
     offline_row->addWidget(target_serial_edit_, 1);
+    offline_row->addWidget(pull_device_bin_button_);
     offline_row->addWidget(export_bin_button_);
     offline_layout->addLayout(offline_row);
     root_layout_->addWidget(offline_card);
@@ -443,9 +461,21 @@ void CalibrationDeployWidget::on_save_npz_copy() {
 }
 
 void CalibrationDeployWidget::on_preview_npz() {
-    if (!asset_.has_value()) return;
-    FlatfieldReplayDialog dlg(this, asset_, std::nullopt);
-    dlg.exec();
+    if (asset_.has_value()) {
+        FlatfieldReplayDialog dlg(this, asset_, std::nullopt, output_root_);
+        dlg.exec();
+        return;
+    }
+    if (!bin_bytes_.empty() && bin_info_.has_value()) {
+        try {
+            const auto decoded = uv::core::decode_region_table_to_asset(bin_bytes_);
+            FlatfieldReplayDialog dlg(this, decoded, std::nullopt, output_root_);
+            dlg.exec();
+        } catch (const std::exception& ex) {
+            QMessageBox::warning(this, QStringLiteral("预览 .bin 失败"), QString::fromUtf8(ex.what()));
+            append_log(QStringLiteral("预览 .bin 失败：") + QString::fromUtf8(ex.what()));
+        }
+    }
 }
 
 void CalibrationDeployWidget::on_refresh_devices() {
@@ -503,6 +533,31 @@ void CalibrationDeployWidget::on_upload_to_device() {
     }
 }
 
+void CalibrationDeployWidget::on_delete_device_bin() {
+    if (task_) return;
+    const auto dev = selected_device();
+    if (!dev.has_value()) return;
+
+    const auto reply = QMessageBox::question(
+        this,
+        QStringLiteral("确认删除设备端 .bin 文件"),
+        QStringLiteral("确定要删除设备 %1 上的已有区域表吗？\n\n目标路径：%2\n\n"
+                       "删除前会自动创建 .bak 备份；删除后需重载相机服务或重启设备才会生效。")
+            .arg(QString::fromStdString(dev->serial))
+            .arg(QString::fromLatin1(uv::calibration::kBoardRegionTarget)),
+        QMessageBox::Yes | QMessageBox::No,
+        QMessageBox::No);
+    if (reply != QMessageBox::Yes) return;
+
+    reset_receipt();
+    published_device_ = *dev;
+    start_task(
+        TaskKind::DeleteBin,
+        [this, dev = *dev]() { task_receipt_result_ = adb_.remove_region_binary(dev); },
+        QStringLiteral("正在删除设备 %1 上的已有 .bin 文件（备份旧表并校验移除）……")
+            .arg(QString::fromStdString(dev->serial)));
+}
+
 void CalibrationDeployWidget::on_reload_camera_service() {
     if (task_ || reload_stage_ != ReloadStage::Ready || !receipt_.has_value() || !published_device_.has_value()) {
         return;
@@ -514,10 +569,40 @@ void CalibrationDeployWidget::on_reload_camera_service() {
     reload_stage_ = ReloadStage::Restarting;
     const auto dev = *published_device_;
     const auto rec = *receipt_;
+    const QString status_msg = rec.removed
+        ? QStringLiteral("正在重启设备 %1 的视频应用以使删除生效（恢复未校正画面）……")
+              .arg(QString::fromStdString(dev.serial))
+        : QStringLiteral("正在重启设备 %1 的视频应用以加载新校正表……")
+              .arg(QString::fromStdString(dev.serial));
     start_task(
         TaskKind::Reload,
         [this, dev, rec]() { adb_.reload_camera(dev, rec); },
-        QStringLiteral("正在重启设备 %1 的视频应用以加载新校正表……").arg(QString::fromStdString(dev.serial)));
+        status_msg);
+}
+
+void CalibrationDeployWidget::on_pull_device_bin() {
+    if (task_) return;
+    const auto dev = selected_device();
+    if (!dev.has_value()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(output_root_, ec);
+    const QString def_path = QString::fromStdWString((output_root_ / "regions_1920x1080.bin").wstring());
+    const QString name = QFileDialog::getSaveFileName(
+        this, QStringLiteral("保存从设备导出的区域表 (.bin)"), def_path, QStringLiteral("区域表 (*.bin)"));
+    if (name.isEmpty()) return;
+    std::filesystem::path p(name.toStdWString());
+    if (p.extension() != ".bin" && p.extension() != ".BIN") p.replace_extension(".bin");
+
+    task_pull_dest_ = p;
+    task_pulled_bytes_.clear();
+    start_task(
+        TaskKind::PullBin,
+        [this, dev = *dev, dest = p]() {
+            auto bytes = adb_.pull_region_binary(dev);
+            uv::calibration::atomic_write_bytes(dest, bytes, /*sync=*/true, /*overwrite=*/true);
+            task_pulled_bytes_ = std::move(bytes);
+        },
+        QStringLiteral("正在从设备 %1 导出已有 .bin 文件……").arg(QString::fromStdString(dev->serial)));
 }
 
 void CalibrationDeployWidget::on_export_bin() {
@@ -610,6 +695,7 @@ void CalibrationDeployWidget::start_task(TaskKind kind, std::function<void()> ac
     task_error_.clear();
     task_devices_result_.clear();
     task_receipt_result_.reset();
+    task_pulled_bytes_.clear();
     append_log(status_msg);
     deploy_progress_->setFormat(status_msg);
 
@@ -695,11 +781,82 @@ void CalibrationDeployWidget::on_task_finished() {
                 return;
             }
         }
+    } else if (kind == TaskKind::DeleteBin) {
+        if (!task_error_.isEmpty()) {
+            published_device_.reset();
+            append_log(QStringLiteral("删除失败：\n") + task_error_);
+            set_log_expanded(true);
+            QMessageBox::warning(this, QStringLiteral("删除失败"), task_error_);
+        } else if (task_receipt_result_.has_value()) {
+            if (!task_receipt_result_->backup.has_value()) {
+                const QString dev_serial = published_device_.has_value()
+                    ? QString::fromStdString(published_device_->serial)
+                    : QString::fromStdString(task_receipt_result_->serial);
+                published_device_.reset();
+                const QString msg = QStringLiteral("设备 %1 上当前不存在 %2，无需删除。")
+                                        .arg(dev_serial)
+                                        .arg(QString::fromLatin1(uv::calibration::kBoardRegionTarget));
+                append_log(msg);
+                QMessageBox::information(this, QStringLiteral("无需删除"), msg);
+            } else {
+                receipt_ = *task_receipt_result_;
+                receipt_summary_label_->setText(
+                    QStringLiteral("✓ 已删除设备 %1 上的区域表 .bin · 备份：%2")
+                        .arg(QString::fromStdString(receipt_->serial))
+                        .arg(QString::fromStdString(*receipt_->backup)));
+                receipt_card_->setVisible(true);
+                append_log(QStringLiteral("已删除设备端区域表 .bin！\n  设备：%1\n  目标：%2\n%3")
+                               .arg(QString::fromStdString(receipt_->serial))
+                               .arg(QString::fromStdString(receipt_->target))
+                               .arg(QString::fromUtf8(receipt_->recovery_command().c_str())));
+
+                if (published_device_.has_value()) {
+                    reload_stage_ = ReloadStage::Checking;
+                    const auto dev = *published_device_;
+                    const auto rec = *receipt_;
+                    start_task(
+                        TaskKind::CheckReload,
+                        [this, dev, rec]() { adb_.check_reload(dev, rec); },
+                        QStringLiteral("正在只读核对设备是否支持在线重载视频服务……"));
+                    return;
+                }
+            }
+        }
+    } else if (kind == TaskKind::PullBin) {
+        if (!task_error_.isEmpty()) {
+            append_log(QStringLiteral("从设备导出 .bin 失败：\n") + task_error_);
+            set_log_expanded(true);
+            QMessageBox::warning(this, QStringLiteral("导出失败"), task_error_);
+        } else {
+            const std::string digest = uv::calibration::sha256_hex(task_pulled_bytes_);
+            const QString dest_str = QString::fromStdWString(task_pull_dest_.wstring());
+            try {
+                const auto info = uv::core::parse_region_table(task_pulled_bytes_);
+                append_log(QStringLiteral("已从设备导出 .bin：%1\n  条目 %2（仿射 %3 / 插值 %4） · Y 域 %5 · 绑定序列号 %6 · SHA-256 %7…")
+                               .arg(dest_str)
+                               .arg(info.entry_count)
+                               .arg(info.affine_count)
+                               .arg(info.interpolate_count)
+                               .arg(QString::fromStdString(info.board_y_domain))
+                               .arg(QString::fromStdString(info.serial))
+                               .arg(QString::fromStdString(digest.substr(0, 16))));
+            } catch (const std::exception& ex) {
+                append_log(QStringLiteral("已从设备导出 .bin：%1（%2 字节，SHA-256 %3…；头部校验提示：%4）")
+                               .arg(dest_str)
+                               .arg(task_pulled_bytes_.size())
+                               .arg(QString::fromStdString(digest.substr(0, 16)))
+                               .arg(QString::fromUtf8(ex.what())));
+            }
+        }
+        task_pulled_bytes_.clear();
     } else if (kind == TaskKind::CheckReload) {
         if (!task_error_.isEmpty()) {
             reload_stage_ = ReloadStage::Unavailable;
+            const QString effect = (receipt_.has_value() && receipt_->removed)
+                ? QStringLiteral("使删除生效")
+                : QStringLiteral("使新表生效");
             append_log(QStringLiteral("设备不支持一键重载或条件未满足：") + task_error_ +
-                       QStringLiteral("（可手动断电重连使新表生效）"));
+                       QStringLiteral("（可手动断电重连%1）").arg(effect));
         } else {
             reload_stage_ = ReloadStage::Ready;
             append_log(QStringLiteral("设备支持在线重载视频服务，可点击「重载相机服务」立即生效（会短暂中断视频流）。"));
@@ -734,13 +891,14 @@ void CalibrationDeployWidget::update_controls() {
     deploy_progress_->setVisible(!idle);
     open_file_button_->setEnabled(idle);
     save_npz_copy_button_->setEnabled(idle && is_npz);
-    preview_npz_button_->setEnabled(idle && is_npz);
+    preview_npz_button_->setEnabled(idle && (is_npz || is_bin));
     refresh_button_->setEnabled(idle);
     device_combo_->setEnabled(idle && device_combo_->count() > 0);
     domain_combo_->setEnabled(idle && is_npz);
-    target_serial_edit_->setEnabled(idle && is_npz);
+    target_serial_edit_->setEnabled(idle && !is_bin);
     target_serial_edit_->setReadOnly(is_bin);
 
+    pull_device_bin_button_->setEnabled(idle && has_device);
     export_bin_button_->setEnabled(idle && is_npz && board_ok && !target_serial_edit_->text().trimmed().isEmpty());
 
     const bool can_upload_npz = is_npz && board_ok && has_device;
@@ -748,13 +906,14 @@ void CalibrationDeployWidget::update_controls() {
     const bool can_upload = can_upload_npz || can_upload_bin;
     upload_button_->setEnabled(idle && can_upload);
     upload_button_->setText(is_bin ? QStringLiteral("上传 .bin 到设备") : QStringLiteral("转换并上传到设备"));
+    delete_bin_button_->setEnabled(idle && has_device);
 
     // Blocker banner
     QString msg;
     const char* role = "warningBanner";
     if (is_npz && !board_ok) {
         if (missing_donor_.has_value()) {
-            msg = QStringLiteral("不可转板端：插值像素 (%1, %2) 周围 16 像素内缺少可用背景样本，请返回上一步调整。")
+            msg = QStringLiteral("不可转板端：插值像素 (%1, %2) 周围 16 像素内缺少可用背景样本，请在「多数据集分析与复核」中调整。")
                       .arg(missing_donor_->first)
                       .arg(missing_donor_->second);
         } else if (asset_summary_.has_value() && asset_summary_->board_blocker.has_value()) {
@@ -778,15 +937,23 @@ void CalibrationDeployWidget::update_controls() {
     }
 
     // Pipeline cards
+    const bool receipt_removed = receipt_.has_value() && receipt_->removed;
     if (receipt_.has_value()) {
         set_widget_property(step_upload_card_, "stepState", "done");
-        upload_hint_label_->setText(
-            QStringLiteral("已上传至设备 %1 并通过 SHA-256 校验。").arg(QString::fromStdString(receipt_->serial)));
+        upload_hint_label_->setText(receipt_removed
+            ? QStringLiteral("已删除设备 %1 上的区域表 .bin，请重载相机服务使变更生效。")
+                  .arg(QString::fromStdString(receipt_->serial))
+            : QStringLiteral("已上传至设备 %1 并通过 SHA-256 校验。")
+                  .arg(QString::fromStdString(receipt_->serial)));
     } else if (can_upload) {
         set_widget_property(step_upload_card_, "stepState", "ready");
         upload_hint_label_->setText(is_npz
             ? QStringLiteral("点击后将自动转换为 .bin 并推送，自动备份旧表与回读校验。")
             : QStringLiteral("点击后将校验序列号并推送 .bin，自动备份旧表与回读校验。"));
+    } else if (has_device) {
+        set_widget_property(step_upload_card_, "stepState", "");
+        upload_hint_label_->setText(
+            QStringLiteral("加载兼容校正文件后可上传；也可直接删除或导出设备当前 .bin。"));
     } else {
         set_widget_property(step_upload_card_, "stepState", "");
         upload_hint_label_->setText((is_npz || is_bin)
@@ -810,15 +977,19 @@ void CalibrationDeployWidget::update_controls() {
             break;
         case ReloadStage::Done:
             set_widget_property(step_reload_card_, "stepState", "done");
-            reload_hint_label_->setText(QStringLiteral("视频服务已重启，可点击「返回实时画面核验」查看校正效果。"));
+            reload_hint_label_->setText(receipt_removed
+                ? QStringLiteral("视频服务已重启，可点击「返回实时画面核验」查看未校正画面。")
+                : QStringLiteral("视频服务已重启，可点击「返回实时画面核验」查看校正效果。"));
             break;
         case ReloadStage::Unavailable:
             set_widget_property(step_reload_card_, "stepState", "");
-            reload_hint_label_->setText(QStringLiteral("当前固件不支持在线重载，请手动断电重连使新表生效。"));
+            reload_hint_label_->setText(receipt_removed
+                ? QStringLiteral("当前固件不支持在线重载，请手动断电重连使删除生效。")
+                : QStringLiteral("当前固件不支持在线重载，请手动断电重连使新表生效。"));
             break;
         case ReloadStage::None:
             set_widget_property(step_reload_card_, "stepState", "");
-            reload_hint_label_->setText(QStringLiteral("上传校验通过后可在此一键重启视频服务使新校正表生效。"));
+            reload_hint_label_->setText(QStringLiteral("上传或删除完成后可在此一键重启视频服务使变更生效。"));
             break;
     }
     reload_button_->setEnabled(idle && reload_stage_ == ReloadStage::Ready);
@@ -829,7 +1000,9 @@ void CalibrationDeployWidget::update_controls() {
 std::pair<QString, bool> CalibrationDeployWidget::status_badge_text() const {
     if (task_) return {QStringLiteral("执行中…"), false};
     if (reload_stage_ == ReloadStage::Done) return {QStringLiteral("已生效"), true};
-    if (receipt_.has_value()) return {QStringLiteral("已上传待重载"), true};
+    if (receipt_.has_value()) {
+        return {receipt_->removed ? QStringLiteral("已删除待重载") : QStringLiteral("已上传待重载"), true};
+    }
     if (asset_.has_value()) return {QStringLiteral("NPZ 就绪"), false};
     if (!bin_bytes_.empty() && bin_info_.has_value()) return {QStringLiteral("BIN 就绪"), false};
     return {QStringLiteral("待加载"), false};

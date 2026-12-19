@@ -76,12 +76,6 @@ DatasetPanel::DatasetPanel(const std::filesystem::path& output_root,
     step_row->setSpacing(6);
     for (int i = 0; i < 3; ++i) {
         step_row->addWidget(step_buttons_[i], 1);
-        if (i < 2) {
-            auto* arrow = new QLabel(QStringLiteral("→"), stepper_bar);
-            arrow->setAlignment(Qt::AlignCenter);
-            set_label_role(arrow, "muted");
-            step_row->addWidget(arrow);
-        }
     }
     root->addWidget(stepper_bar);
 
@@ -98,13 +92,9 @@ DatasetPanel::DatasetPanel(const std::filesystem::path& output_root,
             this, &DatasetPanel::on_asset_ready_for_deploy);
     connect(analysis_widget_, &DatasetAnalysisWidget::busy_changed,
             this, [this](bool) { update_controls(); });
-    connect(analysis_widget_, &DatasetAnalysisWidget::state_changed,
-            this, [this]() { update_step_badges(); });
 
     connect(deploy_widget_, &CalibrationDeployWidget::busy_changed,
             this, [this](bool) { update_controls(); });
-    connect(deploy_widget_, &CalibrationDeployWidget::state_changed,
-            this, [this]() { update_step_badges(); });
     connect(deploy_widget_, &CalibrationDeployWidget::return_to_preview_requested,
             this, &DatasetPanel::on_return_to_preview);
 
@@ -124,9 +114,9 @@ void DatasetPanel::build_stepper() {
     step_group_->setExclusive(true);
 
     const char* titles[3] = {
-        "① 采集无损帧集",
-        "② 多数据集分析与复核",
-        "③ 板端转换与 ADB 部署",
+        "采集无损帧集",
+        "多数据集分析与复核",
+        "板端转换与 ADB 部署",
     };
     for (int i = 0; i < 3; ++i) {
         auto* btn = new QToolButton(this);
@@ -256,7 +246,7 @@ QWidget* DatasetPanel::build_capture_page() {
     chips_layout_->setContentsMargins(0, 2, 0, 0);
     chips_layout_->setSpacing(6);
     chips_empty_label_ = new QLabel(
-        QStringLiteral("本次采集的帧集将自动加入「② 多数据集分析与复核」列表。"), chips_bar_);
+        QStringLiteral("本次采集的帧集将自动加入「多数据集分析与复核」列表。"), chips_bar_);
     set_label_role(chips_empty_label_, "muted");
     chips_layout_->addWidget(chips_empty_label_);
     chips_layout_->addStretch(1);
@@ -361,16 +351,9 @@ void DatasetPanel::set_step(int step_index) {
     if (step_index == 2 && deploy_widget_) {
         deploy_widget_->ensure_devices_loaded();
     }
-    update_step_badges();
 }
 
 void DatasetPanel::on_step_selected(int step_index) {
-    if (active_capture_ && step_index != 0) {
-        QMessageBox::information(this, QStringLiteral("正在采集帧集"),
-                                 QStringLiteral("请先等待当前无损视频采集结束或点击「停止采集」。"));
-        step_buttons_[0]->setChecked(true);
-        return;
-    }
     set_step(step_index);
 }
 
@@ -501,13 +484,27 @@ void DatasetPanel::finalize_capture(const std::shared_ptr<uv::calibration::Frame
                 .arg(QString::fromStdWString(dir.filename().wstring())));
         add_session_chip(dir, saved);
         if (analysis_widget_) {
-            analysis_widget_->add_paths({dir});
+            const auto [added, errs] = analysis_widget_->add_paths({dir});
+            if (added > 0) {
+                emit status_message(
+                    QStringLiteral("帧集已保存并自动加入分析列表：%1（%2 帧）")
+                        .arg(QString::fromStdWString(dir.filename().wstring()))
+                        .arg(saved),
+                    4000);
+            } else if (!errs.empty()) {
+                emit status_message(
+                    QStringLiteral("帧集已保存（分析进行中，未自动加入列表）：%1（%2 帧）")
+                        .arg(QString::fromStdWString(dir.filename().wstring()))
+                        .arg(saved),
+                    4000);
+            }
+        } else {
+            emit status_message(
+                QStringLiteral("帧集已保存：%1（%2 帧）")
+                    .arg(QString::fromStdWString(dir.filename().wstring()))
+                    .arg(saved),
+                4000);
         }
-        emit status_message(
-            QStringLiteral("帧集已保存并自动加入分析列表：%1（%2 帧）")
-                .arg(QString::fromStdWString(dir.filename().wstring()))
-                .arg(saved),
-            4000);
     }
     update_controls();
 }
@@ -526,7 +523,6 @@ void DatasetPanel::remove_session_chip(const std::filesystem::path& directory) {
         analysis_widget_->remove_path(directory);
     }
     rebuild_session_chips();
-    update_step_badges();
 }
 
 void DatasetPanel::rebuild_session_chips() {
@@ -554,7 +550,7 @@ void DatasetPanel::rebuild_session_chips() {
         auto* box = new QFrame(chips_bar_);
         set_widget_property(box, "role", "infoCard");
         auto* row = new QHBoxLayout(box);
-        row->setContentsMargins(6, 2, 4, 2);
+        row->setContentsMargins(8, 2, 4, 2);
         row->setSpacing(4);
         const QString name = QString::fromStdWString(chip.path.filename().wstring());
         auto* lbl = new QLabel(QStringLiteral("%1 (%2 帧)").arg(name).arg(chip.saved_frames), box);
@@ -562,11 +558,14 @@ void DatasetPanel::rebuild_session_chips() {
         auto* rm = new QToolButton(box);
         rm->setText(QStringLiteral("×"));
         rm->setAutoRaise(true);
+        rm->setFixedSize(18, 18);
+        rm->setCursor(Qt::PointingHandCursor);
+        set_button_role(rm, "chipClose");
         rm->setToolTip(QStringLiteral("从分析列表移除（不删除磁盘文件）"));
         const auto dir_copy = chip.path;
         connect(rm, &QToolButton::clicked, this, [this, dir_copy]() { remove_session_chip(dir_copy); });
-        row->addWidget(lbl);
-        row->addWidget(rm);
+        row->addWidget(lbl, 0, Qt::AlignVCenter);
+        row->addWidget(rm, 0, Qt::AlignVCenter);
         chips_layout_->addWidget(box);
     }
     chips_layout_->addStretch(1);
@@ -603,32 +602,7 @@ void DatasetPanel::update_controls() {
     capture_button_->setEnabled(capturing || stream_open_);
     capture_button_->setText(capturing ? QStringLiteral("停止采集") : QStringLiteral("开始采集无损帧集"));
     set_button_role(capture_button_, capturing ? "danger" : "primary");
-    go_analysis_button_->setEnabled(!capturing);
-
-    update_step_badges();
-}
-
-void DatasetPanel::update_step_badges() {
-    QString s0;
-    if (active_capture_) {
-        s0 = QStringLiteral("① 采集无损帧集  [采集中…]");
-    } else if (!session_captures_.empty()) {
-        s0 = QStringLiteral("① 采集无损帧集  [本次 %1 组]").arg(session_captures_.size());
-    } else {
-        s0 = QStringLiteral("① 采集无损帧集");
-    }
-    step_buttons_[0]->setText(s0);
-
-    if (analysis_widget_) {
-        const auto [badge, done] = analysis_widget_->status_badge_text();
-        step_buttons_[1]->setText(
-            QStringLiteral("② 多数据集分析与复核  [%1%2]").arg(done ? QStringLiteral("✓ ") : QString()).arg(badge));
-    }
-    if (deploy_widget_) {
-        const auto [badge, done] = deploy_widget_->status_badge_text();
-        step_buttons_[2]->setText(
-            QStringLiteral("③ 板端转换与 ADB 部署  [%1%2]").arg(done ? QStringLiteral("✓ ") : QString()).arg(badge));
-    }
+    go_analysis_button_->setEnabled(true);
 }
 
 }  // namespace uv::ui

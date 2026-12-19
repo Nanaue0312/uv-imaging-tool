@@ -184,6 +184,13 @@ QPushButton[buttonRole="danger"]:hover:!disabled {
     color: #ffffff;
 }
 
+QPushButton[buttonRole="success"]:disabled,
+QPushButton[buttonRole="danger"]:disabled {
+    background-color: #f8fafc;
+    color: #94a3b8;
+    border-color: #e2e8f0;
+}
+
 QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit, QPlainTextEdit {
     background-color: #ffffff;
     color: #0f172a;
@@ -675,6 +682,32 @@ QToolButton[stepTab="true"]:checked {
     background-color: #2563eb;
     color: #ffffff;
     border-color: #2563eb;
+}
+
+QToolButton[buttonRole="chipClose"] {
+    background-color: transparent;
+    color: #64748b;
+    border: none;
+    border-radius: 9px;
+    padding: 0px;
+    font-size: 14px;
+    font-weight: 500;
+    outline: none;
+}
+
+QToolButton[buttonRole="chipClose"]:hover:!disabled {
+    background-color: #fee2e2;
+    color: #dc2626;
+}
+
+QToolButton[buttonRole="chipClose"]:pressed:!disabled {
+    background-color: #fecaca;
+    color: #b91c1c;
+}
+
+QToolButton[buttonRole="chipClose"]:disabled {
+    background-color: transparent;
+    color: #cbd5e1;
 }
 )QSS");
 }

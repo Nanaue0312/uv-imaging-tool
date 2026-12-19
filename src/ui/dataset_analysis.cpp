@@ -383,7 +383,7 @@ DatasetAnalysisWidget::DatasetAnalysisWidget(const std::filesystem::path& output
     save_button_ = new QPushButton(QStringLiteral("保存为 NPZ…"), review_card);
     connect(save_button_, &QPushButton::clicked, this, &DatasetAnalysisWidget::on_save_npz);
 
-    forward_button_ = new QPushButton(QStringLiteral("下一步：转换与上传 →"), review_card);
+    forward_button_ = new QPushButton(QStringLiteral("发送到板端部署 →"), review_card);
     set_button_role(forward_button_, "primary");
     connect(forward_button_, &QPushButton::clicked, this, &DatasetAnalysisWidget::on_forward_to_deploy);
 
@@ -821,11 +821,17 @@ void DatasetAnalysisWidget::on_analysis_finished() {
     manual_undo_stack_.clear();
     manual_region_checked_.clear();
 
+    if (!result_->candidates.empty()) {
+        set_datasets_collapsed(true);
+    }
     canvas_->set_result(reference_rgb_, *result_);
     rebuild_candidate_list_preserving_state();
     if (items_->count() > 0) {
-        set_datasets_collapsed(true);
+        items_->blockSignals(true);
         items_->setCurrentRow(0);
+        items_->blockSignals(false);
+        canvas_->highlight_candidate(0);
+        update_detail_for_row(0);
     }
 
     QString summary;
@@ -933,7 +939,10 @@ void DatasetAnalysisWidget::rebuild_candidate_list_preserving_state() {
     items_->blockSignals(false);
     on_kind_filter_changed();
     if (prev_row >= 0 && prev_row < items_->count()) {
+        items_->blockSignals(true);
         items_->setCurrentRow(prev_row);
+        items_->blockSignals(false);
+        update_detail_for_row(prev_row);
     }
     on_selection_changed();
 }
@@ -1084,13 +1093,8 @@ void DatasetAnalysisWidget::on_item_double_clicked(QListWidgetItem* item) {
     }
 }
 
-void DatasetAnalysisWidget::on_row_changed(int row) {
+void DatasetAnalysisWidget::update_detail_for_row(int row) {
     if (result_.has_value() && row >= 0 && row < static_cast<int>(combined_candidates_.size())) {
-        if (auto_focus_check_->isChecked()) {
-            canvas_->focus_candidate(row, 4.0);
-        } else {
-            canvas_->highlight_candidate(row);
-        }
         const auto& c = combined_candidates_[static_cast<size_t>(row)];
         QStringList lvs;
         for (size_t k = 0; k < c.centers.size() && k < c.backgrounds.size(); ++k) {
@@ -1110,6 +1114,17 @@ void DatasetAnalysisWidget::on_row_changed(int row) {
     } else {
         detail_label_->setText(QStringLiteral("选中候选后可在此查看中心/背景灰度及检出依据（双击列表项放大查看）。"));
     }
+}
+
+void DatasetAnalysisWidget::on_row_changed(int row) {
+    if (result_.has_value() && row >= 0 && row < static_cast<int>(combined_candidates_.size())) {
+        if (auto_focus_check_->isChecked()) {
+            canvas_->focus_candidate(row, 4.0);
+        } else {
+            canvas_->highlight_candidate(row);
+        }
+    }
+    update_detail_for_row(row);
 }
 
 void DatasetAnalysisWidget::on_select_recommended() {
@@ -1319,7 +1334,7 @@ std::pair<QString, bool> DatasetAnalysisWidget::status_badge_text() const {
 void DatasetAnalysisWidget::on_preview_effect() {
     auto asset = selected_asset();
     if (!asset.has_value()) return;
-    FlatfieldReplayDialog dlg(this, asset, reference_rgb_);
+    FlatfieldReplayDialog dlg(this, asset, reference_rgb_, output_root_);
     dlg.exec();
 }
 

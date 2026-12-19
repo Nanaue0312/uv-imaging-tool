@@ -6,6 +6,7 @@
 #include "calibration/frame_capture.h"
 #include "core/npz_io.h"
 #include "core/region_table.h"
+#include "media/ffmpeg_decoder.h"
 
 #include <nlohmann/json.hpp>
 
@@ -306,6 +307,303 @@ TEST_CASE("M2 Flatfield scan_datasets detects bright/dark/soft defects and apply
     std::filesystem::remove_all(root);
 }
 
+TEST_CASE("M2 Flatfield 3-level scan repairs large linear bright spot with gain below 0.75 without holes",
+          "[m2][flatfield]") {
+    const auto root = make_temp_dir("bright_gain");
+    auto write_level = [&](const std::string& name, uint8_t bg) {
+        const auto dir = root / name;
+        std::filesystem::create_directories(dir);
+        constexpr int w = 320;
+        constexpr int h = 240;
+        constexpr int cx = 160;
+        constexpr int cy = 120;
+        constexpr int num_frames = 5;
+        nlohmann::json frames = nlohmann::json::array();
+
+        for (int f = 0; f < num_frames; ++f) {
+            std::vector<uint8_t> rgb(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, bg);
+            // Large 42x24 linear bright patch (bbox > 32px) with core at ~1.45x background
+            // (true gain ~0.69 < 0.75) and soft outer skirt tapering to 1.0x.
+            for (int y = cy - 12; y <= cy + 11; ++y) {
+                for (int x = cx - 21; x <= cx + 20; ++x) {
+                    const double nx = (static_cast<double>(x - cx) / 21.0);
+                    const double ny = (static_cast<double>(y - cy) / 12.0);
+                    const double r = std::sqrt(nx * nx + ny * ny);
+                    if (r >= 1.0) continue;
+                    // Flat ~1.45x plateau inside r <= 0.45, smooth taper outside
+                    double mult = 1.45;
+                    if (r > 0.45) {
+                        const double t = (r - 0.45) / 0.55;
+                        mult = 1.0 + 0.45 * (1.0 - t);
+                    }
+                    const uint8_t v = static_cast<uint8_t>(std::clamp<int>(
+                        static_cast<int>(std::lround(static_cast<double>(bg) * mult)), 0, 255));
+                    const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 3u;
+                    rgb[idx] = rgb[idx + 1] = rgb[idx + 2] = v;
+                }
+            }
+
+            char fname[64];
+            std::snprintf(fname, sizeof(fname), "frame-%06d.bmp", f + 1);
+            const int row_stride = w * 3;
+            const int pad = (4 - (row_stride % 4)) % 4;
+            const int bmp_stride = row_stride + pad;
+            const uint32_t pixel_bytes = static_cast<uint32_t>(bmp_stride) * static_cast<uint32_t>(h);
+            const uint32_t file_size = 54u + pixel_bytes;
+            std::vector<uint8_t> bmp(file_size, 0);
+            bmp[0] = 'B';
+            bmp[1] = 'M';
+            auto put32 = [&](size_t off, uint32_t v) {
+                bmp[off] = static_cast<uint8_t>(v & 0xFFu);
+                bmp[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+                bmp[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+                bmp[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+            };
+            auto put16 = [&](size_t off, uint16_t v) {
+                bmp[off] = static_cast<uint8_t>(v & 0xFFu);
+                bmp[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+            };
+            put32(2, file_size);
+            put32(10, 54);
+            put32(14, 40);
+            put32(18, static_cast<uint32_t>(w));
+            put32(22, static_cast<uint32_t>(h));
+            put16(26, 1);
+            put16(28, 24);
+            put32(34, pixel_bytes);
+            uint8_t* dst_base = bmp.data() + 54;
+            for (int y = 0; y < h; ++y) {
+                const uint8_t* src_row = rgb.data() + static_cast<size_t>(h - 1 - y) * static_cast<size_t>(row_stride);
+                uint8_t* dst_row = dst_base + static_cast<size_t>(y) * static_cast<size_t>(bmp_stride);
+                for (int x = 0; x < w; ++x) {
+                    dst_row[x * 3 + 0] = src_row[x * 3 + 2];
+                    dst_row[x * 3 + 1] = src_row[x * 3 + 1];
+                    dst_row[x * 3 + 2] = src_row[x * 3 + 0];
+                }
+            }
+            uv::calibration::atomic_write_bytes(dir / fname, bmp, /*sync=*/false, /*overwrite=*/true);
+            frames.push_back({{"file", fname}, {"sequence", f + 1}, {"elapsed", f * 0.033}});
+        }
+        nlohmann::json meta = {
+            {"version", 1},
+            {"duration", 1.0},
+            {"source_kind", "usb"},
+            {"source_identity", "usb:test-cam"},
+            {"error", nullptr},
+            {"frames", frames},
+            {"stats", {{"saved_frames", num_frames}}},
+        };
+        uv::calibration::atomic_write_text(dir / "capture.json", meta.dump(2), /*sync=*/false, /*overwrite=*/true);
+        return dir;
+    };
+
+    const auto ds1 = write_level("lvl_040", 40);
+    const auto ds2 = write_level("lvl_080", 80);
+    const auto ds3 = write_level("lvl_140", 140);
+
+    const auto scan_out = uv::calibration::scan_datasets({ds1, ds2, ds3}, true, true, 5);
+    bool found_soft = false;
+    for (const auto& c : scan_out.result.candidates) {
+        if (c.kind == "soft" && std::abs(c.x - 160) <= 22 && std::abs(c.y - 120) <= 13) {
+            found_soft = true;
+        }
+    }
+    REQUIRE(found_soft);
+
+    const auto& asset = scan_out.result.asset;
+    std::map<std::pair<int, int>, size_t> lookup;
+    for (size_t i = 0; i < asset.x.size(); ++i) {
+        lookup[{asset.x[i], asset.y[i]}] = i;
+    }
+
+    // Every pixel in asset must be board-legal (interpolate=1 or gain in [0.75, 1.80] and |bias| <= 64).
+    for (size_t i = 0; i < asset.x.size(); ++i) {
+        const uint8_t interp = asset.interpolate.empty() ? 0 : asset.interpolate[i];
+        if (interp == 0) {
+            REQUIRE(asset.gain[i] >= 0.75f);
+            REQUIRE(asset.gain[i] <= 1.8f);
+            REQUIRE(std::abs(asset.bias[i]) <= 64.0f);
+        } else {
+            REQUIRE(interp == 1);
+        }
+    }
+
+    // Every core pixel (r <= 0.45) must be covered (no holes), and core pixels with unconstrained
+    // gain < 0.75 that have a 16 px donor are promoted to mode=1 interpolation.
+    int core_checked = 0;
+    int core_interp = 0;
+    for (int y = 120 - 12; y <= 120 + 11; ++y) {
+        for (int x = 160 - 21; x <= 160 + 20; ++x) {
+            const double nx = static_cast<double>(x - 160) / 21.0;
+            const double ny = static_cast<double>(y - 120) / 12.0;
+            if (std::sqrt(nx * nx + ny * ny) <= 0.45) {
+                ++core_checked;
+                REQUIRE(lookup.contains({x, y}));
+                const size_t idx = lookup.at({x, y});
+                const uint8_t interp = asset.interpolate.empty() ? 0 : asset.interpolate[idx];
+                if (interp == 1) {
+                    ++core_interp;
+                } else {
+                    REQUIRE(asset.gain[idx] >= 0.75f);
+                    REQUIRE(asset.gain[idx] <= 1.8f);
+                }
+            }
+        }
+    }
+    REQUIRE(core_checked > 50);
+    REQUIRE(core_interp > 0);
+
+    const auto ref = uv::calibration::load_reference_frame(ds3);
+    const auto corrected = uv::calibration::apply_asset_rgb(ref, asset);
+    int max_err = 0;
+    for (int y = 120 - 14; y <= 120 + 14; ++y) {
+        for (int x = 160 - 23; x <= 160 + 23; ++x) {
+            const int v = static_cast<int>(corrected.data[(static_cast<size_t>(y) * 320u + static_cast<size_t>(x)) * 3u]);
+            max_err = std::max(max_err, std::abs(v - 140));
+        }
+    }
+    REQUIRE(max_err <= 4);
+
+    std::filesystem::remove_all(root);
+}
+
+TEST_CASE("M2 Flatfield 3-level scan interpolates saturated core inside large bright spot without holes",
+          "[m2][flatfield]") {
+    const auto root = make_temp_dir("bright_sat_core");
+    auto write_level = [&](const std::string& name, uint8_t bg) {
+        const auto dir = root / name;
+        std::filesystem::create_directories(dir);
+        constexpr int w = 320;
+        constexpr int h = 240;
+        constexpr int cx = 160;
+        constexpr int cy = 120;
+        constexpr int num_frames = 5;
+        nlohmann::json frames = nlohmann::json::array();
+
+        for (int f = 0; f < num_frames; ++f) {
+            std::vector<uint8_t> rgb(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, bg);
+            // Large 42x20 soft bright patch (~1.3x)
+            for (int y = cy - 10; y <= cy + 9; ++y) {
+                for (int x = cx - 21; x <= cx + 20; ++x) {
+                    const double nx = static_cast<double>(x - cx) / 21.0;
+                    const double ny = static_cast<double>(y - cy) / 10.0;
+                    const double r = std::sqrt(nx * nx + ny * ny);
+                    if (r >= 1.0) continue;
+                    double mult = 1.30;
+                    if (r > 0.5) {
+                        const double t = (r - 0.5) / 0.5;
+                        mult = 1.0 + 0.30 * (1.0 - t);
+                    }
+                    const uint8_t v = static_cast<uint8_t>(std::clamp<int>(
+                        static_cast<int>(std::lround(static_cast<double>(bg) * mult)), 0, 255));
+                    const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 3u;
+                    rgb[idx] = rgb[idx + 1] = rgb[idx + 2] = v;
+                }
+            }
+            // 3x3 saturated/stuck hot core at (160, 120)
+            for (int y = cy - 1; y <= cy + 1; ++y) {
+                for (int x = cx - 1; x <= cx + 1; ++x) {
+                    const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 3u;
+                    rgb[idx] = rgb[idx + 1] = rgb[idx + 2] = 255;
+                }
+            }
+
+            char fname[64];
+            std::snprintf(fname, sizeof(fname), "frame-%06d.bmp", f + 1);
+            const int row_stride = w * 3;
+            const int pad = (4 - (row_stride % 4)) % 4;
+            const int bmp_stride = row_stride + pad;
+            const uint32_t pixel_bytes = static_cast<uint32_t>(bmp_stride) * static_cast<uint32_t>(h);
+            const uint32_t file_size = 54u + pixel_bytes;
+            std::vector<uint8_t> bmp(file_size, 0);
+            bmp[0] = 'B';
+            bmp[1] = 'M';
+            auto put32 = [&](size_t off, uint32_t v) {
+                bmp[off] = static_cast<uint8_t>(v & 0xFFu);
+                bmp[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+                bmp[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+                bmp[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+            };
+            auto put16 = [&](size_t off, uint16_t v) {
+                bmp[off] = static_cast<uint8_t>(v & 0xFFu);
+                bmp[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+            };
+            put32(2, file_size);
+            put32(10, 54);
+            put32(14, 40);
+            put32(18, static_cast<uint32_t>(w));
+            put32(22, static_cast<uint32_t>(h));
+            put16(26, 1);
+            put16(28, 24);
+            put32(34, pixel_bytes);
+            uint8_t* dst_base = bmp.data() + 54;
+            for (int y = 0; y < h; ++y) {
+                const uint8_t* src_row = rgb.data() + static_cast<size_t>(h - 1 - y) * static_cast<size_t>(row_stride);
+                uint8_t* dst_row = dst_base + static_cast<size_t>(y) * static_cast<size_t>(bmp_stride);
+                for (int x = 0; x < w; ++x) {
+                    dst_row[x * 3 + 0] = src_row[x * 3 + 2];
+                    dst_row[x * 3 + 1] = src_row[x * 3 + 1];
+                    dst_row[x * 3 + 2] = src_row[x * 3 + 0];
+                }
+            }
+            uv::calibration::atomic_write_bytes(dir / fname, bmp, /*sync=*/false, /*overwrite=*/true);
+            frames.push_back({{"file", fname}, {"sequence", f + 1}, {"elapsed", f * 0.033}});
+        }
+        nlohmann::json meta = {
+            {"version", 1},
+            {"duration", 1.0},
+            {"source_kind", "usb"},
+            {"source_identity", "usb:test-cam"},
+            {"error", nullptr},
+            {"frames", frames},
+            {"stats", {{"saved_frames", num_frames}}},
+        };
+        uv::calibration::atomic_write_text(dir / "capture.json", meta.dump(2), /*sync=*/false, /*overwrite=*/true);
+        return dir;
+    };
+
+    const auto ds1 = write_level("lvl_040", 40);
+    const auto ds2 = write_level("lvl_080", 80);
+    const auto ds3 = write_level("lvl_140", 140);
+
+    const auto scan_out = uv::calibration::scan_datasets({ds1, ds2, ds3}, true, true, 5);
+    const auto& asset = scan_out.result.asset;
+    REQUIRE(asset.has_interpolation());
+
+    std::map<std::pair<int, int>, size_t> lookup;
+    for (size_t i = 0; i < asset.x.size(); ++i) {
+        lookup[{asset.x[i], asset.y[i]}] = i;
+    }
+
+    // All 9 stuck hot pixels must be present and marked interpolate == 1
+    for (int y = 119; y <= 121; ++y) {
+        for (int x = 159; x <= 161; ++x) {
+            REQUIRE(lookup.contains({x, y}));
+            const size_t idx = lookup.at({x, y});
+            REQUIRE(asset.interpolate[idx] == 1);
+        }
+    }
+
+    // Verify 16-step board donor check passes when mapped to 1920x1080 coordinates
+    uv::core::FlatfieldAssetData as_1080 = asset;
+    as_1080.width = 1920;
+    as_1080.height = 1080;
+    REQUIRE_FALSE(uv::core::find_missing_board_donor(as_1080).has_value());
+
+    const auto ref = uv::calibration::load_reference_frame(ds3);
+    const auto corrected = uv::calibration::apply_asset_rgb(ref, asset);
+    int max_err = 0;
+    for (int y = 120 - 12; y <= 120 + 12; ++y) {
+        for (int x = 160 - 23; x <= 160 + 23; ++x) {
+            const int v = static_cast<int>(corrected.data[(static_cast<size_t>(y) * 320u + static_cast<size_t>(x)) * 3u]);
+            max_err = std::max(max_err, std::abs(v - 140));
+        }
+    }
+    REQUIRE(max_err <= 4);
+
+    std::filesystem::remove_all(root);
+}
+
 TEST_CASE("M2 Manual pixel marking merges into FlatfieldAssetData, applies inpainting, and compiles to UVCRGN1", "[m2][manual]") {
     // 1. Base 1920x1080 asset with 1 auto affine pixel
     uv::core::FlatfieldAssetData base;
@@ -597,4 +895,469 @@ TEST_CASE("M2 AdbClient SHA-256, device discovery, safe publish, and reload veri
     // Non-monotonic LUT must be rejected
     lut[100] = 50;
     REQUIRE_THROWS_AS(dac_adb.deploy_dac_lut(lut, devs[0]), uv::calibration::DeployError);
+}
+
+TEST_CASE("M2 AdbClient remove_region_binary backs up, removes, handles absent/non-regular, and guards reload",
+          "[m2][adb]") {
+    const std::string target = uv::calibration::kBoardRegionTarget;
+    const std::vector<uint8_t> original = {'U', 'V', 'C', 'R', 'G', 'N', '1', 0x42};
+    std::map<std::string, std::vector<uint8_t>> remote_fs;
+    std::string forced_kind;  // non-empty overrides target kind probe
+    bool saw_cp = false;
+    bool saw_rm = false;
+    bool service_restarted = false;
+    bool saw_absent_reload_guard = false;
+    bool force_table_changed = false;
+
+    uv::calibration::CommandRunner mock_runner = [&](const std::vector<std::string>& args, int) {
+        uv::calibration::CommandResult res;
+        res.exit_code = 0;
+
+        auto has = [&](const std::string& token) {
+            return std::find(args.begin(), args.end(), token) != args.end();
+        };
+        if (has("devices") && has("-l")) {
+            res.stdout_text =
+                "List of devices attached\n"
+                "SN-RM-01               device usb:1-2 product:rv1126 model:uvcam transport_id:12\n";
+            return res;
+        }
+        if (has("shell")) {
+            const std::string cmd = args.back();
+            if (cmd.find("elif [ -f ") != std::string::npos) {
+                if (!forced_kind.empty()) {
+                    res.stdout_text = forced_kind + "\n";
+                } else {
+                    res.stdout_text = remote_fs.count(target) ? "file\n" : "absent\n";
+                }
+                return res;
+            }
+            if (cmd.find("cp -p ") != std::string::npos) {
+                saw_cp = true;
+                const auto bak_pos = cmd.find(".bak");
+                const auto start_sp = cmd.rfind(' ', bak_pos);
+                const std::string bak_path = cmd.substr(start_sp + 1, (bak_pos + 4) - (start_sp + 1));
+                remote_fs[bak_path] = remote_fs.at(target);
+                res.stdout_text = "DEPLOY_OK\n";
+                return res;
+            }
+            if (cmd.find("rm -f ") != std::string::npos) {
+                saw_rm = true;
+                remote_fs.erase(target);
+                res.stdout_text = "DEPLOY_OK\n";
+                return res;
+            }
+            if (cmd.find("S21appinit") != std::string::npos) {
+                if (cmd.find("[ ! -e " + target + " ]") != std::string::npos &&
+                    cmd.find("sha256sum") == std::string::npos) {
+                    saw_absent_reload_guard = true;
+                }
+                if (force_table_changed) {
+                    res.stdout_text = "TABLE_CHANGED\n";
+                    return res;
+                }
+                if (cmd.find("restart") != std::string::npos) {
+                    service_restarted = true;
+                    res.stdout_text = "CAMERA_UP\n";
+                } else {
+                    res.stdout_text = "READY\n";
+                }
+                return res;
+            }
+        }
+        return res;
+    };
+
+    uv::calibration::AdbClient adb(mock_runner);
+    const auto devs = adb.devices();
+    REQUIRE(devs.size() == 1);
+
+    // 1. Existing file: creates exact .bak backup, removes target, verifies reload guard
+    remote_fs[target] = original;
+    const auto receipt = adb.remove_region_binary(devs[0]);
+    REQUIRE(saw_cp);
+    REQUIRE(saw_rm);
+    REQUIRE(receipt.removed);
+    REQUIRE(receipt.serial == "SN-RM-01");
+    REQUIRE(receipt.target == target);
+    REQUIRE(receipt.sha256.empty());
+    REQUIRE(receipt.backup.has_value());
+    REQUIRE(remote_fs.count(target) == 0);
+    REQUIRE(remote_fs.at(*receipt.backup) == original);
+    REQUIRE(receipt.recovery_command().find("mv -f") != std::string::npos);
+
+    REQUIRE_NOTHROW(adb.check_reload(devs[0], receipt));
+    REQUIRE(saw_absent_reload_guard);
+    REQUIRE_FALSE(service_restarted);
+    REQUIRE_NOTHROW(adb.reload_camera(devs[0], receipt));
+    REQUIRE(service_restarted);
+
+    // 2. Reload safety guards on removed receipt
+    auto bad_receipt = receipt;
+    bad_receipt.sha256 = uv::calibration::sha256_hex(original);
+    REQUIRE_THROWS_AS(adb.check_reload(devs[0], bad_receipt), uv::calibration::DeployError);
+
+    force_table_changed = true;
+    REQUIRE_THROWS_AS(adb.check_reload(devs[0], receipt), uv::calibration::DeployError);
+    force_table_changed = false;
+
+    // 3. Already absent: returns removed receipt without backup, skips cp/rm
+    saw_cp = false;
+    saw_rm = false;
+    const auto absent_receipt = adb.remove_region_binary(devs[0]);
+    REQUIRE(absent_receipt.removed);
+    REQUIRE_FALSE(absent_receipt.backup.has_value());
+    REQUIRE(absent_receipt.sha256.empty());
+    REQUIRE_FALSE(saw_cp);
+    REQUIRE_FALSE(saw_rm);
+
+    // 4. Non-regular / symlink target: throws and leaves target untouched
+    remote_fs[target] = original;
+    forced_kind = "other";
+    REQUIRE_THROWS_AS(adb.remove_region_binary(devs[0]), uv::calibration::DeployError);
+    REQUIRE(remote_fs.at(target) == original);
+    REQUIRE_FALSE(saw_cp);
+    REQUIRE_FALSE(saw_rm);
+}
+
+TEST_CASE("M2 RegionTable clamps compiled values and enforces firmware parameter bounds on parse",
+          "[m2][region_table]") {
+    auto recompute_crc = [](std::vector<uint8_t>& blob) {
+        blob[32] = blob[33] = blob[34] = blob[35] = 0;
+        uint32_t crc = 0xFFFFFFFFu;
+        for (uint8_t b : blob) {
+            crc ^= b;
+            for (int k = 0; k < 8; ++k) {
+                crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+            }
+        }
+        crc ^= 0xFFFFFFFFu;
+        blob[32] = static_cast<uint8_t>(crc & 0xFFu);
+        blob[33] = static_cast<uint8_t>((crc >> 8) & 0xFFu);
+        blob[34] = static_cast<uint8_t>((crc >> 16) & 0xFFu);
+        blob[35] = static_cast<uint8_t>((crc >> 24) & 0xFFu);
+    };
+    auto read_i16 = [](const std::vector<uint8_t>& b, size_t off) {
+        return static_cast<int16_t>(static_cast<uint16_t>(b[off]) | (static_cast<uint16_t>(b[off + 1]) << 8));
+    };
+    auto write_i16 = [](std::vector<uint8_t>& b, size_t off, int16_t v) {
+        const auto u = static_cast<uint16_t>(v);
+        b[off] = static_cast<uint8_t>(u & 0xFFu);
+        b[off + 1] = static_cast<uint8_t>((u >> 8) & 0xFFu);
+    };
+
+    const std::string serial = "TESTSERIAL01";
+    uv::core::FlatfieldAssetData asset;
+    asset.version = 2;
+    asset.width = uv::core::kRegionTableWidth;
+    asset.height = uv::core::kRegionTableHeight;
+    asset.domain = "decoded-full";
+    asset.geometry_confirmed = true;
+    asset.source_kind = "usb";
+    asset.source_identity = serial;
+    asset.x = {10, 20};
+    asset.y = {10, 20};
+    asset.gain = {0.60f, 2.20f};
+    asset.bias = {-80.0f, 80.0f};
+    asset.region = {1, 2};
+    asset.interpolate = {0, 0};
+
+    const auto compiled = uv::core::compile_region_table(asset, serial, "decoded-full", true, false, serial);
+    REQUIRE_NOTHROW(uv::core::parse_region_table(compiled));
+
+    const size_t entry0 = uv::core::kRegionTableHeaderSize + serial.size();
+    const size_t entry1 = entry0 + uv::core::kRegionTableEntrySize;
+    REQUIRE(read_i16(compiled, entry0 + 4) == uv::core::kRegionTableMinGainQ12);
+    REQUIRE(read_i16(compiled, entry0 + 6) == uv::core::kRegionTableMinBiasQ6);
+    REQUIRE(read_i16(compiled, entry1 + 4) == uv::core::kRegionTableMaxGainQ12);
+    REQUIRE(read_i16(compiled, entry1 + 6) == uv::core::kRegionTableMaxBiasQ6);
+
+    // gain_q12 = 3071 (< 0.75) must be rejected
+    {
+        auto bad = compiled;
+        write_i16(bad, entry0 + 4, 3071);
+        recompute_crc(bad);
+        REQUIRE_THROWS_AS(uv::core::parse_region_table(bad), std::invalid_argument);
+    }
+    // gain_q12 = 7373 (> 1.80) must be rejected
+    {
+        auto bad = compiled;
+        write_i16(bad, entry0 + 4, 7373);
+        recompute_crc(bad);
+        REQUIRE_THROWS_AS(uv::core::parse_region_table(bad), std::invalid_argument);
+    }
+    // bias_q6 = -4097 (< -64) must be rejected
+    {
+        auto bad = compiled;
+        write_i16(bad, entry0 + 6, -4097);
+        recompute_crc(bad);
+        REQUIRE_THROWS_AS(uv::core::parse_region_table(bad), std::invalid_argument);
+    }
+    // non-zero padding byte must be rejected
+    {
+        auto bad = compiled;
+        bad[entry0 + 9] = 1;
+        recompute_crc(bad);
+        REQUIRE_THROWS_AS(uv::core::parse_region_table(bad), std::invalid_argument);
+    }
+}
+
+TEST_CASE("M2 DeployReceipt recovery_command prefixes comments with # for shell execution", "[m2][adb]") {
+    auto split_lines = [](const std::string& text) {
+        std::vector<std::string> lines;
+        size_t start = 0;
+        while (start <= text.size()) {
+            const size_t nl = text.find('\n', start);
+            if (nl == std::string::npos) {
+                lines.push_back(text.substr(start));
+                break;
+            }
+            lines.push_back(text.substr(start, nl - start));
+            start = nl + 1;
+        }
+        return lines;
+    };
+
+    const std::string serial = "SN-TEST-01";
+    const std::string target = "/userdata/regions_1920x1080.bin";
+    const std::string backup = "/userdata/.regions_1920x1080.abc.bak";
+    const std::string prefix = "adb -s " + serial + " shell ";
+
+    SECTION("deployed with backup") {
+        uv::calibration::DeployReceipt rec{serial, backup, target, "deadbeef", /*removed=*/false};
+        const auto lines = split_lines(rec.recovery_command());
+        REQUIRE(lines.size() == 3);
+        REQUIRE(lines[0].rfind("# ", 0) == 0);
+        REQUIRE(lines[1].rfind("# ", 0) == 0);
+        REQUIRE(lines[2] == prefix + "mv -f " + backup + " " + target);
+        REQUIRE(lines[2][0] != '#');
+    }
+
+    SECTION("deployed without backup") {
+        uv::calibration::DeployReceipt rec{serial, std::nullopt, target, "deadbeef", /*removed=*/false};
+        const auto lines = split_lines(rec.recovery_command());
+        REQUIRE(lines.size() == 2);
+        REQUIRE(lines[0].rfind("# ", 0) == 0);
+        REQUIRE(lines[1] == prefix + "rm -f " + target);
+        REQUIRE(lines[1][0] != '#');
+    }
+
+    SECTION("removed with backup") {
+        uv::calibration::DeployReceipt rec{serial, backup, target, "", /*removed=*/true};
+        const auto lines = split_lines(rec.recovery_command());
+        REQUIRE(lines.size() == 3);
+        REQUIRE(lines[0].rfind("# ", 0) == 0);
+        REQUIRE(lines[1].rfind("# ", 0) == 0);
+        REQUIRE(lines[2] == prefix + "mv -f " + backup + " " + target);
+        REQUIRE(lines[2][0] != '#');
+    }
+
+    SECTION("removed without backup") {
+        uv::calibration::DeployReceipt rec{serial, std::nullopt, target, "", /*removed=*/true};
+        const std::string text = rec.recovery_command();
+        const auto lines = split_lines(text);
+        REQUIRE(lines.size() == 1);
+        REQUIRE(lines[0].rfind("# ", 0) == 0);
+        REQUIRE(text.find("rm -f") == std::string::npos);
+        REQUIRE(text.find("mv -f") == std::string::npos);
+    }
+}
+
+TEST_CASE("M2 AdbClient pull_region_binary pulls regular file and rejects absent/non-regular/offline",
+          "[m2][adb]") {
+    const std::string target = uv::calibration::kBoardRegionTarget;
+    const std::vector<uint8_t> original = {'U', 'V', 'C', 'R', 'G', 'N', '1', 0x42, 0x7F};
+    std::map<std::string, std::vector<uint8_t>> remote_fs;
+    std::string forced_kind;
+
+    uv::calibration::CommandRunner mock_runner = [&](const std::vector<std::string>& args, int) {
+        uv::calibration::CommandResult res;
+        res.exit_code = 0;
+
+        auto has = [&](const std::string& token) {
+            return std::find(args.begin(), args.end(), token) != args.end();
+        };
+        if (has("devices") && has("-l")) {
+            res.stdout_text =
+                "List of devices attached\n"
+                "SN-PULL-01             device usb:1-3 product:rv1126 model:uvcam transport_id:15\n";
+            return res;
+        }
+        if (has("shell")) {
+            const std::string cmd = args.back();
+            if (cmd.find("elif [ -f ") != std::string::npos) {
+                if (!forced_kind.empty()) {
+                    res.stdout_text = forced_kind + "\n";
+                } else {
+                    res.stdout_text = remote_fs.count(target) ? "file\n" : "absent\n";
+                }
+                return res;
+            }
+        }
+        if (has("pull")) {
+            const auto it = std::find(args.begin(), args.end(), "pull");
+            REQUIRE(it + 2 < args.end());
+            const std::string remote_path = *(it + 1);
+            const std::string local_path = *(it + 2);
+            const auto& bytes = remote_fs.at(remote_path);
+            std::ofstream ofs(local_path, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            return res;
+        }
+        return res;
+    };
+
+    uv::calibration::AdbClient adb(mock_runner);
+    const auto devs = adb.devices();
+    REQUIRE(devs.size() == 1);
+
+    // 1. Regular file present: returns exact bytes
+    remote_fs[target] = original;
+    const auto pulled = adb.pull_region_binary(devs[0]);
+    REQUIRE(pulled == original);
+
+    // 2. Absent file: throws DeployError
+    remote_fs.erase(target);
+    REQUIRE_THROWS_AS(adb.pull_region_binary(devs[0]), uv::calibration::DeployError);
+
+    // 3. Symlink / non-regular file: throws DeployError
+    remote_fs[target] = original;
+    forced_kind = "other";
+    REQUIRE_THROWS_AS(adb.pull_region_binary(devs[0]), uv::calibration::DeployError);
+    forced_kind.clear();
+
+    // 4. Offline / mismatched device: throws DeployError
+    uv::calibration::AdbDevice other{"OTHER-SN", "transport_id:99"};
+    REQUIRE_THROWS_AS(adb.pull_region_binary(other), uv::calibration::DeployError);
+}
+
+TEST_CASE("M2 decode_region_table_to_asset decodes affine/interpolated entries and previews via apply_asset_rgb",
+          "[m2][region_table]") {
+    const std::string serial = "TESTDECODE01";
+    uv::core::FlatfieldAssetData asset;
+    asset.version = 2;
+    asset.width = uv::core::kRegionTableWidth;
+    asset.height = uv::core::kRegionTableHeight;
+    asset.domain = "decoded-full";
+    asset.geometry_confirmed = true;
+    asset.source_kind = "usb";
+    asset.source_identity = serial;
+    asset.x = {10, 20};
+    asset.y = {12, 24};
+    asset.gain = {1.25f, 1.0f};
+    asset.bias = {-12.5f, 0.0f};
+    asset.region = {1, 2};
+    asset.interpolate = {0, 1};
+
+    const auto compiled = uv::core::compile_region_table(asset, serial, "decoded-full", true, false, serial);
+    const auto decoded = uv::core::decode_region_table_to_asset(compiled);
+
+    REQUIRE(decoded.version == 2);
+    REQUIRE(decoded.width == uv::core::kRegionTableWidth);
+    REQUIRE(decoded.height == uv::core::kRegionTableHeight);
+    REQUIRE(decoded.domain == "decoded-full");
+    REQUIRE(decoded.source_kind == "bin");
+    REQUIRE(decoded.source_identity == serial);
+    REQUIRE(decoded.geometry_confirmed);
+    REQUIRE(decoded.x == asset.x);
+    REQUIRE(decoded.y == asset.y);
+    REQUIRE(decoded.interpolate == asset.interpolate);
+    REQUIRE(decoded.gain.size() == 2);
+    REQUIRE(decoded.bias.size() == 2);
+    REQUIRE(std::abs(decoded.gain[0] - asset.gain[0]) <= (1.0f / 4096.0f));
+    REQUIRE(std::abs(decoded.bias[0] - asset.bias[0]) <= (1.0f / 64.0f));
+    REQUIRE(std::abs(decoded.gain[1] - 1.0f) <= (1.0f / 4096.0f));
+    REQUIRE(std::abs(decoded.bias[1] - 0.0f) <= (1.0f / 64.0f));
+
+    // Apply decoded asset on a 1920x1080 RGB frame
+    uv::calibration::ImageRgb8 frame;
+    frame.width = uv::core::kRegionTableWidth;
+    frame.height = uv::core::kRegionTableHeight;
+    frame.data.assign(static_cast<size_t>(frame.width) * static_cast<size_t>(frame.height) * 3u, 100);
+    // Make interpolated pixel clearly distinct from surrounding background
+    const size_t interp_off = (static_cast<size_t>(24) * static_cast<size_t>(frame.width) + 20u) * 3u;
+    frame.data[interp_off + 0] = 240;
+    frame.data[interp_off + 1] = 240;
+    frame.data[interp_off + 2] = 240;
+
+    const auto corrected = uv::calibration::apply_asset_rgb(frame, decoded, decoded.domain);
+    const size_t affine_off = (static_cast<size_t>(12) * static_cast<size_t>(frame.width) + 10u) * 3u;
+    REQUIRE(corrected.data[affine_off] != frame.data[affine_off]);
+    REQUIRE(corrected.data[interp_off] != frame.data[interp_off]);
+
+    // Corrupted/truncated blob must throw std::invalid_argument
+    std::vector<uint8_t> truncated(compiled.begin(), compiled.begin() + 16);
+    REQUIRE_THROWS_AS(uv::core::decode_region_table_to_asset(truncated), std::invalid_argument);
+    auto bad_crc = compiled;
+    bad_crc.back() ^= 0xFFu;
+    REQUIRE_THROWS_AS(uv::core::decode_region_table_to_asset(bad_crc), std::invalid_argument);
+}
+
+TEST_CASE("M2 Video frame extraction applies decoded UVCRGN1 .bin cleanly across frames",
+          "[m2][video][region_table]") {
+    const auto root = make_temp_dir("video_bin_preview");
+    const auto cap_dir = root / "20261219_154900_preview";
+    constexpr int w = uv::core::kRegionTableWidth;
+    constexpr int h = uv::core::kRegionTableHeight;
+
+    {
+        uv::calibration::FrameCapture cap(cap_dir, 2.0, "usb", "TESTVID01", 8);
+        cap.start();
+        std::vector<uint8_t> frame1(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, 100);
+        std::vector<uint8_t> frame2(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, 140);
+        const auto t0 = std::chrono::steady_clock::now();
+        REQUIRE(cap.submit_rgb(frame1.data(), w, h, w * 3, 1, t0));
+        REQUIRE(cap.submit_rgb(frame2.data(), w, h, w * 3, 2, t0 + std::chrono::milliseconds(33)));
+        cap.finish();
+        cap.wait();
+        REQUIRE(cap.saved_count() == 2);
+    }
+
+    const auto manifest_path = cap_dir / "capture.json";
+    std::ifstream ifs(manifest_path);
+    nlohmann::json manifest;
+    ifs >> manifest;
+    const auto video_path = cap_dir / manifest.at("video").get<std::string>();
+    REQUIRE(std::filesystem::is_regular_file(video_path));
+
+    const std::string serial = "TESTVID01";
+    uv::core::FlatfieldAssetData asset;
+    asset.version = 2;
+    asset.width = w;
+    asset.height = h;
+    asset.domain = "decoded-full";
+    asset.geometry_confirmed = true;
+    asset.source_kind = "usb";
+    asset.source_identity = serial;
+    asset.x = {100};
+    asset.y = {100};
+    asset.gain = {1.25f};
+    asset.bias = {-10.0f};
+    asset.region = {1};
+    asset.interpolate = {0};
+
+    const auto compiled = uv::core::compile_region_table(asset, serial, "decoded-full", true, false, serial);
+    const auto decoded_asset = uv::core::decode_region_table_to_asset(compiled);
+
+    const auto f1 = uv::media::FfmpegDecoder::extract_frame_rgb(video_path, 1);
+    const auto f2 = uv::media::FfmpegDecoder::extract_frame_rgb(video_path, 2);
+    REQUIRE(f1.has_value());
+    REQUIRE(f2.has_value());
+    REQUIRE(f1->width == w);
+    REQUIRE(f1->height == h);
+    REQUIRE(f1->channels == 3);
+    REQUIRE(f2->channels == 3);
+
+    const size_t px_off = (static_cast<size_t>(100) * static_cast<size_t>(w) + 100u) * 3u;
+    uv::calibration::ImageRgb8 rgb1{f1->width, f1->height, f1->data};
+    uv::calibration::ImageRgb8 rgb2{f2->width, f2->height, f2->data};
+    const auto out1 = uv::calibration::apply_asset_rgb(rgb1, decoded_asset, decoded_asset.domain);
+    const auto out2 = uv::calibration::apply_asset_rgb(rgb2, decoded_asset, decoded_asset.domain);
+
+    REQUIRE(out1.data[px_off] != rgb1.data[px_off]);
+    REQUIRE(out2.data[px_off] != rgb2.data[px_off]);
+    REQUIRE(out1.data[px_off] != out2.data[px_off]);
+
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
 }

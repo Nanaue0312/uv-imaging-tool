@@ -34,6 +34,10 @@ constexpr int kBlackDecodedFull = 0;
 constexpr int kWhiteDecodedFull = 255;
 constexpr int kBlackYLimited = 16;
 constexpr int kWhiteYLimited = 235;
+constexpr double kMinAffineGain = 0.75;        // matches board firmware gain_q12 >= 3072
+constexpr double kMaxAffineGain = 1.8;         // matches board firmware gain_q12 <= 7372
+constexpr double kMinLinearDetectGain = 0.55;  // allow detecting bright linear cores < 0.75 for region acceptance
+constexpr double kMaxAffineBias = 64.0;        // matches board firmware bias_q6 in [-4096, +4096]
 
 void check_cancel(const CancelCallback& cancel) {
     if (cancel && cancel()) {
@@ -1046,6 +1050,7 @@ std::vector<std::vector<float>> ring_background(const std::vector<LevelStats>& l
 
 struct AffineFitResult {
     std::vector<uint8_t> ok;
+    std::vector<uint8_t> linear_ok;
     std::vector<float> gain;
     std::vector<float> bias;
 };
@@ -1058,6 +1063,7 @@ AffineFitResult fit_affine(const std::vector<std::vector<float>>& f,
     const size_t P = L > 0 ? f[0].size() : 0;
     AffineFitResult res;
     res.ok.assign(P, 0);
+    res.linear_ok.assign(P, 0);
     res.gain.assign(P, 1.0f);
     res.bias.assign(P, 0.0f);
 
@@ -1122,10 +1128,35 @@ AffineFitResult fit_affine(const std::vector<std::vector<float>>& f,
             }
         }
 
-        res.gain[p] = static_cast<float>(gain);
-        res.bias[p] = static_cast<float>(bias);
-        res.ok[p] = (valid_cnt >= 2 && monotone && denom >= 64.0 && gain >= 0.75 &&
-                     gain <= 1.8 && std::abs(bias) <= 64.0 && max_err <= 4.0) ? 1 : 0;
+        const bool valid_stats = (valid_cnt >= 2 && monotone && denom >= 64.0);
+        if (valid_stats && gain >= kMinAffineGain && gain <= kMaxAffineGain &&
+            std::abs(bias) <= kMaxAffineBias && max_err <= 4.0) {
+            res.gain[p] = static_cast<float>(gain);
+            res.bias[p] = static_cast<float>(bias);
+            res.ok[p] = 1;
+            res.linear_ok[p] = 1;
+        } else if (valid_stats && gain >= kMinLinearDetectGain && gain <= kMaxAffineGain &&
+                   std::abs(bias) <= kMaxAffineBias && max_err <= 4.0) {
+            res.linear_ok[p] = 1;
+            const double c_gain = std::clamp(gain, kMinAffineGain, kMaxAffineGain);
+            const double c_bias = std::clamp(ym - c_gain * xm, -kMaxAffineBias, kMaxAffineBias);
+            double c_err = 0.0;
+            for (size_t l = 0; l < L; ++l) {
+                const float fv = f[l][p];
+                const float bv = b[l][p];
+                if (fv > lo_lim && fv < hi_lim && bv > lo_lim && bv < hi_lim) {
+                    c_err = std::max(c_err, std::abs(static_cast<double>(fv) * c_gain + c_bias - static_cast<double>(bv)));
+                }
+            }
+            res.gain[p] = static_cast<float>(c_gain);
+            res.bias[p] = static_cast<float>(c_bias);
+            res.ok[p] = (c_err <= 4.0) ? 1 : 0;
+        } else {
+            res.gain[p] = static_cast<float>(std::clamp(gain, kMinAffineGain, kMaxAffineGain));
+            res.bias[p] = static_cast<float>(std::clamp(bias, -kMaxAffineBias, kMaxAffineBias));
+            res.ok[p] = 0;
+            res.linear_ok[p] = 0;
+        }
     }
     return res;
 }
@@ -1381,7 +1412,10 @@ SingleLevelAffineOut single_level_affine_1d(const std::vector<float>& f_med,
         const float fm = f_med[i];
         const float bm = b_med[i];
         const bool lit = (bm >= 16.0f) && (fm >= 16.0f);
-        const float raw_gain = lit ? std::clamp(bm / std::max(fm, 1.0f), 0.75f, 1.8f) : 1.0f;
+        const float raw_gain = lit ? std::clamp(bm / std::max(fm, 1.0f),
+                                                static_cast<float>(kMinAffineGain),
+                                                static_cast<float>(kMaxAffineGain))
+                                   : 1.0f;
         const float raw_bias = std::clamp(bm - raw_gain * fm, -64.0f, 64.0f);
         const float residual = std::abs(bm - (raw_gain * fm + raw_bias));
         const bool fill = compact && (residual > 8.0f);
@@ -1517,6 +1551,8 @@ cv::Mat harmonic_background(const cv::Mat& f_med_roi, const cv::Mat& mask_roi, c
 }
 
 struct HaloExpanded {
+    cv::Rect roi;
+    cv::Mat expanded_mask;
     std::vector<int32_t> ex;
     std::vector<int32_t> ey;
     std::vector<std::vector<float>> f_exp;
@@ -1758,7 +1794,78 @@ std::optional<HaloExpanded> expand_region_halo(const std::vector<LevelStats>& le
         out.f_ref_exp = column_medians(out.f_exp);
     }
 
+    out.roi = roi;
+    out.expanded_mask = std::move(expanded_mask);
     return out;
+}
+
+bool has_safe_local_donor(int px,
+                          int py,
+                          int w,
+                          int h,
+                          const cv::Mat& mask_roi_mat,
+                          const cv::Rect& mask_roi,
+                          const cv::Mat& claimed,
+                          const cv::Mat& edge) {
+    constexpr int kDirs[8][2] = {
+        {1, 0}, {-1, 0}, {0, 1}, {0, -1},
+        {1, 1}, {1, -1}, {-1, 1}, {-1, -1},
+    };
+    for (const auto& d : kDirs) {
+        for (int step = 1; step <= 16; ++step) {
+            const int xx = px + step * d[0];
+            const int yy = py + step * d[1];
+            if (xx < 0 || xx >= w || yy < 0 || yy >= h) {
+                break;
+            }
+            const bool in_mask =
+                (xx >= mask_roi.x && xx < mask_roi.x + mask_roi.width &&
+                 yy >= mask_roi.y && yy < mask_roi.y + mask_roi.height &&
+                 mask_roi_mat.ptr<uint8_t>(yy - mask_roi.y)[xx - mask_roi.x] != 0);
+            if (!in_mask && claimed.ptr<uint8_t>(yy)[xx] == 0 && edge.ptr<uint8_t>(yy)[xx] == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool is_uncompensable_pixel(const std::vector<std::vector<float>>& f_mat,
+                            const std::vector<std::vector<float>>& b_mat,
+                            size_t idx,
+                            float fb_gain,
+                            float fb_bias,
+                            int black,
+                            int white) {
+    const float lo_lim = static_cast<float>(black + 3);
+    const float hi_lim = static_cast<float>(white - 3);
+    const float blk_f = static_cast<float>(black);
+    const float wht_f = static_cast<float>(white);
+    for (size_t l = 0; l < f_mat.size(); ++l) {
+        const float bv = b_mat[l][idx];
+        if (bv <= lo_lim || bv >= hi_lim) {
+            continue;
+        }
+        const float fv = f_mat[l][idx];
+        if (fv <= lo_lim || fv >= hi_lim) {
+            return true;
+        }
+        const float pred = std::clamp(fv * fb_gain + fb_bias, blk_f, wht_f);
+        if (std::abs(bv - pred) > 8.0f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::pair<float, float> raw_clamped_affine(float fm, float bm) {
+    const bool lit = (bm >= 16.0f) && (fm >= 16.0f);
+    const float raw_gain = lit ? std::clamp(bm / std::max(fm, 1.0f),
+                                            static_cast<float>(kMinAffineGain),
+                                            static_cast<float>(kMaxAffineGain))
+                               : 1.0f;
+    const float raw_bias = std::clamp(bm - raw_gain * fm, -64.0f, 64.0f);
+    return {raw_gain, raw_bias};
 }
 
 struct ChunkData {
@@ -2069,7 +2176,7 @@ RegionsResult analyze_regions(const std::vector<LevelStats>& levels,
                 auto fit = fit_affine(f, b, black, white);
                 auto keep = compute_keep_temporal();
                 for (size_t i = 0; i < NP; ++i) {
-                    if (fit.ok[i]) keep[i] = 1;
+                    if (fit.linear_ok[i]) keep[i] = 1;
                 }
                 if (std::any_of(keep.begin(), keep.end(), [](uint8_t v) { return v != 0; })) {
                     j = pick_j_from_keep(keep);
@@ -2099,14 +2206,34 @@ RegionsResult analyze_regions(const std::vector<LevelStats>& levels,
                                 d[i] = fit_e.bias[i] * wt;
                                 fill[i] = 0;
                             } else {
-                                g[i] = fb.gain[i];
-                                d[i] = fb.bias[i];
-                                fill[i] = fb.fill[i];
+                                const float wt = std::min(1.0f, (expanded->dist_exp[i] + 0.5f) / 2.0f);
+                                float fg = fb.gain[i];
+                                float fd = fb.bias[i];
+                                if (fit_e.linear_ok[i]) {
+                                    ok_any = true;
+                                    fg = 1.0f + (fit_e.gain[i] - 1.0f) * wt;
+                                    fd = fit_e.bias[i] * wt;
+                                } else if (fb.fill[i]) {
+                                    std::tie(fg, fd) = raw_clamped_affine(
+                                        expanded->f_ref_exp[i], expanded->b_harm_exp[i]);
+                                }
+                                if ((fit_e.linear_ok[i] || fb.fill[i]) &&
+                                    has_safe_local_donor(expanded->ex[i], expanded->ey[i], w, h,
+                                                         expanded->expanded_mask, expanded->roi,
+                                                         claimed, edge)) {
+                                    g[i] = 1.0f;
+                                    d[i] = 0.0f;
+                                    fill[i] = 1;
+                                } else {
+                                    g[i] = fg;
+                                    d[i] = fd;
+                                    fill[i] = 0;
+                                }
                             }
                         }
                         append_pixels(expanded->ex, expanded->ey, g, d, y[j] * w + x[j], fill);
                     } else {
-                        ok_any = std::any_of(fit.ok.begin(), fit.ok.end(), [](uint8_t v) { return v != 0; });
+                        ok_any = std::any_of(fit.linear_ok.begin(), fit.linear_ok.end(), [](uint8_t v) { return v != 0; });
                         std::vector<size_t> avail_idx;
                         std::vector<int32_t> ax, ay;
                         std::vector<float> adist;
@@ -2127,21 +2254,41 @@ RegionsResult analyze_regions(const std::vector<LevelStats>& levels,
                                     ba[l][k] = b[l][avail_idx[k]];
                                 }
                             }
+                            const auto f_med_a = column_medians(fa);
+                            const auto b_med_a = column_medians(ba);
                             auto fb = single_level_affine_1d(
-                                column_medians(fa), column_medians(ba), adist, width, height, area, /*use_feather=*/true);
+                                f_med_a, b_med_a, adist, width, height, area, /*use_feather=*/true);
                             std::vector<float> g(avail_idx.size()), d(avail_idx.size());
                             std::vector<uint8_t> fill(avail_idx.size());
                             for (size_t k = 0; k < avail_idx.size(); ++k) {
                                 const size_t i = avail_idx[k];
+                                const float wt = std::min(1.0f, (adist[k] + 0.5f) / 2.0f);
                                 if (fit.ok[i]) {
-                                    const float wt = std::min(1.0f, (adist[k] + 0.5f) / 2.0f);
                                     g[k] = 1.0f + (fit.gain[i] - 1.0f) * wt;
                                     d[k] = fit.bias[i] * wt;
                                     fill[k] = 0;
                                 } else {
-                                    g[k] = fb.gain[k];
-                                    d[k] = fb.bias[k];
-                                    fill[k] = fb.fill[k];
+                                    float fg = fb.gain[k];
+                                    float fd = fb.bias[k];
+                                    if (fit.linear_ok[i]) {
+                                        fg = 1.0f + (fit.gain[i] - 1.0f) * wt;
+                                        fd = fit.bias[i] * wt;
+                                    } else if (fb.fill[k]) {
+                                        const auto [rg, rb] = raw_clamped_affine(f_med_a[k], b_med_a[k]);
+                                        fg = 1.0f + (rg - 1.0f) * wt;
+                                        fd = rb * wt;
+                                    }
+                                    if ((fit.linear_ok[i] || fb.fill[k]) &&
+                                        has_safe_local_donor(x[i], y[i], w, h, mask, bounds,
+                                                             claimed, edge)) {
+                                        g[k] = 1.0f;
+                                        d[k] = 0.0f;
+                                        fill[k] = 1;
+                                    } else {
+                                        g[k] = fg;
+                                        d[k] = fd;
+                                        fill[k] = 0;
+                                    }
                                 }
                             }
                             append_pixels(ax, ay, g, d, y[j] * w + x[j], fill);
@@ -2208,7 +2355,7 @@ RegionsResult analyze_regions(const std::vector<LevelStats>& levels,
             } else {
                 auto fit = fit_affine(f, b, black, white);
                 size_t ok_cnt = 0;
-                for (uint8_t v : fit.ok) ok_cnt += v;
+                for (uint8_t v : fit.linear_ok) ok_cnt += v;
 
                 const float lo_lim = static_cast<float>(black + 3);
                 const float hi_lim = static_cast<float>(white - 3);
@@ -2240,29 +2387,146 @@ RegionsResult analyze_regions(const std::vector<LevelStats>& levels,
                 const bool compact = (std::max(width, height) <= 32 && area <= 800);
                 const bool can_fill = compact && reliable_core &&
                                       (static_cast<double>(any_usable_cnt) / static_cast<double>(NP) >= 0.8);
-                if ((static_cast<double>(ok_cnt) / static_cast<double>(NP) >= 0.85 && fit.ok[j]) || can_fill) {
-                    std::vector<int32_t> kx, ky;
-                    std::vector<float> kg, kb;
-                    std::vector<uint8_t> kfill;
-                    bool any_fill = false;
+                const bool affine_accepted =
+                    (static_cast<double>(ok_cnt) / static_cast<double>(NP) >= 0.85) &&
+                    (fit.linear_ok[j] || reliable_core);
+                if (affine_accepted || can_fill) {
+                    const float polarity_sign = median_residual_at(j) > 0.0 ? -1.0f : 1.0f;
+                    std::vector<int> sx, sy;
+                    sx.reserve(NP);
+                    sy.reserve(NP);
                     for (size_t i = 0; i < NP; ++i) {
-                        const bool fill = (!fit.ok[i]) && can_fill;
-                        if ((fit.ok[i] || fill) && claimed.ptr<uint8_t>(y[i])[x[i]] == 0) {
-                            const float wt = std::min(1.0f, distance[i] / 2.0f);
-                            kx.push_back(x[i]);
-                            ky.push_back(y[i]);
-                            kg.push_back(fill ? 1.0f : (1.0f + (fit.gain[i] - 1.0f) * wt));
-                            kb.push_back(fill ? 0.0f : (fit.bias[i] * wt));
-                            kfill.push_back(fill ? 1 : 0);
-                            if (fill) any_fill = true;
+                        sx.push_back(x[i]);
+                        sy.push_back(y[i]);
+                    }
+                    auto expanded = expand_region_halo(
+                        levels, labels, label, edge, claimed, left, top, width, height,
+                        black, white, sx, sy, polarity_sign);
+                    bool any_fill = false;
+                    bool any_added = false;
+                    if (expanded.has_value()) {
+                        auto fit_e = fit_affine(expanded->f_exp, expanded->b_exp, black, white);
+                        auto fb = single_level_affine_1d(
+                            expanded->f_ref_exp, expanded->b_harm_exp, expanded->dist_exp,
+                            width, height, static_cast<int>(expanded->ex.size()), /*use_feather=*/false);
+                        const size_t NE = expanded->ex.size();
+                        std::vector<float> g(NE), d(NE);
+                        std::vector<uint8_t> fill(NE);
+                        for (size_t i = 0; i < NE; ++i) {
+                            const float wt = std::min(1.0f, (expanded->dist_exp[i] + 0.5f) / 2.0f);
+                            if (fit_e.ok[i]) {
+                                g[i] = 1.0f + (fit_e.gain[i] - 1.0f) * wt;
+                                d[i] = fit_e.bias[i] * wt;
+                                fill[i] = 0;
+                            } else {
+                                float fg = fb.gain[i];
+                                float fd = fb.bias[i];
+                                bool needs_interp = false;
+                                if (fit_e.linear_ok[i]) {
+                                    fg = 1.0f + (fit_e.gain[i] - 1.0f) * wt;
+                                    fd = fit_e.bias[i] * wt;
+                                    needs_interp = true;
+                                } else {
+                                    if (fb.fill[i]) {
+                                        std::tie(fg, fd) = raw_clamped_affine(
+                                            expanded->f_ref_exp[i], expanded->b_harm_exp[i]);
+                                    }
+                                    needs_interp = is_uncompensable_pixel(
+                                        expanded->f_exp, expanded->b_exp, i, fg, fd, black, white);
+                                }
+                                if ((needs_interp || can_fill) &&
+                                    has_safe_local_donor(expanded->ex[i], expanded->ey[i], w, h,
+                                                         expanded->expanded_mask, expanded->roi,
+                                                         claimed, edge)) {
+                                    g[i] = 1.0f;
+                                    d[i] = 0.0f;
+                                    fill[i] = 1;
+                                    any_fill = true;
+                                } else {
+                                    g[i] = fg;
+                                    d[i] = fd;
+                                    fill[i] = 0;
+                                }
+                            }
+                        }
+                        if (NE > 0) {
+                            append_pixels(expanded->ex, expanded->ey, g, d, y[j] * w + x[j], fill);
+                            any_added = true;
+                        }
+                    } else {
+                        std::vector<size_t> avail_idx;
+                        std::vector<int32_t> kx, ky;
+                        std::vector<float> adist;
+                        for (size_t i = 0; i < NP; ++i) {
+                            if (claimed.ptr<uint8_t>(y[i])[x[i]] == 0) {
+                                avail_idx.push_back(i);
+                                kx.push_back(x[i]);
+                                ky.push_back(y[i]);
+                                adist.push_back(distance[i]);
+                            }
+                        }
+                        if (!avail_idx.empty()) {
+                            std::vector<std::vector<float>> fa(L, std::vector<float>(avail_idx.size()));
+                            std::vector<std::vector<float>> ba(L, std::vector<float>(avail_idx.size()));
+                            for (size_t l = 0; l < L; ++l) {
+                                for (size_t k = 0; k < avail_idx.size(); ++k) {
+                                    fa[l][k] = f[l][avail_idx[k]];
+                                    ba[l][k] = b[l][avail_idx[k]];
+                                }
+                            }
+                            const auto f_med_a = column_medians(fa);
+                            const auto b_med_a = column_medians(ba);
+                            auto fb = single_level_affine_1d(
+                                f_med_a, b_med_a, adist, width, height, area, /*use_feather=*/true);
+                            std::vector<float> kg(avail_idx.size()), kb(avail_idx.size());
+                            std::vector<uint8_t> kfill(avail_idx.size());
+                            for (size_t k = 0; k < avail_idx.size(); ++k) {
+                                const size_t i = avail_idx[k];
+                                const float wt = std::min(1.0f, adist[k] / 2.0f);
+                                if (fit.ok[i]) {
+                                    kg[k] = 1.0f + (fit.gain[i] - 1.0f) * wt;
+                                    kb[k] = fit.bias[i] * wt;
+                                    kfill[k] = 0;
+                                } else {
+                                    float fg = fb.gain[k];
+                                    float fd = fb.bias[k];
+                                    bool needs_interp = false;
+                                    if (fit.linear_ok[i]) {
+                                        fg = 1.0f + (fit.gain[i] - 1.0f) * wt;
+                                        fd = fit.bias[i] * wt;
+                                        needs_interp = true;
+                                    } else {
+                                        if (fb.fill[k]) {
+                                            const auto [rg, rb] = raw_clamped_affine(f_med_a[k], b_med_a[k]);
+                                            fg = 1.0f + (rg - 1.0f) * wt;
+                                            fd = rb * wt;
+                                        }
+                                        needs_interp = is_uncompensable_pixel(
+                                            fa, ba, k, fg, fd, black, white);
+                                    }
+                                    if ((needs_interp || can_fill) &&
+                                        has_safe_local_donor(x[i], y[i], w, h, mask, bounds,
+                                                             claimed, edge)) {
+                                        kg[k] = 1.0f;
+                                        kb[k] = 0.0f;
+                                        kfill[k] = 1;
+                                        any_fill = true;
+                                    } else {
+                                        kg[k] = fg;
+                                        kb[k] = fd;
+                                        kfill[k] = 0;
+                                    }
+                                }
+                            }
+                            append_pixels(kx, ky, kg, kb, y[j] * w + x[j], kfill);
+                            any_added = true;
                         }
                     }
-                    if (!kx.empty()) {
+                    if (any_added) {
                         kind = "soft";
                         reason = any_fill
                             ? "固定异常区域：局部背景补偿，无法可靠拟合的像素使用轮廓外插值。"
                             : "固定异常区域：按斑外背景拟合亮度响应，边缘渐变。";
-                        append_pixels(kx, ky, kg, kb, y[j] * w + x[j], kfill);
                     }
                 } else {
                     reason = "有效响应或背景证据不足，不能可靠补偿或插值。";

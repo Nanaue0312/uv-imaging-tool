@@ -192,8 +192,14 @@ std::vector<uint8_t> compile_region_table(const FlatfieldAssetData& asset,
         if (interp) {
             entries[idx] = Entry{4096, 0, 1};
         } else {
-            const int gain_q12 = std::min(7372, round_half_to_even(static_cast<double>(asset.gain[i]) * 4096.0));
-            const int bias_q6 = round_half_to_even(static_cast<double>(asset.bias[i]) * 64.0);
+            const int gain_q12 = std::clamp<int>(
+                round_half_to_even(static_cast<double>(asset.gain[i]) * 4096.0),
+                kRegionTableMinGainQ12,
+                kRegionTableMaxGainQ12);
+            const int bias_q6 = std::clamp<int>(
+                round_half_to_even(static_cast<double>(asset.bias[i]) * 64.0),
+                kRegionTableMinBiasQ6,
+                kRegionTableMaxBiasQ6);
             entries[idx] = Entry{
                 static_cast<int16_t>(gain_q12),
                 static_cast<int16_t>(bias_q6),
@@ -304,13 +310,27 @@ RegionTableInfo parse_region_table(const std::vector<uint8_t>& blob) {
     size_t offset = kRegionTableHeaderSize + serial_len;
     for (uint32_t i = 0; i < entry_count; ++i) {
         const uint32_t idx = read_u32_le(blob.data() + offset);
+        const int16_t gain_q12 = static_cast<int16_t>(read_u16_le(blob.data() + offset + 4));
+        const int16_t bias_q6 = static_cast<int16_t>(read_u16_le(blob.data() + offset + 6));
         const uint8_t mode = blob[offset + 8];
+        const uint8_t pad0 = blob[offset + 9];
+        const uint8_t pad1 = blob[offset + 10];
+        const uint8_t pad2 = blob[offset + 11];
         offset += kRegionTableEntrySize;
         if (static_cast<int64_t>(idx) <= prev_index || idx >= total_pixels) {
             throw std::invalid_argument("区域表像素索引无序或越界。");
         }
+        if (gain_q12 < kRegionTableMinGainQ12 || gain_q12 > kRegionTableMaxGainQ12) {
+            throw std::invalid_argument("区域表包含超出板端允许范围 [0.75, 1.80] 的增益参数。");
+        }
+        if (bias_q6 < kRegionTableMinBiasQ6 || bias_q6 > kRegionTableMaxBiasQ6) {
+            throw std::invalid_argument("区域表包含超出板端允许范围 [-64, +64] 的偏置参数。");
+        }
         if (mode != 0 && mode != 1) {
             throw std::invalid_argument("区域表包含不支持的像素模式。");
+        }
+        if (pad0 != 0 || pad1 != 0 || pad2 != 0) {
+            throw std::invalid_argument("区域表包含非零保留填充字节。");
         }
         if (mode == 1) {
             ++interpolate_count;
@@ -329,6 +349,45 @@ RegionTableInfo parse_region_table(const std::vector<uint8_t>& blob) {
         serial,
         crc,
     };
+}
+
+FlatfieldAssetData decode_region_table_to_asset(const std::vector<uint8_t>& blob) {
+    const RegionTableInfo info = parse_region_table(blob);
+
+    FlatfieldAssetData asset;
+    asset.width = static_cast<int>(info.width);
+    asset.height = static_cast<int>(info.height);
+    asset.domain = info.board_y_domain;
+    asset.source_kind = "bin";
+    asset.source_identity = info.serial;
+    asset.geometry_confirmed = true;
+
+    asset.x.reserve(info.entry_count);
+    asset.y.reserve(info.entry_count);
+    asset.gain.reserve(info.entry_count);
+    asset.bias.reserve(info.entry_count);
+    asset.region.reserve(info.entry_count);
+    asset.interpolate.reserve(info.entry_count);
+
+    size_t offset = kRegionTableHeaderSize + info.serial.size();
+    for (uint32_t i = 0; i < info.entry_count; ++i) {
+        const uint32_t idx = read_u32_le(blob.data() + offset);
+        const int16_t gain_q12 = static_cast<int16_t>(read_u16_le(blob.data() + offset + 4));
+        const int16_t bias_q6 = static_cast<int16_t>(read_u16_le(blob.data() + offset + 6));
+        const uint8_t mode = blob[offset + 8];
+        offset += kRegionTableEntrySize;
+
+        asset.x.push_back(static_cast<int32_t>(idx % info.width));
+        asset.y.push_back(static_cast<int32_t>(idx / info.width));
+        asset.gain.push_back(static_cast<float>(gain_q12) / 4096.0f);
+        asset.bias.push_back(static_cast<float>(bias_q6) / 64.0f);
+        asset.region.push_back(static_cast<int32_t>(idx));
+        asset.interpolate.push_back(mode);
+    }
+
+    asset.version = asset.has_interpolation() ? 2 : 1;
+    asset.validate();
+    return asset;
 }
 
 }  // namespace uv::core

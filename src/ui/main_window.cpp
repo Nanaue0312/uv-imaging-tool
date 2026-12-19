@@ -494,7 +494,12 @@ void MainWindow::load_pu_controls_for_selected_camera() {
         const std::string dev_id = resolve_native_device_id(qt_cameras_[idx]);
         if (!dev_id.empty()) {
             // Strictly read-only query: never auto-writes saved PU controls on open!
-            active_pu_states_ = uv::platform::read_pu_controls_readonly(dev_id);
+            std::string pu_err;
+            active_pu_states_ = uv::platform::read_pu_controls_readonly(dev_id, &pu_err);
+            if (active_pu_states_.empty() && !pu_err.empty()) {
+                statusBar()->showMessage(
+                    QString::fromStdString("读取 PU 参数失败：" + pu_err), 5000);
+            }
         }
     }
 

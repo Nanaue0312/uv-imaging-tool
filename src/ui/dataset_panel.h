@@ -94,7 +94,6 @@ private:
     void remove_session_chip(const std::filesystem::path& directory);
     void rebuild_session_chips();
     void update_controls();
-    void update_step_badges();
     void set_step(int step_index);
 
     std::filesystem::path output_root_;

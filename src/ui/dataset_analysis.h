@@ -95,6 +95,7 @@ private:
     std::vector<std::pair<int, int>> active_manual_pixels() const;
     std::optional<uv::core::FlatfieldAssetData> selected_asset() const;
     void rebuild_candidate_list_preserving_state();
+    void update_detail_for_row(int row);
     void sync_canvas_overlay();
     void update_controls();
 

@@ -57,7 +57,9 @@ private slots:
     void on_refresh_devices();
     void on_device_changed();
     void on_upload_to_device();
+    void on_delete_device_bin();
     void on_reload_camera_service();
+    void on_pull_device_bin();
     void on_export_bin();
     void on_copy_recovery_command();
     void on_toggle_log_expanded();
@@ -69,6 +71,8 @@ private:
         None,
         Devices,
         Deploy,
+        DeleteBin,
+        PullBin,
         CheckReload,
         Reload,
     };
@@ -115,6 +119,8 @@ private:
     QString task_error_;
     std::vector<uv::calibration::AdbDevice> task_devices_result_;
     std::optional<uv::calibration::DeployReceipt> task_receipt_result_;
+    std::filesystem::path task_pull_dest_;
+    std::vector<uint8_t> task_pulled_bytes_;
 
     // UI widgets
     QVBoxLayout* root_layout_ = nullptr;
@@ -132,6 +138,7 @@ private:
     QFrame* step_upload_card_ = nullptr;
     QLabel* upload_hint_label_ = nullptr;
     QPushButton* upload_button_ = nullptr;
+    QPushButton* delete_bin_button_ = nullptr;
 
     QFrame* step_reload_card_ = nullptr;
     QLabel* reload_hint_label_ = nullptr;
@@ -144,6 +151,7 @@ private:
     QPushButton* copy_recovery_button_ = nullptr;
 
     QLineEdit* target_serial_edit_ = nullptr;
+    QPushButton* pull_device_bin_button_ = nullptr;
     QPushButton* export_bin_button_ = nullptr;
 
     QFrame* log_card_ = nullptr;

@@ -223,7 +223,7 @@ add_library(qcustomplot STATIC
     "${_qcp_dir}/qcustomplot.cpp"
 )
 set_target_properties(qcustomplot PROPERTIES AUTOMOC ON)
-target_include_directories(qcustomplot PUBLIC "${_qcp_dir}")
+target_include_directories(qcustomplot SYSTEM PUBLIC "${_qcp_dir}")
 target_link_libraries(qcustomplot PUBLIC
     Qt6::Core
     Qt6::Gui

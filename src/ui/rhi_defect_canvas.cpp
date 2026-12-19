@@ -410,13 +410,24 @@ void RhiDefectCanvas::highlight_candidate(int index) {
         highlighted_index_ = -1;
     } else {
         highlighted_index_ = index;
-        // Gently bring into view if currently outside viewport
-        const auto& c = candidates_[static_cast<size_t>(index)];
-        const QPointF wpt = image_to_widget(QPointF(c.x + 0.5, c.y + 0.5));
-        if (wpt.x() < 20 || wpt.x() > width() - 20 || wpt.y() < 20 || wpt.y() > height() - 20) {
-            fit_to_view_ = false;
-            pan_center_ = QPointF(c.x + 0.5, c.y + 0.5);
-            clamp_pan();
+        // Only pan to bring the candidate into view when zoomed in beyond viewport bounds.
+        if (!fit_to_view_ && has_image_ && !image_size_.isEmpty() && width() > 0 && height() > 0) {
+            const auto& c = candidates_[static_cast<size_t>(index)];
+            const QPointF wpt = image_to_widget(QPointF(c.x + 0.5, c.y + 0.5));
+            const bool overflows_x = image_size_.width() * zoom_ > static_cast<double>(width()) + 1.0;
+            const bool overflows_y = image_size_.height() * zoom_ > static_cast<double>(height()) + 1.0;
+            bool need_pan = false;
+            if (overflows_x && (wpt.x() < 20.0 || wpt.x() > static_cast<double>(width()) - 20.0)) {
+                pan_center_.setX(c.x + 0.5);
+                need_pan = true;
+            }
+            if (overflows_y && (wpt.y() < 20.0 || wpt.y() > static_cast<double>(height()) - 20.0)) {
+                pan_center_.setY(c.y + 0.5);
+                need_pan = true;
+            }
+            if (need_pan) {
+                clamp_pan();
+            }
         }
     }
     notify_view_changed();

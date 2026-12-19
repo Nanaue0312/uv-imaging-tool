@@ -13,6 +13,10 @@ inline constexpr int kRegionTableHeight = 1080;
 inline constexpr size_t kRegionTableMaxEntries = 65536;
 inline constexpr size_t kRegionTableHeaderSize = 36;
 inline constexpr size_t kRegionTableEntrySize = 12;
+inline constexpr int16_t kRegionTableMinGainQ12 = 3072;   // 0.75 * 4096
+inline constexpr int16_t kRegionTableMaxGainQ12 = 7372;   // ~1.80 * 4096
+inline constexpr int16_t kRegionTableMinBiasQ6 = -4096;   // -64.0 * 64
+inline constexpr int16_t kRegionTableMaxBiasQ6 = 4096;    // +64.0 * 64
 
 struct FlatfieldAssetData {
     int version = 1;
@@ -56,5 +60,7 @@ std::vector<uint8_t> compile_region_table(const FlatfieldAssetData& asset,
                                           const std::string& source_identity = "");
 
 RegionTableInfo parse_region_table(const std::vector<uint8_t>& blob);
+
+FlatfieldAssetData decode_region_table_to_asset(const std::vector<uint8_t>& blob);
 
 }  // namespace uv::core

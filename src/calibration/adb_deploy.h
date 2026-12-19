@@ -36,6 +36,7 @@ struct DeployReceipt {
     std::optional<std::string> backup;
     std::string target = kBoardRegionTarget;
     std::string sha256;
+    bool removed = false;
 
     std::string recovery_command() const;
 };
@@ -60,6 +61,8 @@ std::string sha256_hex(const std::vector<uint8_t>& data);
  * - Safe publish of `UVCRGN1` `.bin` (or auto-compiled `.npz`) to
  *   `/userdata/uvc-calibration/regions_1920x1080.bin` with `.tmp` staging,
  *   `.bak` backup, double SHA-256 pull verification, and recovery command generation
+ * - Safe removal of existing `/userdata/uvc-calibration/regions_1920x1080.bin` with `.bak` backup
+ * - Pull/export of existing `/userdata/uvc-calibration/regions_1920x1080.bin` from a connected device
  * - Transport-bound read-only `check_reload` and `reload_camera` (`S21appinit restart`)
  */
 class AdbClient {
@@ -78,6 +81,10 @@ public:
     DeployReceipt deploy_dac_lut(const std::array<uint16_t, uv::core::kDacLutSize>& lut,
                                  const AdbDevice& device) const;
 
+    DeployReceipt remove_region_binary(const AdbDevice& device) const;
+
+    std::vector<uint8_t> pull_region_binary(const AdbDevice& device) const;
+
     void check_reload(const AdbDevice& device, const DeployReceipt& receipt) const;
     void reload_camera(const AdbDevice& device, const DeployReceipt& receipt) const;
 
@@ -88,6 +95,10 @@ private:
                                 const std::string& target,
                                 const AdbDevice& device,
                                 const std::optional<std::string>& source_identity = std::nullopt) const;
+
+    DeployReceipt remove_target(const std::string& target, const AdbDevice& device) const;
+
+    std::vector<uint8_t> pull_target(const std::string& target, const AdbDevice& device) const;
 
     void camera_service_op(const AdbDevice& device,
                            const DeployReceipt& receipt,

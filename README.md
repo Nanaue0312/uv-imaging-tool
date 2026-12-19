@@ -84,7 +84,7 @@ cmake --build --preset win-clang64-release --target deploy_windows
 
 > 如需使用 MSVC + 官方 Qt6 构建，仓库同样提供 `win-msvc-release` / `win-msvc-debug` preset 与 `scripts/setup_qt.ps1`。
 
-### 2.2 macOS Apple Silicon (`arm64`, macOS 13+)
+### 2.2 macOS Apple Silicon (`arm64`, macOS 27+)
 
 ```bash
 # 1. 安装基础构建依赖与 Qt 6.8+（也可执行 ./scripts/setup_qt.sh）
@@ -132,7 +132,7 @@ output/<设备名称>_YYYYMMDD_HHMMSS_microseconds/
    - 支持导入任意同尺寸本地图片目录（`.bmp`/`.png`/`.jpg`/`.tif`）或采集目录，也支持批量扫描父目录。
    - 自动检测亮/暗/软缺陷候选区域，并在 GPU 复核画布（`RhiDefectCanvas`）上交互式查看、筛选与勾选。
    - **人工手动标记像素**：针对自动算法漏检的缺陷，可在画布下方工具栏切换 **手动标记 / 擦除标记**，选择画笔大小（`1 px`、`3×3`、`5×5`、`9×9`、`13×13`），支持左键涂抹、右键擦除、中键或 `Shift+左键` 平移、40 步撤销与一键清空；实时显示光标像素坐标与亮度，手动像素按 8 邻域自动合并到右侧候选列表，并同步生效于 **校正后效果预览（`INPAINT_NS`）**、**导出 `.npz` v2** 以及 **发送到板端部署**。
-3. **NPZ 转换与上传**：加载 1920×1080 `.npz`（或直接接收上一步结果），选择板端 Y 域（默认 `decoded-full`，可切换 `y-limited`），自动读取或填写 ADB 设备序列号，编译本地 `UVCRGN1` `.bin` 区域表（带 CRC32 校验）或直接通过 ADB 备份、上传并校验重启视频服务。
+3. **NPZ 转换与上传**：加载 1920×1080 `.npz`（或直接接收上一步结果），选择板端 Y 域（默认 `decoded-full`，可切换 `y-limited`），自动读取或填写 ADB 设备序列号，编译本地 `UVCRGN1` `.bin` 区域表（带 CRC32 校验）或直接通过 ADB 备份、上传并校验重启视频服务；也支持一键备份并删除设备端已有 `.bin` 文件。
 
 ### 3.3 双相机 DAC 曲线标定
 

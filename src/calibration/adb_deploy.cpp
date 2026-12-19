@@ -216,12 +216,20 @@ std::string sha256_hex(const std::vector<uint8_t>& data) {
 
 std::string DeployReceipt::recovery_command() const {
     const std::string prefix = "adb -s " + serial + " shell";
+    if (removed) {
+        if (!backup.has_value() || backup->empty()) {
+            return "# 设备上原有文件已移除（无备份）。";
+        }
+        return "# 已将原区域表备份至设备端：" + *backup +
+               "\n# 若需恢复，请核实设备及备份后手工执行（同目录替换，将消耗该备份）：\n" +
+               prefix + " mv -f " + *backup + " " + target;
+    }
     if (!backup.has_value() || backup->empty()) {
-        return "部署前没有旧表。若需恢复，请核实仍是该设备及本次文件，再手工移除：\n" +
+        return "# 部署前没有旧表。若需恢复，请核实仍是该设备及本次文件，再手工移除：\n" +
                prefix + " rm -f " + target;
     }
-    return "请保存旧表备份路径（设备端）：" + *backup +
-           "\n若需恢复，请核实设备及备份后手工执行（同目录替换，将消耗该备份）：\n" +
+    return "# 请保存旧表备份路径（设备端）：" + *backup +
+           "\n# 若需恢复，请核实设备及备份后手工执行（同目录替换，将消耗该备份）：\n" +
            prefix + " mv -f " + *backup + " " + target;
 }
 
@@ -327,6 +335,14 @@ DeployReceipt AdbClient::deploy_dac_lut(const std::array<uint16_t, uv::core::kDa
     return publish_bytes(payload, kBoardDacCurveTarget, device, std::nullopt);
 }
 
+DeployReceipt AdbClient::remove_region_binary(const AdbDevice& device) const {
+    return remove_target(kBoardRegionTarget, device);
+}
+
+std::vector<uint8_t> AdbClient::pull_region_binary(const AdbDevice& device) const {
+    return pull_target(kBoardRegionTarget, device);
+}
+
 void AdbClient::check_reload(const AdbDevice& device, const DeployReceipt& receipt) const {
     camera_service_op(device, receipt, /*restart=*/false);
 }
@@ -342,11 +358,14 @@ void AdbClient::camera_service_op(const AdbDevice& device,
     static const std::regex kShaRe(R"(^[0-9a-f]{64}$)");
     std::smatch m;
     const bool valid_target = (receipt.target == kBoardRegionTarget || receipt.target == kBoardDacCurveTarget);
+    const bool valid_state = receipt.removed
+        ? receipt.sha256.empty()
+        : std::regex_match(receipt.sha256, kShaRe);
     if (!std::regex_search(device.details, m, kTransportRe) ||
         receipt.serial != device.serial ||
         !valid_target ||
         !valid_adb_serial(device.serial) ||
-        !std::regex_match(receipt.sha256, kShaRe)) {
+        !valid_state) {
         throw DeployError("无法绑定本次部署回执与 ADB 连接，不允许自动重载。");
     }
 
@@ -356,13 +375,16 @@ void AdbClient::camera_service_op(const AdbDevice& device,
     }
 
     const std::string gadget = "/sys/kernel/config/usb_gadget/rockchip";
+    const std::string target_check = receipt.removed
+        ? "[ ! -e " + receipt.target + " ] && [ ! -L " + receipt.target + " ] || { echo TABLE_CHANGED; exit; }; "
+        : "sum=$(sha256sum " + receipt.target + ") && [ ! -L " + receipt.target + " ] && "
+          "[ \"${sum%% *}\" = \"" + receipt.sha256 + "\" ] || { echo TABLE_CHANGED; exit; }; ";
     std::string guard =
         "[ \"$(cat " + gadget + "/strings/0x409/serialnumber)\" = \"" + device.serial + "\" ] && "
         "[ \"$(cat " + gadget + "/functions/uvc.gs1/independent_control)\" = 1 ] && "
         "[ -x /etc/init.d/S20uvcgadget ] && [ -x /etc/init.d/S21appinit ] && "
-        "/oem/usr/bin/adb-service status || { echo UNSUPPORTED; exit; }; "
-        "sum=$(sha256sum " + receipt.target + ") && [ ! -L " + receipt.target + " ] && "
-        "[ \"${sum%% *}\" = \"" + receipt.sha256 + "\" ] || { echo TABLE_CHANGED; exit; }; ";
+        "/oem/usr/bin/adb-service status || { echo UNSUPPORTED; exit; }; " +
+        target_check;
 
     std::string action = "echo READY";
     if (restart) {
@@ -515,6 +537,117 @@ DeployReceipt AdbClient::publish_bytes(const std::vector<uint8_t>& payload,
         }
         throw DeployError(std::string(exc.what()) + "\n" + message);
     }
+}
+
+DeployReceipt AdbClient::remove_target(const std::string& target, const AdbDevice& device) const {
+    const std::string& serial = device.serial;
+    if (!valid_adb_serial(serial)) {
+        throw DeployError("无效的 ADB 序列号。");
+    }
+
+    auto check_device = [&]() {
+        const auto online = devices(serial);
+        if (std::find(online.begin(), online.end(), device) == online.end()) {
+            throw DeployError("目标设备已离线或连接已改变；请刷新并重新核对。");
+        }
+    };
+
+    auto shell = [&](const std::string& script) {
+        return run_adb({"-s", serial, "shell", script});
+    };
+
+    auto checked = [&](const std::string& script) {
+        const std::string reply = shell(script + " && echo DEPLOY_OK");
+        if (reply != "DEPLOY_OK") {
+            throw DeployError("设备未确认操作成功：" + (reply.empty() ? std::string("无回应") : reply));
+        }
+    };
+
+    check_device();
+    const std::string kind = shell(
+        "if [ -L " + target + " ]; then echo other; "
+        "elif [ -f " + target + " ]; then echo file; "
+        "elif [ ! -e " + target + " ]; then echo absent; "
+        "else echo other; fi");
+
+    if (kind == "absent") {
+        return DeployReceipt{serial, std::nullopt, target, "", /*removed=*/true};
+    }
+    if (kind != "file") {
+        throw DeployError("目标状态未知或不是常规文件，未删除。");
+    }
+
+    const size_t slash = target.rfind('/');
+    const std::string directory = target.substr(0, slash);
+    const std::string name = target.substr(slash + 1);
+    const std::string stem = directory + "/." + name + "." + random_hex_12() + random_hex_12();
+    const std::string backup = stem + ".bak";
+
+    std::optional<DeployReceipt> receipt;
+    bool removing = false;
+    try {
+        checked("cp -p " + target + " " + backup + " && cmp -s " + target + " " + backup);
+        receipt = DeployReceipt{serial, backup, target, "", /*removed=*/true};
+
+        check_device();
+        removing = true;
+        checked("[ ! -L " + target + " ] && [ -f " + target + " ] && cmp -s " + target + " " + backup +
+                " && rm -f " + target + " && [ ! -e " + target + " ]");
+        return *receipt;
+    } catch (const std::exception& exc) {
+        std::string message = removing
+            ? "删除结果未确认，请勿重试或重启；重连后先核对目标文件状态。"
+            : "未删除目标表。请检查设备连接、目录权限及可用空间；不会自动 remount。";
+        if (receipt.has_value() && (removing || receipt->backup.has_value())) {
+            message += "\n" + receipt->recovery_command();
+        }
+        throw DeployError(std::string(exc.what()) + "\n" + message);
+    }
+}
+
+std::vector<uint8_t> AdbClient::pull_target(const std::string& target, const AdbDevice& device) const {
+    const std::string& serial = device.serial;
+    if (!valid_adb_serial(serial)) {
+        throw DeployError("无效的 ADB 序列号。");
+    }
+
+    const auto online = devices(serial);
+    if (std::find(online.begin(), online.end(), device) == online.end()) {
+        throw DeployError("目标设备已离线或连接已改变；请刷新并重新核对。");
+    }
+
+    const std::string kind = run_adb({
+        "-s", serial, "shell",
+        "if [ -L " + target + " ]; then echo other; "
+        "elif [ -f " + target + " ]; then echo file; "
+        "elif [ ! -e " + target + " ]; then echo absent; "
+        "else echo other; fi",
+    });
+
+    if (kind == "absent") {
+        throw DeployError("设备上不存在区域表文件：" + target);
+    }
+    if (kind != "file") {
+        throw DeployError("目标状态未知或不是常规文件，无法导出。");
+    }
+
+    const auto work_dir = std::filesystem::temp_directory_path() / ("uv_adb_pull_" + random_hex_12());
+    struct TempCleanup {
+        std::filesystem::path dir;
+        ~TempCleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{work_dir};
+
+    std::filesystem::create_directories(work_dir);
+    const auto pulled = work_dir / "pulled.bin";
+    run_adb({"-s", serial, "pull", target, pulled.string()});
+    auto bytes = read_all_bytes(pulled);
+    if (bytes.empty()) {
+        throw DeployError("从设备导出的文件为空。");
+    }
+    return bytes;
 }
 
 }  // namespace uv::calibration
