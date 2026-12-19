@@ -448,6 +448,61 @@ read_manifest_metadata(const std::filesystem::path& directory) {
 
 #ifdef UV_HAS_OPENCV
 
+// Borgefors 3x3 L2 chamfer distance transform matching OpenCV's
+// cv::distanceTransform(..., cv::DIST_L2, 3) without depending on the
+// OpenCV 4/5 enum or header layout for cv::DIST_L2.
+cv::Mat compute_distance_transform_l2_3x3(const cv::Mat& mask) {
+    constexpr float kHvDist = 0.955f;
+    constexpr float kDiagDist = 1.3693f;
+    const int rows = mask.rows;
+    const int cols = mask.cols;
+    cv::Mat dist(rows, cols, CV_32FC1, cv::Scalar(0.0f));
+    if (rows <= 0 || cols <= 0) {
+        return dist;
+    }
+    const float inf = static_cast<float>(rows + cols) * 2.0f + 1.0f;
+
+    // Forward pass (top-left to bottom-right)
+    for (int r = 0; r < rows; ++r) {
+        const uint8_t* m = mask.ptr<uint8_t>(r);
+        float* d = dist.ptr<float>(r);
+        const float* d_prev = (r > 0) ? dist.ptr<float>(r - 1) : nullptr;
+        for (int c = 0; c < cols; ++c) {
+            if (!m[c]) {
+                d[c] = 0.0f;
+                continue;
+            }
+            float best = inf;
+            if (d_prev) {
+                if (c > 0) best = std::min(best, d_prev[c - 1] + kDiagDist);
+                best = std::min(best, d_prev[c] + kHvDist);
+                if (c + 1 < cols) best = std::min(best, d_prev[c + 1] + kDiagDist);
+            }
+            if (c > 0) best = std::min(best, d[c - 1] + kHvDist);
+            d[c] = best;
+        }
+    }
+
+    // Backward pass (bottom-right to top-left)
+    for (int r = rows - 1; r >= 0; --r) {
+        float* d = dist.ptr<float>(r);
+        const float* d_next = (r + 1 < rows) ? dist.ptr<float>(r + 1) : nullptr;
+        for (int c = cols - 1; c >= 0; --c) {
+            float best = d[c];
+            if (best > kHvDist) {
+                if (d_next) {
+                    if (c + 1 < cols) best = std::min(best, d_next[c + 1] + kDiagDist);
+                    best = std::min(best, d_next[c] + kHvDist);
+                    if (c > 0) best = std::min(best, d_next[c - 1] + kDiagDist);
+                }
+                if (c + 1 < cols) best = std::min(best, d[c + 1] + kHvDist);
+                d[c] = best;
+            }
+        }
+    }
+    return dist;
+}
+
 cv::Mat decode_image_mat(const std::filesystem::path& path) {
     if (std::filesystem::is_symlink(path) || !std::filesystem::is_regular_file(path)) {
         throw std::invalid_argument("图像文件缺失或为符号链接：" + path.filename().string());
@@ -1726,8 +1781,7 @@ std::optional<HaloExpanded> expand_region_halo(const std::vector<LevelStats>& le
     }
     if (ex_loc.empty()) return std::nullopt;
 
-    cv::Mat dist_map;
-    cv::distanceTransform(expanded_mask, dist_map, cv::DIST_L2, 3);
+    const cv::Mat dist_map = compute_distance_transform_l2_3x3(expanded_mask);
     auto b_exp = ring_background(levels, roi, outer_ring, ex_loc, ey_loc);
     if (b_exp.empty()) return std::nullopt;
 
@@ -2015,8 +2069,7 @@ RegionsResult analyze_regions(const std::vector<LevelStats>& levels,
             }
         }
 
-        cv::Mat dist_map;
-        cv::distanceTransform(mask, dist_map, cv::DIST_L2, 3);
+        const cv::Mat dist_map = compute_distance_transform_l2_3x3(mask);
         std::vector<float> distance(NP);
         for (size_t i = 0; i < NP; ++i) {
             distance[i] = dist_map.ptr<float>(ys[i])[xs[i]];
