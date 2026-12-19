@@ -158,7 +158,7 @@ jobs:
       - name: Configure
         run: |
           VER="${{ needs.resolve-meta.outputs.version }}"
-          cmake --preset macos-arm64-release -DCMAKE_PREFIX_PATH="$Qt6_DIR" -DUV_VERSION_OVERRIDE="$VER" -DUV_GIT_SHA="$(git rev-parse --short=7 HEAD)"
+          cmake --preset macos-arm64-release -DCMAKE_PREFIX_PATH="$Qt6_DIR" -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DUV_VERSION_OVERRIDE="$VER" -DUV_GIT_SHA="$(git rev-parse --short=7 HEAD)"
 
       - name: Build
         run: cmake --build --preset macos-arm64-release --parallel
