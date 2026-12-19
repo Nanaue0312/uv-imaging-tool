@@ -13,6 +13,7 @@
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QFormLayout>
@@ -31,6 +32,9 @@
 #include <QStatusBar>
 #include <QTabWidget>
 #include <QVBoxLayout>
+#if QT_CONFIG(permissions)
+#include <QPermissions>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -171,10 +175,6 @@ void MainWindow::build_ui() {
     set_button_role(open_close_btn_, "primary");
     connect(open_close_btn_, &QPushButton::clicked, this, &MainWindow::toggle_stream);
 
-    synthetic_btn_ = new QPushButton(QStringLiteral("合成流测试"), top_card);
-    synthetic_btn_->setToolTip(QStringLiteral("无实体相机时启动 1080p 60fps 合成噪点流验证全链路"));
-    connect(synthetic_btn_, &QPushButton::clicked, this, &MainWindow::toggle_synthetic_stream);
-
     fps_label_ = new QLabel(QStringLiteral("0.0 FPS"), top_card);
     set_label_role(fps_label_, "metricHighlight");
 
@@ -187,7 +187,6 @@ void MainWindow::build_ui() {
     top_layout->addWidget(rtsp_edit_, 1);
     top_layout->addWidget(refresh_btn_);
     top_layout->addWidget(open_close_btn_);
-    top_layout->addWidget(synthetic_btn_);
     top_layout->addStretch(1);
     top_layout->addWidget(fps_label_);
     top_layout->addWidget(backend_label_);
@@ -378,7 +377,7 @@ QWidget* MainWindow::build_dataset_calib_tab() {
             });
     dataset_panel_->set_preview_pause_resume_hooks(
         [this]() -> bool {
-            if (!pipeline_->is_running() || pipeline_->source_kind() == uv::media::SourceKind::SyntheticTest) {
+            if (!pipeline_->is_running()) {
                 return false;
             }
             pipeline_->stop();
@@ -547,6 +546,38 @@ void MainWindow::apply_single_pu_control(const std::string& key,
     }
 }
 
+void MainWindow::ensure_camera_permission(std::function<void()> on_granted) {
+#if QT_CONFIG(permissions)
+    const QCameraPermission permission;
+    switch (qApp->checkPermission(permission)) {
+        case Qt::PermissionStatus::Granted:
+            on_granted();
+            return;
+        case Qt::PermissionStatus::Denied:
+            QMessageBox::warning(
+                this,
+                QStringLiteral("缺少摄像头权限"),
+                QStringLiteral("无法访问摄像头。请在「系统设置 → 隐私与安全性 → 摄像头」中允许 UV Imaging Tool 访问相机后重试。"));
+            update_control_states();
+            return;
+        case Qt::PermissionStatus::Undetermined:
+            qApp->requestPermission(permission, this, [this, on_granted = std::move(on_granted)](const QPermission& perm) {
+                if (perm.status() == Qt::PermissionStatus::Granted) {
+                    on_granted();
+                } else {
+                    QMessageBox::warning(
+                        this,
+                        QStringLiteral("缺少摄像头权限"),
+                        QStringLiteral("未授予摄像头访问权限。请在「系统设置 → 隐私与安全性 → 摄像头」中允许 UV Imaging Tool 访问相机后重试。"));
+                    update_control_states();
+                }
+            });
+            return;
+    }
+#endif
+    on_granted();
+}
+
 void MainWindow::toggle_stream() {
     // Tab 2 (DAC Calibration) opens/closes dual USB cameras via DacPanel
     if (tabs_ && tabs_->currentIndex() == 2 && dac_panel_) {
@@ -569,18 +600,21 @@ void MainWindow::toggle_stream() {
             QMessageBox::warning(this, QStringLiteral("无可用设备"), QStringLiteral("未检测到 USB 相机。"));
             return;
         }
-        if (pipeline_->is_running()) {
-            pipeline_->stop();
-            monitor_preview_->clear_frame();
-            if (dataset_panel_) dataset_panel_->clear_preview();
-        }
-        try {
-            const QSize pref_res = resolution_combo_->currentData().toSize();
-            dac_panel_->open_target(qt_cameras_[idx], pref_res);
-        } catch (const std::exception& ex) {
-            QMessageBox::warning(this, QStringLiteral("打开 DAC 标定设备失败"), QString::fromUtf8(ex.what()));
-        }
-        update_control_states();
+        const QCameraDevice target_cam = qt_cameras_[idx];
+        const QSize pref_res = resolution_combo_->currentData().toSize();
+        ensure_camera_permission([this, target_cam, pref_res]() {
+            if (pipeline_->is_running()) {
+                pipeline_->stop();
+                monitor_preview_->clear_frame();
+                if (dataset_panel_) dataset_panel_->clear_preview();
+            }
+            try {
+                dac_panel_->open_target(target_cam, pref_res);
+            } catch (const std::exception& ex) {
+                QMessageBox::warning(this, QStringLiteral("打开 DAC 标定设备失败"), QString::fromUtf8(ex.what()));
+            }
+            update_control_states();
+        });
         return;
     }
 
@@ -599,40 +633,33 @@ void MainWindow::toggle_stream() {
         return;
     }
 
-    pipeline_->set_detection_settings(current_detection_settings());
-    QString err;
-    bool ok = false;
     const bool is_rtsp = (source_mode_combo_->currentData().toString() == QStringLiteral("rtsp"));
     if (is_rtsp) {
-        ok = pipeline_->start_rtsp(rtsp_edit_->text(), &err);
-    } else {
-        const int idx = device_combo_->currentIndex();
-        if (idx < 0 || idx >= qt_cameras_.size()) {
-            QMessageBox::warning(this, QStringLiteral("无可用设备"), QStringLiteral("未检测到 USB 相机。"));
-            return;
+        pipeline_->set_detection_settings(current_detection_settings());
+        QString err;
+        if (!pipeline_->start_rtsp(rtsp_edit_->text(), &err)) {
+            QMessageBox::warning(this, QStringLiteral("打开画面失败"), err);
         }
-        const QSize pref_res = resolution_combo_->currentData().toSize();
-        ok = pipeline_->start_usb(qt_cameras_[idx], pref_res, &err);
-    }
-
-    if (!ok) {
-        QMessageBox::warning(this, QStringLiteral("打开画面失败"), err);
-    }
-    update_control_states();
-}
-
-void MainWindow::toggle_synthetic_stream() {
-    if (pipeline_->is_running() && pipeline_->source_kind() == uv::media::SourceKind::SyntheticTest) {
-        pipeline_->stop();
-        elapsed_timer_.stop();
-        monitor_preview_->clear_frame();
-        fps_label_->setText(QStringLiteral("0.0 FPS"));
         update_control_states();
         return;
     }
-    pipeline_->set_detection_settings(current_detection_settings());
-    pipeline_->start_synthetic(1920, 1080, 60);
-    update_control_states();
+
+    const int idx = device_combo_->currentIndex();
+    if (idx < 0 || idx >= qt_cameras_.size()) {
+        QMessageBox::warning(this, QStringLiteral("无可用设备"), QStringLiteral("未检测到 USB 相机。"));
+        return;
+    }
+    const QCameraDevice selected_cam = qt_cameras_[idx];
+    const QSize pref_res = resolution_combo_->currentData().toSize();
+    const auto settings = current_detection_settings();
+    ensure_camera_permission([this, selected_cam, pref_res, settings]() {
+        pipeline_->set_detection_settings(settings);
+        QString err;
+        if (!pipeline_->start_usb(selected_cam, pref_res, &err)) {
+            QMessageBox::warning(this, QStringLiteral("打开画面失败"), err);
+        }
+        update_control_states();
+    });
 }
 
 void MainWindow::toggle_recording() {
@@ -906,12 +933,8 @@ void MainWindow::sync_dataset_panel_source() {
     if (!dataset_panel_) return;
     const bool running = pipeline_ && pipeline_->is_running();
     std::string kind = "usb";
-    if (running) {
-        if (pipeline_->source_kind() == uv::media::SourceKind::RtspStream) {
-            kind = "rtsp";
-        } else if (pipeline_->source_kind() == uv::media::SourceKind::SyntheticTest) {
-            kind = "synthetic";
-        }
+    if (running && pipeline_->source_kind() == uv::media::SourceKind::RtspStream) {
+        kind = "rtsp";
     }
     dataset_panel_->set_source_context(running, kind, resolve_current_source_identity());
 }

@@ -31,7 +31,6 @@ namespace uv::media {
 enum class SourceKind {
     UsbCamera,
     RtspStream,
-    SyntheticTest,
 };
 
 struct FramePacket {
@@ -63,7 +62,6 @@ struct PreviewFrame {
  * Stage 1 (Capture):
  *   - USB: QtMultimedia QCamera + QVideoSink (strictly read-only for PU controls)
  *   - RTSP: Dedicated thread running in-process FfmpegDecoder (D3D11VA/QSV/VideoToolbox)
- *   - Synthetic: 60fps 1080p noise generator for N100 UI/pipeline verification without hardware
  * Stage 2 (Analysis thread):
  *   - Bounded latest-frame queue (capacity 2 during preview, capacity 16 during recording)
  *   - Reusable SpotDetector buffers (zero steady-state heap allocation)
@@ -83,8 +81,6 @@ public:
                    QString* error_out = nullptr);
 
     bool start_rtsp(const QString& rtsp_url, QString* error_out = nullptr);
-
-    bool start_synthetic(int width = 1920, int height = 1080, int fps = 60);
 
     void stop();
 
@@ -121,7 +117,6 @@ private:
     void stop_analysis_thread();
     void analysis_loop();
     void rtsp_loop(std::string url);
-    void synthetic_loop(int width, int height, int fps);
     void recorder_loop();
     void enqueue_capture_frame(FramePacket&& packet);
 
@@ -133,7 +128,7 @@ private:
     std::unique_ptr<QMediaCaptureSession> capture_session_;
     std::unique_ptr<QVideoSink> video_sink_;
 
-    // RTSP / Synthetic capture thread
+    // RTSP capture thread
     std::atomic<bool> capture_running_{false};
     std::thread capture_thread_;
     std::unique_ptr<FfmpegDecoder> rtsp_decoder_;

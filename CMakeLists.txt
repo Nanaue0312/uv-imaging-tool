@@ -81,6 +81,7 @@ find_package(Qt6 6.8 REQUIRED COMPONENTS
     Multimedia
     PrintSupport
     ShaderTools
+    Svg
 )
 if(NOT TARGET Qt6::GuiPrivate)
     find_package(Qt6 REQUIRED COMPONENTS GuiPrivate)
@@ -236,6 +237,7 @@ target_link_libraries(uv-imaging-tool PRIVATE
     Qt6::Widgets
     Qt6::Multimedia
     Qt6::PrintSupport
+    Qt6::Svg
 )
 
 if(WIN32)

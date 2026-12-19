@@ -404,22 +404,6 @@ bool CapturePipeline::start_rtsp(const QString& rtsp_url, QString* error_out) {
     return true;
 }
 
-bool CapturePipeline::start_synthetic(int width, int height, int fps) {
-    stop();
-    source_kind_ = SourceKind::SyntheticTest;
-    active_device_label_ = QStringLiteral("合成测试流 (%1x%2 @ %3fps)").arg(width).arg(height).arg(fps);
-    capture_seq_.store(0);
-    cur_width_.store(width);
-    cur_height_.store(height);
-    cur_fps_.store(static_cast<double>(fps));
-
-    start_analysis_thread();
-    capture_running_.store(true);
-    capture_thread_ = std::thread(&CapturePipeline::synthetic_loop, this, width, height, fps);
-    emit decode_info_changed(QStringLiteral("解码状态：合成测试帧 (R8 零拷贝)"));
-    return true;
-}
-
 void CapturePipeline::stop() {
     // Stop active recording first
     if (recording_active_.load()) {
@@ -442,7 +426,7 @@ void CapturePipeline::stop() {
     capture_session_.reset();
     camera_.reset();
 
-    // Stop RTSP / synthetic capture thread
+    // Stop RTSP capture thread
     capture_running_.store(false);
     if (rtsp_decoder_) {
         rtsp_decoder_->request_interrupt();
@@ -506,9 +490,7 @@ bool CapturePipeline::start_recording(const SessionOptions& options, QString* er
 
     recording_source_fps_ = options.source_fps;
     recording_device_label_ = active_device_label_.toStdString();
-    recording_source_kind_ = (source_kind_ == SourceKind::RtspStream)
-        ? "rtsp"
-        : (source_kind_ == SourceKind::SyntheticTest ? "synthetic" : "usb");
+    recording_source_kind_ = (source_kind_ == SourceKind::RtspStream) ? "rtsp" : "usb";
 
     {
         std::lock_guard<std::mutex> lock(rec_mtx_);
@@ -651,39 +633,6 @@ void CapturePipeline::rtsp_loop(std::string url) {
         pkt.source_fps = rtsp_decoder_->fps();
         pkt.frame_seq = ++capture_seq_;
         enqueue_capture_frame(std::move(pkt));
-    }
-}
-
-void CapturePipeline::synthetic_loop(int width, int height, int fps) {
-    const auto interval = std::chrono::microseconds(1'000'000 / std::max(1, fps));
-    int phase = 0;
-    while (capture_running_.load()) {
-        const auto t0 = std::chrono::steady_clock::now();
-        FramePacket pkt;
-        pkt.width = width;
-        pkt.height = height;
-        pkt.stride = width;
-        pkt.format = uv::core::PixelFormat::Gray8;
-        pkt.source_fps = static_cast<double>(fps);
-        pkt.frame_seq = ++capture_seq_;
-        pkt.pixels.assign(static_cast<size_t>(width) * static_cast<size_t>(height), 18);
-
-        // Draw 4 moving synthetic bright noise spots (6x6 -> area 36)
-        for (int s = 0; s < 4; ++s) {
-            const int cx = 200 + ((phase * (3 + s) + s * 320) % std::max(1, width - 400));
-            const int cy = 150 + ((phase * (2 + s) + s * 190) % std::max(1, height - 300));
-            for (int dy = -3; dy <= 3; ++dy) {
-                std::memset(pkt.pixels.data() + static_cast<size_t>(cy + dy) * static_cast<size_t>(width) + (cx - 3),
-                            252, 7);
-            }
-        }
-        ++phase;
-        enqueue_capture_frame(std::move(pkt));
-
-        const auto elapsed = std::chrono::steady_clock::now() - t0;
-        if (elapsed < interval) {
-            std::this_thread::sleep_for(interval - elapsed);
-        }
     }
 }
 

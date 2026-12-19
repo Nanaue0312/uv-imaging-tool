@@ -12,6 +12,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -51,7 +52,6 @@ private slots:
     void on_source_mode_changed();
     void on_usb_device_changed();
     void toggle_stream();
-    void toggle_synthetic_stream();
     void toggle_recording();
     void on_detection_param_changed();
     void on_select_output_root();
@@ -77,6 +77,7 @@ private:
     void apply_single_pu_control(const std::string& key, bool enabled, double value, bool from_dataset_panel);
     void update_control_states();
     void sync_dataset_panel_source();
+    void ensure_camera_permission(std::function<void()> on_granted);
     void save_config_silent();
     uv::core::DetectionSettings current_detection_settings() const;
     std::string resolve_native_device_id(const QCameraDevice& cam) const;
@@ -98,7 +99,6 @@ private:
     QLineEdit* rtsp_edit_ = nullptr;
     QPushButton* refresh_btn_ = nullptr;
     QPushButton* open_close_btn_ = nullptr;
-    QPushButton* synthetic_btn_ = nullptr;
     QLabel* fps_label_ = nullptr;
     QLabel* backend_label_ = nullptr;
 

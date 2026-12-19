@@ -149,7 +149,7 @@ jobs:
           host: "mac"
           target: "desktop"
           arch: "clang_64"
-          modules: "qtmultimedia qtshadertools qtimageformats"
+          modules: "qtmultimedia qtshadertools qtimageformats qtsvg"
           cache: true
 
       - name: Install Ninja & FFmpeg
@@ -173,24 +173,24 @@ jobs:
         run: |
           curl -fsSL "https://dl.google.com/android/repository/platform-tools-latest-darwin.zip" -o "${RUNNER_TEMP}/platform-tools-mac.zip"
           unzip -q "${RUNNER_TEMP}/platform-tools-mac.zip" -d "${RUNNER_TEMP}/platform-tools-mac"
-          DEST="build/macos-release/UV Imaging Tool.app/Contents/Resources/platform-tools"
+          DEST="build/macos-release/bin/uv-imaging-tool.app/Contents/Resources/platform-tools"
           mkdir -p "${DEST}"
           cp "${RUNNER_TEMP}/platform-tools-mac/platform-tools/adb" "${DEST}/adb"
           chmod +x "${DEST}/adb"
           # Re-sign after adding Resources/platform-tools/adb
-          codesign --force --deep --sign - "build/macos-release/UV Imaging Tool.app"
-          codesign --verify --deep --strict "build/macos-release/UV Imaging Tool.app"
+          codesign --force --deep --sign - "build/macos-release/bin/uv-imaging-tool.app"
+          codesign --verify --deep --strict "build/macos-release/bin/uv-imaging-tool.app"
 
       - name: Smoke-test deployed .app bundle
         run: |
-          "build/macos-release/UV Imaging Tool.app/Contents/MacOS/uv-imaging-tool" --smoke-test
+          "build/macos-release/bin/uv-imaging-tool.app/Contents/MacOS/uv-imaging-tool" --smoke-test
 
       - name: Create compressed DMG
         run: |
           TAG="${{ needs.resolve-meta.outputs.tag }}"
           mkdir -p build/release-artifacts
           bash scripts/create_dmg.sh \
-            "build/macos-release/UV Imaging Tool.app" \
+            "build/macos-release/bin/uv-imaging-tool.app" \
             "build/release-artifacts/uv-imaging-tool-${TAG}-macos-arm64.dmg"
 
       - uses: actions/upload-artifact@v4
@@ -224,6 +224,6 @@ jobs:
             ## 内部检测分发说明
             - **Windows（绿色便携版，推荐产线/N100 工控机）**：下载 `*-win64-portable.zip`，解压后直接双击 `uv-imaging-tool.exe`（已内置 `platform-tools/adb.exe`）。
             - **Windows（MSI 安装包）**：下载 `*-win64.msi`，支持双击向导或静默命令 `msiexec /i uv-imaging-tool-*-win64.msi /qn` 安装到当前用户目录并生成桌面/开始菜单快捷方式，新版本自动覆盖升级。首次运行若遇 SmartScreen 提示，点击「更多信息 -> 仍要运行」。
-            - **macOS (Apple Silicon arm64)**：下载 `*-macos-arm64.dmg`，拖入 `Applications`。由于未进行 Apple 公证，首次打开若受 Gatekeeper 拦截，请在终端执行一次 `xattr -cr "/Applications/UV Imaging Tool.app"` 或在「系统设置 -> 隐私与安全性」点击「仍要打开」。
+            - **macOS (Apple Silicon arm64)**：下载 `*-macos-arm64.dmg`，拖入 `Applications`。由于未进行 Apple 公证，首次打开若受 Gatekeeper 拦截，请在终端执行一次 `xattr -cr "/Applications/uv-imaging-tool.app"` 或在「系统设置 -> 隐私与安全性」点击「仍要打开」。
           files: |
             release-files/*

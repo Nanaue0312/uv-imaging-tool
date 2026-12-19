@@ -383,7 +383,7 @@ void DatasetPanel::on_toggle_capture() {
 void DatasetPanel::start_capture() {
     if (!stream_open_ || !pipeline_ || !pipeline_->is_running()) {
         QMessageBox::warning(this, QStringLiteral("未打开画面"),
-                             QStringLiteral("请先在顶部工具栏打开 USB 相机、RTSP 流或合成测试流，再开始无损采集。"));
+                             QStringLiteral("请先在顶部工具栏打开 USB 相机或 RTSP 流，再开始无损采集。"));
         return;
     }
     if (active_capture_) return;

@@ -98,10 +98,29 @@ cmake --preset macos-arm64-release -DCMAKE_PREFIX_PATH="$Qt6_DIR"
 cmake --build --preset macos-arm64-release --parallel
 ctest --preset macos-arm64-release --output-on-failure
 
-# 3. 打包 .app 应用包（含 Homebrew dylib 收拢校验与 ad-hoc 签名）与 .dmg 镜像
+# 3. 打包 .app 应用包并生成 .dmg 镜像
+# deploy_macos 会自动写入 Contents/Resources/qt.conf、收拢 QtSvg 与 FFmpeg 等动态库、
+# 清理 /opt/homebrew 与 /usr/local 依赖及 LC_RPATH、校验 Info.plist（含 NSCameraUsageDescription）并执行签名校验
 cmake --build --preset macos-arm64-release --target deploy_macos
-./scripts/create_dmg.sh "build/macos-release/UV Imaging Tool.app" "build/release-artifacts/uv-imaging-tool-v0.2.0-macos-arm64.dmg"
+./scripts/create_dmg.sh "build/macos-release/bin/uv-imaging-tool.app" "build/release-artifacts/uv-imaging-tool-v0.2.0-macos-arm64.dmg"
+
+# 4. 本地验证打包产物（挂载 DMG 拷贝至临时目录，在干净环境变量下测试）
+hdiutil attach "build/release-artifacts/uv-imaging-tool-v0.2.0-macos-arm64.dmg" -mountpoint /tmp/uv-dmg-test
+rm -rf /tmp/uv-test-app && mkdir -p /tmp/uv-test-app
+ditto "/tmp/uv-dmg-test/uv-imaging-tool.app" "/tmp/uv-test-app/uv-imaging-tool.app"
+hdiutil detach /tmp/uv-dmg-test
+
+env -i HOME="$HOME" USER="$USER" PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+  "/tmp/uv-test-app/uv-imaging-tool.app/Contents/MacOS/uv-imaging-tool" --version
+env -i HOME="$HOME" USER="$USER" PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+  "/tmp/uv-test-app/uv-imaging-tool.app/Contents/MacOS/uv-imaging-tool" --smoke-test
+env -i HOME="$HOME" USER="$USER" PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+  "/tmp/uv-test-app/uv-imaging-tool.app/Contents/MacOS/uv-imaging-tool" \
+  --benchmark --frames 60 --mode record --record-video --video-encoder auto
+open "/tmp/uv-test-app/uv-imaging-tool.app"
 ```
+
+> **macOS 干净重打包提示**：若需要重新执行 `deploy_macos`，请先 `rm -rf build/macos-release/bin/uv-imaging-tool.app` 后再重新运行 `cmake --preset macos-arm64-release` 与编译，以确保 CMake 重新生成 `Contents/Info.plist` 且避免 `macdeployqt` 重复扫描旧包中的动态库。打开 GUI 首次点击「打开画面」时会弹出系统摄像头权限授权框，允许后正常显示画面并启用 Metal 渲染。
 
 > **内部自动发版**：推送 `v*.*.*` Tag（如 `git tag v0.2.0 && git push origin v0.2.0`）会触发 `.github/workflows/release.yml`，自动产出 Windows 便携 ZIP + MSI 安装包、macOS DMG 及 `SHA256SUMS.txt` 并发布至 GitHub Releases。
 
@@ -172,9 +191,10 @@ output/<设备名称>_YYYYMMDD_HHMMSS_microseconds/
 
 ### 4.3 命令行基准测试 (`--benchmark`) 与冒烟测试 (`--smoke-test`)
 
-主程序内置无 GUI 合成基准与启动冒烟测试入口：
+主程序内置无 GUI 合成基准与启动冒烟测试入口（无硬件全链路压力测试统一通过命令行 `--benchmark` 执行）：
 
 ```powershell
+# Windows
 # 1. 启动并测量窗口初始化耗时后立即退出
 .\build\win-clang64-release\dist\uv-imaging-tool.exe --smoke-test
 
@@ -183,6 +203,14 @@ output/<设备名称>_YYYYMMDD_HHMMSS_microseconds/
 
 # 3. 运行 1080p 合成监测 + 硬件编码录像基准测试
 .\build\win-clang64-release\dist\uv-imaging-tool.exe --benchmark --frames 300 --mode record --record-video --video-encoder auto
+```
+
+```bash
+# macOS
+APP_BIN="build/macos-release/bin/uv-imaging-tool.app/Contents/MacOS/uv-imaging-tool"
+"$APP_BIN" --smoke-test
+"$APP_BIN" --benchmark --frames 300 --mode monitor
+"$APP_BIN" --benchmark --frames 300 --mode record --record-video --video-encoder auto
 ```
 
 ---
@@ -201,6 +229,8 @@ output/<设备名称>_YYYYMMDD_HHMMSS_microseconds/
 ├── CMakeLists.txt             # C++20 / Qt6 构建定义与测试目标
 ├── CMakePresets.json          # Windows CLANG64 / MSVC 与 macOS arm64 预设
 ├── cmake/                     # FetchContent 依赖与双端 runtime 打包脚本
+├── scripts/                   # Qt 安装、macOS .app/.dmg 与 Windows 打包脚本
+├── packaging/                 # Windows MSI 安装包配置（WiX）
 ├── shaders/                   # QRhi GLSL 着色器（编译期生成 .qsb）
 ├── resources/                 # Qt 资源文件
 ├── src/

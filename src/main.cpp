@@ -7,10 +7,46 @@
 #include <QApplication>
 #include <QCommandLineOption>
 #include <QCommandLineParser>
+#include <QCoreApplication>
 #include <QElapsedTimer>
+#include <QStringList>
 
 #include <cstring>
+#include <filesystem>
 #include <iostream>
+#include <string>
+
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
+namespace {
+
+#ifdef __APPLE__
+void configure_macos_bundled_plugin_path() {
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    if (size == 0) {
+        return;
+    }
+    std::string buf(size, '\0');
+    if (_NSGetExecutablePath(buf.data(), &size) != 0) {
+        return;
+    }
+    std::error_code ec;
+    const std::filesystem::path exe_path =
+        std::filesystem::weakly_canonical(std::filesystem::path(buf.c_str()), ec);
+    if (ec) {
+        return;
+    }
+    const std::filesystem::path plugins_dir = (exe_path.parent_path() / ".." / "PlugIns").lexically_normal();
+    if (std::filesystem::is_regular_file(plugins_dir / "platforms" / "libqcocoa.dylib", ec) && !ec) {
+        QCoreApplication::setLibraryPaths({QString::fromUtf8(plugins_dir.string().c_str())});
+    }
+}
+#endif
+
+}  // namespace
 
 int main(int argc, char* argv[]) {
     for (int i = 1; i < argc; ++i) {
@@ -21,6 +57,10 @@ int main(int argc, char* argv[]) {
 
     QElapsedTimer startup_timer;
     startup_timer.start();
+
+#ifdef __APPLE__
+    configure_macos_bundled_plugin_path();
+#endif
 
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("UV Imaging Tool"));

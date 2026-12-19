@@ -59,7 +59,7 @@ jobs:
           host: "mac"
           target: "desktop"
           arch: "clang_64"
-          modules: "qtmultimedia qtshadertools qtimageformats"
+          modules: "qtmultimedia qtshadertools qtimageformats qtsvg"
           cache: true
 
       - name: Install Ninja & FFmpeg
