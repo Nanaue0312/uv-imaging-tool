@@ -52,6 +52,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Set up Python for aqtinstall
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Install Qt 6.8.3 (macOS arm64)
         uses: jurplel/install-qt-action@v4
         with:
@@ -59,7 +64,8 @@ jobs:
           host: "mac"
           target: "desktop"
           arch: "clang_64"
-          modules: "qtmultimedia qtshadertools qtimageformats qtsvg"
+          modules: "qtmultimedia qtshadertools qtimageformats"
+          setup-python: "false"
           cache: true
 
       - name: Install Ninja & FFmpeg
