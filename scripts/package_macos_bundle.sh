@@ -76,14 +76,14 @@ is_system_lib() {
 }
 
 list_deps() {
-  otool -L "$1" 2>/dev/null | tail -n +2 | awk '{print $1}'
+  otool -L "$1" 2>/dev/null | awk '/^[[:space:]]/ { print $1 }' | sort -u
 }
 
 list_rpaths() {
   otool -l "$1" 2>/dev/null | awk '
     $1 == "cmd" && $2 == "LC_RPATH" { found = 1; next }
     found && $1 == "path" { print $2; found = 0 }
-  '
+  ' | sort -u
 }
 
 resolve_framework_target() {
