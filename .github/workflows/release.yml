@@ -1,0 +1,229 @@
+name: Build and Publish Internal Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag (e.g. v0.2.0; defaults to ref name on tag push)"
+        required: false
+        default: ""
+      draft:
+        description: "Create as Draft Release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  resolve-meta:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      draft: ${{ steps.meta.outputs.draft }}
+    steps:
+      - name: Resolve release tag and version
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            RAW_TAG="${{ inputs.tag_name }}"
+            if [[ -z "${RAW_TAG}" ]]; then
+              RAW_TAG="v0.2.0-manual-${{ github.run_number }}"
+            fi
+            DRAFT="${{ inputs.draft }}"
+          else
+            RAW_TAG="${{ github.ref_name }}"
+            DRAFT="false"
+          fi
+          VER="${RAW_TAG#v}"
+          # Strip any pre-release suffix for Inno Setup numeric/clean string usage if needed
+          CLEAN_VER="${VER%%-*}"
+          echo "tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
+          echo "draft=${DRAFT}" >> "$GITHUB_OUTPUT"
+
+  package-windows:
+    needs: resolve-meta
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSYS2 CLANG64 toolchain & dependencies
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-lld
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-qt6-base
+            mingw-w64-clang-x86_64-qt6-multimedia
+            mingw-w64-clang-x86_64-qt6-shadertools
+            mingw-w64-clang-x86_64-qt6-svg
+            mingw-w64-clang-x86_64-opencv
+            mingw-w64-clang-x86_64-ffmpeg
+            mingw-w64-clang-x86_64-nlohmann-json
+            mingw-w64-clang-x86_64-catch
+
+      - name: Configure (LLVM/Clang64)
+        run: |
+          VER="${{ needs.resolve-meta.outputs.version }}"
+          cmake --preset win-clang64-release -DUV_VERSION_OVERRIDE="$VER" -DUV_GIT_SHA="$(git rev-parse --short=7 HEAD)"
+
+      - name: Build
+        run: cmake --build --preset win-clang64-release --parallel
+
+      - name: Run Catch2 unit tests
+        run: ctest --preset win-clang64-release
+
+      - name: Deploy Windows runtime bundle
+        run: cmake --build build/win-clang64-release --target deploy_windows
+
+      - name: Download Android Platform-Tools (adb) into dist/platform-tools
+        shell: pwsh
+        run: |
+          $url = "https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
+          $zipPath = "$env:RUNNER_TEMP\platform-tools-win.zip"
+          $extractDir = "$env:RUNNER_TEMP\platform-tools-win"
+          Invoke-WebRequest -Uri $url -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $dest = "build/win-clang64-release/dist/platform-tools"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          foreach ($f in @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "NOTICE.txt")) {
+            $src = Join-Path "$extractDir\platform-tools" $f
+            if (Test-Path $src) {
+              Copy-Item $src -Destination $dest -Force
+            }
+          }
+
+      - name: Smoke-test deployed bundle under clean PATH
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          & "build\win-clang64-release\dist\uv-imaging-tool.exe" --smoke-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install WiX Toolset v5
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          "$env:USERPROFILE\.dotnet\tools\wix.exe" extension add -g WixToolset.UI.wixext/5.0.2
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Create portable ZIP and MSI installer
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.resolve-meta.outputs.tag }}"
+          $ver = "${{ needs.resolve-meta.outputs.version }}"
+          & ".\scripts\package_windows.ps1" `
+            -Tag "$tag" `
+            -AppVersion "$ver" `
+            -DistDir "build\win-clang64-release\dist" `
+            -OutputDir "build\release-artifacts"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: build/release-artifacts/*
+
+  package-macos:
+    needs: resolve-meta
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Qt 6.8.3 (macOS arm64)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          host: "mac"
+          target: "desktop"
+          arch: "clang_64"
+          modules: "qtmultimedia qtshadertools qtimageformats"
+          cache: true
+
+      - name: Install Ninja & FFmpeg
+        run: brew install ninja ffmpeg
+
+      - name: Configure
+        run: |
+          VER="${{ needs.resolve-meta.outputs.version }}"
+          cmake --preset macos-arm64-release -DCMAKE_PREFIX_PATH="$Qt6_DIR" -DUV_VERSION_OVERRIDE="$VER" -DUV_GIT_SHA="$(git rev-parse --short=7 HEAD)"
+
+      - name: Build
+        run: cmake --build --preset macos-arm64-release --parallel
+
+      - name: Run Catch2 unit tests
+        run: ctest --preset macos-arm64-release
+
+      - name: Deploy, verify & sign macOS .app bundle
+        run: cmake --build build/macos-release --target deploy_macos
+
+      - name: Download Android Platform-Tools (adb) into .app Resources
+        run: |
+          curl -fsSL "https://dl.google.com/android/repository/platform-tools-latest-darwin.zip" -o "${RUNNER_TEMP}/platform-tools-mac.zip"
+          unzip -q "${RUNNER_TEMP}/platform-tools-mac.zip" -d "${RUNNER_TEMP}/platform-tools-mac"
+          DEST="build/macos-release/UV Imaging Tool.app/Contents/Resources/platform-tools"
+          mkdir -p "${DEST}"
+          cp "${RUNNER_TEMP}/platform-tools-mac/platform-tools/adb" "${DEST}/adb"
+          chmod +x "${DEST}/adb"
+          # Re-sign after adding Resources/platform-tools/adb
+          codesign --force --deep --sign - "build/macos-release/UV Imaging Tool.app"
+          codesign --verify --deep --strict "build/macos-release/UV Imaging Tool.app"
+
+      - name: Smoke-test deployed .app bundle
+        run: |
+          "build/macos-release/UV Imaging Tool.app/Contents/MacOS/uv-imaging-tool" --smoke-test
+
+      - name: Create compressed DMG
+        run: |
+          TAG="${{ needs.resolve-meta.outputs.tag }}"
+          mkdir -p build/release-artifacts
+          bash scripts/create_dmg.sh \
+            "build/macos-release/UV Imaging Tool.app" \
+            "build/release-artifacts/uv-imaging-tool-${TAG}-macos-arm64.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: build/release-artifacts/*.dmg
+
+  publish-release:
+    needs: [resolve-meta, package-windows, package-macos]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.draft)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Compute SHA256 checksums
+        run: |
+          mkdir -p release-files
+          find artifacts -type f -exec mv -t release-files {} +
+          (cd release-files && sha256sum * > SHA256SUMS.txt)
+          cat release-files/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-meta.outputs.tag }}
+          draft: ${{ needs.resolve-meta.outputs.draft == 'true' }}
+          generate_release_notes: true
+          body: |
+            ## 内部检测分发说明
+            - **Windows（绿色便携版，推荐产线/N100 工控机）**：下载 `*-win64-portable.zip`，解压后直接双击 `uv-imaging-tool.exe`（已内置 `platform-tools/adb.exe`）。
+            - **Windows（MSI 安装包）**：下载 `*-win64.msi`，支持双击向导或静默命令 `msiexec /i uv-imaging-tool-*-win64.msi /qn` 安装到当前用户目录并生成桌面/开始菜单快捷方式，新版本自动覆盖升级。首次运行若遇 SmartScreen 提示，点击「更多信息 -> 仍要运行」。
+            - **macOS (Apple Silicon arm64)**：下载 `*-macos-arm64.dmg`，拖入 `Applications`。由于未进行 Apple 公证，首次打开若受 Gatekeeper 拦截，请在终端执行一次 `xattr -cr "/Applications/UV Imaging Tool.app"` 或在「系统设置 -> 隐私与安全性」点击「仍要打开」。
+          files: |
+            release-files/*

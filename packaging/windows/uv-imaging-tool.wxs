@@ -1,0 +1,79 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <Package Name="UV Imaging Tool"
+           Manufacturer="UV Imaging"
+           Version="$(var.AppVersion)"
+           UpgradeCode="8D6B4A2F-7E1A-4D88-9F3C-6F21E8E4A912"
+           Scope="perUser"
+           Language="1033"
+           Compressed="yes">
+
+    <SummaryInformation Description="UV Imaging Tool - C++ Qt6 / QRhi / FFmpeg"
+                        Manufacturer="UV Imaging" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed."
+                  AllowSameVersionUpgrades="yes" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="mszip" />
+
+    <Icon Id="AppIcon.exe" SourceFile="$(var.DistDir)\uv-imaging-tool.exe" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.exe" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="UV Imaging Tool" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="UV Imaging Tool" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <ComponentGroup Id="DistFiles" Directory="INSTALLFOLDER">
+      <Files Include="$(var.DistDir)\**" />
+    </ComponentGroup>
+
+    <Component Id="ApplicationShortcuts" Directory="ApplicationProgramsFolder" Guid="4B7F1E92-21D4-476F-9B0A-9E3A64F1B301">
+      <Shortcut Id="StartMenuShortcut"
+                Name="UV Imaging Tool"
+                Description="UV Imaging Tool"
+                Target="[INSTALLFOLDER]uv-imaging-tool.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="AppIcon.exe" />
+      <RemoveFolder Id="CleanStartMenuFolder" On="uninstall" />
+      <RegistryValue Root="HKCU"
+                     Key="Software\UV Imaging\UV Imaging Tool"
+                     Name="StartMenuShortcut"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+
+    <Component Id="DesktopShortcutComponent" Directory="DesktopFolder" Guid="9C28D6E4-5F32-4C19-8D41-71F9D52B8A44">
+      <Shortcut Id="DesktopShortcut"
+                Name="UV Imaging Tool"
+                Description="UV Imaging Tool"
+                Target="[INSTALLFOLDER]uv-imaging-tool.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="AppIcon.exe" />
+      <RegistryValue Root="HKCU"
+                     Key="Software\UV Imaging\UV Imaging Tool"
+                     Name="DesktopShortcut"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+
+    <Feature Id="MainFeature" Title="UV Imaging Tool" Level="1">
+      <ComponentGroupRef Id="DistFiles" />
+      <ComponentRef Id="ApplicationShortcuts" />
+      <ComponentRef Id="DesktopShortcutComponent" />
+    </Feature>
+
+    <ui:WixUI Id="WixUI_Minimal" />
+  </Package>
+
+</Wix>

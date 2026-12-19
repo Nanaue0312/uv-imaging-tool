@@ -1,5 +1,6 @@
 #include "ui/main_window.h"
 
+#include "core/version.h"
 #include "media/recording_types.h"
 #include "ui/dac_panel.h"
 #include "ui/dataset_panel.h"
@@ -42,7 +43,11 @@ MainWindow::MainWindow(const uv::core::AppConfig& config, QWidget* parent)
       config_(config),
       pipeline_(std::make_unique<uv::media::CapturePipeline>(this)),
       analysis_worker_(std::make_unique<uv::media::VideoAnalysisWorker>(this)) {
-    setWindowTitle(QStringLiteral("UV Image 工具集"));
+    setWindowTitle(QStringLiteral("UV Image 工具集 v%1 (%2)")
+                       .arg(QString::fromUtf8(uv::core::kAppVersion.data(),
+                                              static_cast<qsizetype>(uv::core::kAppVersion.size())),
+                            QString::fromUtf8(uv::core::kAppGitSha.data(),
+                                              static_cast<qsizetype>(uv::core::kAppGitSha.size()))));
     resize(1360, 840);
     build_ui();
 

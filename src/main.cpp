@@ -1,5 +1,6 @@
 #include "benchmark/benchmark_cli.h"
 #include "core/config.h"
+#include "core/version.h"
 #include "ui/main_window.h"
 #include "ui/theme.h"
 
@@ -23,7 +24,8 @@ int main(int argc, char* argv[]) {
 
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("UV Imaging Tool"));
-    QApplication::setApplicationVersion(QStringLiteral("0.2.0"));
+    QApplication::setApplicationVersion(
+        QString::fromUtf8(uv::core::kAppVersion.data(), static_cast<qsizetype>(uv::core::kAppVersion.size())));
 
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("UV Imaging Tool (C++ Qt6 Widgets + QRhi)"));

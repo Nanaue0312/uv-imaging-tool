@@ -77,7 +77,10 @@ ctest --preset win-clang64-release --output-on-failure
 # 3. 打包独立便携发行目录（输出至 build/win-clang64-release/dist/uv-imaging-tool.exe）
 cmake --build --preset win-clang64-release --target deploy_windows
 
-# 4. 启动冒烟测试或桌面界面
+# 4. （可选）生成便携 ZIP 与 WiX MSI 安装包（需先安装 WiX v5：`dotnet tool install --global wix --version 5.0.2 && wix extension add -g WixToolset.UI.wixext/5.0.2`）
+.\scripts\package_windows.ps1 -IncludeAdb
+
+# 5. 启动冒烟测试或桌面界面
 .\build\win-clang64-release\dist\uv-imaging-tool.exe --smoke-test
 .\build\win-clang64-release\dist\uv-imaging-tool.exe
 ```
@@ -95,9 +98,12 @@ cmake --preset macos-arm64-release -DCMAKE_PREFIX_PATH="$Qt6_DIR"
 cmake --build --preset macos-arm64-release --parallel
 ctest --preset macos-arm64-release --output-on-failure
 
-# 3. 打包 .app 应用包
+# 3. 打包 .app 应用包（含 Homebrew dylib 收拢校验与 ad-hoc 签名）与 .dmg 镜像
 cmake --build --preset macos-arm64-release --target deploy_macos
+./scripts/create_dmg.sh "build/macos-release/UV Imaging Tool.app" "build/release-artifacts/uv-imaging-tool-v0.2.0-macos-arm64.dmg"
 ```
+
+> **内部自动发版**：推送 `v*.*.*` Tag（如 `git tag v0.2.0 && git push origin v0.2.0`）会触发 `.github/workflows/release.yml`，自动产出 Windows 便携 ZIP + MSI 安装包、macOS DMG 及 `SHA256SUMS.txt` 并发布至 GitHub Releases。
 
 ---
 

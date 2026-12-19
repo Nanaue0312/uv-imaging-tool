@@ -2,6 +2,9 @@
 
 #include "calibration/frame_capture.h"
 
+#include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
 #include <QProcess>
 #include <QStringList>
 
@@ -166,9 +169,34 @@ std::vector<uint8_t> read_all_bytes(const std::filesystem::path& p) {
     return out;
 }
 
+QString resolve_adb_executable() {
+    if (QCoreApplication::instance()) {
+        const QString app_dir = QCoreApplication::applicationDirPath();
+#ifdef _WIN32
+        const QStringList candidates = {
+            QDir(app_dir).filePath(QStringLiteral("adb.exe")),
+            QDir(app_dir).filePath(QStringLiteral("platform-tools/adb.exe")),
+        };
+#else
+        const QStringList candidates = {
+            QDir(app_dir).filePath(QStringLiteral("adb")),
+            QDir(app_dir).filePath(QStringLiteral("../Resources/platform-tools/adb")),
+            QDir(app_dir).filePath(QStringLiteral("platform-tools/adb")),
+        };
+#endif
+        for (const QString& candidate : candidates) {
+            const QFileInfo fi(candidate);
+            if (fi.exists() && fi.isFile()) {
+                return fi.absoluteFilePath();
+            }
+        }
+    }
+    return QStringLiteral("adb");
+}
+
 CommandResult default_qprocess_runner(const std::vector<std::string>& args, int timeout_ms) {
     QProcess proc;
-    proc.setProgram(QStringLiteral("adb"));
+    proc.setProgram(resolve_adb_executable());
     QStringList qargs;
     qargs.reserve(static_cast<int>(args.size()));
     for (const auto& a : args) {

@@ -8,8 +8,15 @@ if(POLICY CMP0169)
     cmake_policy(SET CMP0169 OLD)
 endif()
 
+set(UV_VERSION_OVERRIDE "" CACHE STRING "Optional version override (e.g. from CI release tag)")
+if(UV_VERSION_OVERRIDE)
+    set(_uv_proj_version "${UV_VERSION_OVERRIDE}")
+else()
+    set(_uv_proj_version "0.2.0")
+endif()
+
 project(uv_imaging_tool
-    VERSION 0.2.0
+    VERSION ${_uv_proj_version}
     DESCRIPTION "UV Imaging Tool - C++ Qt 6 Widgets & QRhi rewrite"
     LANGUAGES CXX C
 )
@@ -17,6 +24,28 @@ project(uv_imaging_tool
 if(APPLE)
     enable_language(OBJCXX)
 endif()
+
+# Single source of truth for application version & short git SHA
+set(UV_GIT_SHA "unknown" CACHE STRING "Short Git commit SHA embedded in version metadata")
+if(UV_GIT_SHA STREQUAL "unknown")
+    find_package(Git QUIET)
+    if(GIT_FOUND)
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" rev-parse --short=7 HEAD
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+            OUTPUT_VARIABLE _uv_git_sha
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+        if(_uv_git_sha)
+            set(UV_GIT_SHA "${_uv_git_sha}")
+        endif()
+    endif()
+endif()
+add_compile_definitions(
+    UV_APP_VERSION_STR="${PROJECT_VERSION}"
+    UV_APP_GIT_SHA_STR="${UV_GIT_SHA}"
+)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -178,6 +207,15 @@ set(UV_APP_SOURCES
     src/ui/main_window.cpp
     resources/theme.qrc
 )
+
+if(WIN32)
+    configure_file(
+        "${CMAKE_SOURCE_DIR}/cmake/app_version.rc.in"
+        "${CMAKE_BINARY_DIR}/app_version.rc"
+        @ONLY
+    )
+    list(APPEND UV_APP_SOURCES "${CMAKE_BINARY_DIR}/app_version.rc")
+endif()
 
 qt_add_executable(uv-imaging-tool
     WIN32

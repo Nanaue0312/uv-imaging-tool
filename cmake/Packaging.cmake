@@ -55,8 +55,10 @@ function(uv_configure_packaging target_name)
                 COMMAND "${MACDEPLOYQT_EXECUTABLE}"
                     "$<TARGET_BUNDLE_DIR:${target_name}>"
                     -always-overwrite
+                COMMAND bash "${CMAKE_SOURCE_DIR}/scripts/package_macos_bundle.sh"
+                    "$<TARGET_BUNDLE_DIR:${target_name}>"
                 DEPENDS ${target_name}
-                COMMENT "Deploying macOS Qt6 frameworks into .app bundle"
+                COMMENT "Deploying macOS Qt6 frameworks, bundling dylibs, and signing .app bundle"
             )
         endif()
     endif()

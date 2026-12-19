@@ -1,7 +1,10 @@
 # Recursively resolve and copy non-system DLLs from SYS_BIN_DIR into DEST_DIR
 # using llvm-objdump -p (works reliably for MSYS2 CLANG64 / LLVM binaries).
+# Seed the BFS queue with both TARGET_EXE and any deployed Qt plugin DLLs under DEST_DIR.
 
 set(_queue "${TARGET_EXE}")
+file(GLOB_RECURSE _plugin_dlls "${DEST_DIR}/*/*.dll")
+list(APPEND _queue ${_plugin_dlls})
 set(_visited "")
 
 while(_queue)
