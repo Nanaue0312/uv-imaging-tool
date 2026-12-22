@@ -490,6 +490,7 @@ QScrollBar::sub-page:horizontal {
 
 QCheckBox {
     spacing: 6px;
+    padding-right: 4px;
     color: #1e293b;
 }
 

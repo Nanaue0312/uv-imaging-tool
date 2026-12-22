@@ -57,6 +57,7 @@ private:
     void load_video_file(const std::filesystem::path& path);
     void load_video_frame(int frame_index_1based, bool fit_view);
     void render_current();
+    void sync_auto_contrast_for_new_frame();
     void update_controls();
 
     std::optional<uv::core::FlatfieldAssetData> asset_;
@@ -79,6 +80,8 @@ private:
     QLabel* status_label_ = nullptr;
     QPushButton* preview_btn_ = nullptr;
     QCheckBox* toggle_check_ = nullptr;
+    QCheckBox* auto_contrast_check_ = nullptr;
+    bool user_toggled_contrast_ = false;
     QPushButton* batch_btn_ = nullptr;
     QPushButton* close_btn_ = nullptr;
 

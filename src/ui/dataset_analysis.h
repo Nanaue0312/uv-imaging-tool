@@ -150,6 +150,8 @@ private:
     QPushButton* fit_button_ = nullptr;
     QPushButton* actual_button_ = nullptr;
     QCheckBox* auto_focus_check_ = nullptr;
+    QCheckBox* auto_contrast_check_ = nullptr;
+    bool user_toggled_contrast_ = false;
 
     // Manual marking toolbar
     QButtonGroup* tool_mode_group_ = nullptr;

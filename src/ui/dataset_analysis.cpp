@@ -73,9 +73,9 @@ DatasetAnalysisWidget::DatasetAnalysisWidget(const std::filesystem::path& output
 
     sample_spin_ = new QSpinBox(dataset_card);
     sample_spin_->setRange(uv::calibration::kFlatfieldMinFrames, uv::calibration::kFlatfieldMaxFrames);
-    sample_spin_->setValue(24);
+    sample_spin_->setValue(64);
     sample_spin_->setSuffix(QStringLiteral(" 帧"));
-    sample_spin_->setToolTip(QStringLiteral("每组等距抽取用于统计中位数与帧间噪声的最大帧数（5~64 帧）"));
+    sample_spin_->setToolTip(QStringLiteral("每组等距抽取用于统计浮点稳健均值与帧间噪声的最大帧数（5~160 帧）"));
 
     run_button_ = new QPushButton(QStringLiteral("开始分析"), dataset_card);
     set_button_role(run_button_, "primary");
@@ -288,6 +288,16 @@ DatasetAnalysisWidget::DatasetAnalysisWidget(const std::filesystem::path& output
 
     auto_focus_check_ = new QCheckBox(QStringLiteral("选中自动放大"), left_pane);
     auto_focus_check_->setChecked(false);
+    auto_focus_check_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+
+    auto_contrast_check_ = new QCheckBox(QStringLiteral("显示增强"), left_pane);
+    auto_contrast_check_->setChecked(false);
+    auto_contrast_check_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    auto_contrast_check_->setToolTip(QStringLiteral("仅对预览画面按参考图 p0.5~p99.5 做对比度拉伸，方便复核暗画面缺陷与残边，不影响导出与板端参数"));
+    connect(auto_contrast_check_, &QCheckBox::toggled, this, [this](bool checked) {
+        user_toggled_contrast_ = true;
+        if (canvas_) canvas_->set_auto_contrast(checked);
+    });
 
     canvas_bar->addWidget(zoom_out_btn_);
     canvas_bar->addWidget(zoom_label_);
@@ -296,6 +306,8 @@ DatasetAnalysisWidget::DatasetAnalysisWidget(const std::filesystem::path& output
     canvas_bar->addWidget(actual_button_);
     canvas_bar->addSpacing(6);
     canvas_bar->addWidget(auto_focus_check_);
+    canvas_bar->addSpacing(14);
+    canvas_bar->addWidget(auto_contrast_check_);
     canvas_bar->addStretch(1);
     left_layout->addLayout(canvas_bar);
     splitter->addWidget(left_pane);
@@ -825,6 +837,13 @@ void DatasetAnalysisWidget::on_analysis_finished() {
         set_datasets_collapsed(true);
     }
     canvas_->set_result(reference_rgb_, *result_);
+    if (!user_toggled_contrast_) {
+        const bool enable_enhance = canvas_->is_reference_dark();
+        auto_contrast_check_->blockSignals(true);
+        auto_contrast_check_->setChecked(enable_enhance);
+        auto_contrast_check_->blockSignals(false);
+        canvas_->set_auto_contrast(enable_enhance);
+    }
     rebuild_candidate_list_preserving_state();
     if (items_->count() > 0) {
         items_->blockSignals(true);
@@ -1298,6 +1317,7 @@ void DatasetAnalysisWidget::update_controls() {
     fit_button_->setEnabled(has_canvas);
     actual_button_->setEnabled(has_canvas);
     auto_focus_check_->setEnabled(has_canvas);
+    auto_contrast_check_->setEnabled(has_canvas);
     kind_filter_combo_->setEnabled(has_canvas);
 
     bool checkable_exists = false;

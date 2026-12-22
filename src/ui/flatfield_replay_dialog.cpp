@@ -103,6 +103,14 @@ FlatfieldReplayDialog::FlatfieldReplayDialog(
     toggle_check_->setChecked(true);
     connect(toggle_check_, &QCheckBox::toggled, this, &FlatfieldReplayDialog::on_toggle_corrected);
 
+    auto_contrast_check_ = new QCheckBox(QStringLiteral("显示增强"), this);
+    auto_contrast_check_->setChecked(false);
+    auto_contrast_check_->setToolTip(QStringLiteral("仅对预览画面按原图 p0.5~p99.5 做对比度拉伸，方便对照暗画面前后效果，不影响导出"));
+    connect(auto_contrast_check_, &QCheckBox::toggled, this, [this](bool checked) {
+        user_toggled_contrast_ = true;
+        if (canvas_) canvas_->set_auto_contrast(checked);
+    });
+
     batch_btn_ = new QPushButton(QStringLiteral("批量输出到新目录…"), this);
     connect(batch_btn_, &QPushButton::clicked, this, &FlatfieldReplayDialog::on_batch_export);
 
@@ -111,6 +119,8 @@ FlatfieldReplayDialog::FlatfieldReplayDialog(
 
     actions->addWidget(preview_btn_);
     actions->addWidget(toggle_check_);
+    actions->addSpacing(14);
+    actions->addWidget(auto_contrast_check_);
     actions->addStretch(1);
     actions->addWidget(batch_btn_);
     actions->addWidget(close_btn_);
@@ -161,6 +171,8 @@ void FlatfieldReplayDialog::set_asset(
         original_rgb_ = *initial_rgb;
         corrected_rgb_ = uv::calibration::apply_asset_rgb(original_rgb_, *asset_, asset_->domain);
         has_frames_ = true;
+        canvas_->update_auto_contrast_reference(original_rgb_);
+        sync_auto_contrast_for_new_frame();
         render_current();
         canvas_->fit_image();
         status_label_->setText(QStringLiteral("已加载参考画面效果预览 · 滚轮缩放；取消勾选「显示校正后」可对照原图。"));
@@ -228,6 +240,8 @@ void FlatfieldReplayDialog::on_preview_image() {
         original_rgb_ = uv::calibration::load_image_rgb(p);
         corrected_rgb_ = uv::calibration::apply_asset_rgb(original_rgb_, *asset_, asset_->domain);
         has_frames_ = true;
+        canvas_->update_auto_contrast_reference(original_rgb_);
+        sync_auto_contrast_for_new_frame();
         render_current();
         canvas_->fit_image();
         status_label_->setText(path + QStringLiteral(" · 滚轮缩放；切换原图/校正图时保持视野。"));
@@ -295,6 +309,8 @@ void FlatfieldReplayDialog::load_video_file(const std::filesystem::path& path) {
     corrected_rgb_ = uv::calibration::apply_asset_rgb(rgb, *asset_, asset_->domain);
     original_rgb_ = std::move(rgb);
     has_frames_ = true;
+    canvas_->update_auto_contrast_reference(original_rgb_);
+    sync_auto_contrast_for_new_frame();
 
     video_path_ = path;
     video_total_frames_ = std::max(1, total);
@@ -342,6 +358,7 @@ void FlatfieldReplayDialog::load_video_frame(int frame_index_1based, bool fit_vi
         original_rgb_ = std::move(rgb);
         corrected_rgb_ = std::move(corrected);
         has_frames_ = true;
+        canvas_->update_auto_contrast_reference(original_rgb_);
         video_current_frame_ = target;
 
         frame_slider_->blockSignals(true);
@@ -397,9 +414,21 @@ void FlatfieldReplayDialog::on_toggle_corrected(bool) {
     render_current();
 }
 
+void FlatfieldReplayDialog::sync_auto_contrast_for_new_frame() {
+    if (!user_toggled_contrast_ && auto_contrast_check_ && canvas_) {
+        const bool enable_enhance = canvas_->is_reference_dark();
+        auto_contrast_check_->blockSignals(true);
+        auto_contrast_check_->setChecked(enable_enhance);
+        auto_contrast_check_->blockSignals(false);
+        canvas_->set_auto_contrast(enable_enhance);
+    }
+}
+
 void FlatfieldReplayDialog::render_current() {
     if (!has_frames_) return;
-    canvas_->set_image(toggle_check_->isChecked() ? corrected_rgb_ : original_rgb_, /*reset_view=*/false);
+    canvas_->set_image(toggle_check_->isChecked() ? corrected_rgb_ : original_rgb_,
+                       /*reset_view=*/false,
+                       /*update_stretch_ref=*/false);
 }
 
 void FlatfieldReplayDialog::on_batch_export() {
@@ -488,6 +517,7 @@ void FlatfieldReplayDialog::update_controls() {
     preview_btn_->setEnabled(ready);
     batch_btn_->setEnabled(ready);
     toggle_check_->setEnabled(has_frames_ && idle);
+    auto_contrast_check_->setEnabled(has_frames_ && idle);
     prev_frame_btn_->setEnabled(idle && has_video && video_current_frame_ > 1);
     next_frame_btn_->setEnabled(idle && has_video && video_current_frame_ < video_total_frames_);
     frame_slider_->setEnabled(idle && has_video && video_total_frames_ > 1);

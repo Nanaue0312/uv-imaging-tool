@@ -14,7 +14,7 @@
 namespace uv::calibration {
 
 inline constexpr int kFlatfieldMinFrames = 5;
-inline constexpr int kFlatfieldMaxFrames = 64;
+inline constexpr int kFlatfieldMaxFrames = 160;
 inline constexpr size_t kFlatfieldMaxPixels = 4096u * 4096u;
 
 class ScanCancelled : public std::runtime_error {
@@ -115,7 +115,7 @@ void save_image_png(const std::filesystem::path& path, const ImageRgb8& rgb);
 DatasetScanOutput scan_datasets(const std::vector<std::filesystem::path>& directories,
                                 bool geometry_confirmed = true,
                                 bool allow_mixed_sources = true,
-                                int sample_count = 24,
+                                int sample_count = 64,
                                 const CancelCallback& cancel = nullptr);
 
 /**

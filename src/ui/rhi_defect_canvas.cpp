@@ -156,6 +156,10 @@ void RhiDefectCanvas::clear_view() {
     zoom_ = 1.0;
     fit_to_view_ = true;
     hover_inside_ = false;
+    stretch_valid_ = false;
+    stretch_lo_ = 0.0f;
+    stretch_hi_ = 255.0f;
+    reference_p99_ = 255;
     notify_view_changed();
 }
 
@@ -249,7 +253,78 @@ void RhiDefectCanvas::rebuild_mask_texture() {
     mask_dirty_ = true;
 }
 
-void RhiDefectCanvas::set_image(const uv::calibration::ImageRgb8& rgb, bool reset_view) {
+void RhiDefectCanvas::set_auto_contrast(bool enabled) {
+    if (auto_contrast_ == enabled) return;
+    auto_contrast_ = enabled;
+    update();
+}
+
+void RhiDefectCanvas::update_auto_contrast_reference(const uv::calibration::ImageRgb8& rgb) {
+    if (rgb.empty()) {
+        stretch_valid_ = false;
+        stretch_lo_ = 0.0f;
+        stretch_hi_ = 255.0f;
+        reference_p99_ = 255;
+        return;
+    }
+
+    int hist[256]{};
+    int64_t total = 0;
+    const uint8_t* data = rgb.data.data();
+    const int w = rgb.width;
+    const int h = rgb.height;
+    for (int y = 0; y < h; y += 2) {
+        const size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(w) * 3u;
+        for (int x = 0; x < w; x += 2) {
+            const size_t off = row_off + static_cast<size_t>(x) * 3u;
+            const int luma = static_cast<int>(
+                0.299 * data[off + 0] + 0.587 * data[off + 1] + 0.114 * data[off + 2] + 0.5);
+            ++hist[std::clamp(luma, 0, 255)];
+            ++total;
+        }
+    }
+    if (total <= 0) {
+        stretch_valid_ = false;
+        return;
+    }
+
+    auto percentile = [&](double p) -> int {
+        const int64_t target = static_cast<int64_t>(std::ceil(static_cast<double>(total) * p));
+        int64_t acc = 0;
+        for (int v = 0; v < 256; ++v) {
+            acc += hist[v];
+            if (acc >= target) return v;
+        }
+        return 255;
+    };
+
+    const int p005 = percentile(0.005);
+    const int p990 = percentile(0.99);
+    const int p995 = percentile(0.995);
+
+    const float raw_span = std::max(1.0f, static_cast<float>(p995 - p005));
+    float lo = std::max(0.0f, static_cast<float>(p005) - std::max(2.0f, 0.08f * raw_span));
+    float hi = std::min(255.0f, static_cast<float>(p995) + std::max(4.0f, 0.30f * raw_span));
+    constexpr float kMinStretchSpan = 48.0f;
+    if (hi - lo < kMinStretchSpan) {
+        hi = std::min(255.0f, lo + kMinStretchSpan);
+        if (hi - lo < kMinStretchSpan) {
+            lo = std::max(0.0f, hi - kMinStretchSpan);
+        }
+    }
+
+    stretch_lo_ = lo;
+    stretch_hi_ = hi;
+    reference_p99_ = p990;
+    stretch_valid_ = true;
+    update();
+}
+
+void RhiDefectCanvas::set_image(const uv::calibration::ImageRgb8& rgb,
+                                bool reset_view,
+                                bool update_stretch_ref) {
+    const QSize new_sz(rgb.width, rgb.height);
+    const bool size_changed = (new_sz != image_size_);
     original_rgb_ = rgb;
     corrected_rgb_ = {};
     has_result_ = false;
@@ -257,6 +332,9 @@ void RhiDefectCanvas::set_image(const uv::calibration::ImageRgb8& rgb, bool rese
     asset_ = {};
     highlighted_index_ = -1;
     view_mode_ = DefectViewMode::Original;
+    if (update_stretch_ref && (reset_view || !stretch_valid_ || size_changed)) {
+        update_auto_contrast_reference(original_rgb_);
+    }
     upload_rgba_from_rgb(original_rgb_);
     rebuild_mask_texture();
     if (reset_view) {
@@ -278,6 +356,7 @@ void RhiDefectCanvas::set_result(const uv::calibration::ImageRgb8& original_rgb,
     has_checked_filter_ = false;
     highlighted_index_ = -1;
     view_mode_ = DefectViewMode::Overlay;
+    update_auto_contrast_reference(original_rgb_);
     upload_rgba_from_rgb(original_rgb_);
     rebuild_mask_texture();
     fit_to_view_ = true;
@@ -794,7 +873,13 @@ void RhiDefectCanvas::render(QRhiCommandBuffer* cb) {
     u.params[0] = has_image_ ? 1.0f : 0.0f;
     u.params[1] = (has_result_ && view_mode_ == DefectViewMode::Overlay) ? 1.0f : 0.0f;
     u.params[2] = 0.55f;  // subtle semi-transparent region fill
-    u.params[3] = 0.0f;
+    u.params[3] = (auto_contrast_ && stretch_valid_) ? 1.0f : 0.0f;
+    const float lo_norm = stretch_lo_ / 255.0f;
+    const float range_norm = std::max((stretch_hi_ - stretch_lo_) / 255.0f, 1.0f / 255.0f);
+    u.stretch[0] = lo_norm;
+    u.stretch[1] = 1.0f / range_norm;
+    u.stretch[2] = 1.0f;
+    u.stretch[3] = 0.0f;
     rub->updateDynamicBuffer(ubuf_.get(), 0, sizeof(u), &u);
 
     const QSize out_sz = renderTarget()->pixelSize();

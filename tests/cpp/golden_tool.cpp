@@ -6,6 +6,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -18,7 +19,7 @@
 
 int main(int argc, char* argv[]) {
     if (argc < 2) {
-        std::cerr << "Usage: uv_golden_tool <out_dir>\n";
+        std::cerr << "Usage: uv_golden_tool <out_dir> [sample_count]\n";
         return 2;
     }
     const std::filesystem::path out_dir(argv[1]);
@@ -106,8 +107,13 @@ int main(int argc, char* argv[]) {
     // 5. If Python-generated flatfield datasets exist under out_dir/ff_datasets, run scan_datasets
     const auto ff_dir = out_dir / "ff_datasets";
     if (std::filesystem::exists(ff_dir)) {
+        const int sample_count = (argc >= 3)
+            ? std::clamp(std::stoi(argv[2]),
+                         uv::calibration::kFlatfieldMinFrames,
+                         uv::calibration::kFlatfieldMaxFrames)
+            : 5;
         const auto discovered = uv::calibration::discover_datasets(ff_dir);
-        const auto scan_out = uv::calibration::scan_datasets(discovered, true, true, 5);
+        const auto scan_out = uv::calibration::scan_datasets(discovered, true, true, sample_count);
         nlohmann::json ff_j;
         ff_j["width"] = scan_out.result.asset.width;
         ff_j["height"] = scan_out.result.asset.height;

@@ -56,7 +56,9 @@ public:
     /**
      * Load a standalone RGB image (for ReplayDialog without candidates).
      */
-    void set_image(const uv::calibration::ImageRgb8& rgb, bool reset_view = true);
+    void set_image(const uv::calibration::ImageRgb8& rgb,
+                   bool reset_view = true,
+                   bool update_stretch_ref = true);
 
     /**
      * Load analysis result + reference RGB frame for interactive candidate review.
@@ -74,6 +76,11 @@ public:
     void set_manual_overlay(const std::vector<std::pair<int, int>>& manual_pixels,
                             const std::vector<uv::calibration::Candidate>& all_candidates,
                             const std::set<int>& checked_indices);
+
+    void set_auto_contrast(bool enabled);
+    bool auto_contrast() const { return auto_contrast_; }
+    void update_auto_contrast_reference(const uv::calibration::ImageRgb8& rgb);
+    bool is_reference_dark() const { return stretch_valid_ && reference_p99_ < 80; }
 
     void set_tool_mode(CanvasToolMode mode);
     CanvasToolMode tool_mode() const { return tool_mode_; }
@@ -115,7 +122,8 @@ private:
 
     struct CanvasUniforms {
         float uv_scale_offset[4];  // xy = scale, zw = offset
-        float params[4];           // x = hasImage, y = showOverlay, z = overlayOpacity, w = unused
+        float params[4];           // x = hasImage, y = showOverlay, z = overlayOpacity, w = displayEnhance
+        float stretch[4];          // x = loNorm, y = invRange, z = gamma, w = unused
     };
 
     void ensure_textures(QRhi* rhi);
@@ -173,6 +181,11 @@ private:
     QPoint last_paint_pos_;
     QPoint hover_img_pos_{-1, -1};
     bool hover_inside_ = false;
+    bool auto_contrast_ = false;
+    bool stretch_valid_ = false;
+    float stretch_lo_ = 0.0f;
+    float stretch_hi_ = 255.0f;
+    int reference_p99_ = 255;
 
     DefectVectorOverlay* overlay_ = nullptr;
 };

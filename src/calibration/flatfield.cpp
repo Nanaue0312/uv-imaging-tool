@@ -588,9 +588,13 @@ float median_3(float a, float b, float c) {
 
 struct LevelStats {
     cv::Mat f;     // CV_8UC1 temporal median (t[..., n//2])
+    cv::Mat f32;   // CV_32FC1 temporal 20% trimmed mean
+    cv::Mat sigma; // CV_32FC1 robust temporal standard deviation
     cv::Mat mad;   // CV_8UC1 temporal MAD (partitioned at n//2)
     cv::Mat low;   // CV_8UC1 temporal 20th percentile (t[..., (n-1)//5])
     cv::Mat high;  // CV_8UC1 temporal 80th percentile (t[..., n-1-(n-1)//5])
+    int frame_count = 0;
+    int trimmed_count = 0;
     double brightness = 0.0;
     bool clipped = false;
     bool drift = false;
@@ -632,6 +636,8 @@ LevelStats summarize_gray_frames(const std::vector<cv::Mat>& images,
     const int w = expected_w;
     LevelStats out;
     out.f = cv::Mat(h, w, CV_8UC1);
+    out.f32 = cv::Mat(h, w, CV_32FC1);
+    out.sigma = cv::Mat(h, w, CV_32FC1);
     out.mad = cv::Mat(h, w, CV_8UC1);
     out.low = cv::Mat(h, w, CV_8UC1);
     out.high = cv::Mat(h, w, CV_8UC1);
@@ -639,6 +645,9 @@ LevelStats summarize_gray_frames(const std::vector<cv::Mat>& images,
     const int idx_low = (n - 1) / 5;
     const int idx_mid = n / 2;
     const int idx_high = n - 1 - idx_low;
+    const int trimmed_n = idx_high - idx_low + 1;
+    out.frame_count = n;
+    out.trimmed_count = trimmed_n;
 
     std::vector<uint8_t> vals(static_cast<size_t>(n));
     std::vector<uint8_t> devs(static_cast<size_t>(n));
@@ -648,13 +657,25 @@ LevelStats summarize_gray_frames(const std::vector<cv::Mat>& images,
             check_cancel(cancel);
         }
         uint8_t* f_row = out.f.ptr<uint8_t>(y);
+        float* f32_row = out.f32.ptr<float>(y);
+        float* sigma_row = out.sigma.ptr<float>(y);
         uint8_t* mad_row = out.mad.ptr<uint8_t>(y);
         uint8_t* low_row = out.low.ptr<uint8_t>(y);
         uint8_t* high_row = out.high.ptr<uint8_t>(y);
 
         for (int x = 0; x < w; ++x) {
+            double sum_all = 0.0;
+            double sum2_all = 0.0;
+            uint8_t min_v = 255;
+            uint8_t max_v = 0;
             for (int k = 0; k < n; ++k) {
-                vals[static_cast<size_t>(k)] = images[static_cast<size_t>(k)].ptr<uint8_t>(y)[x];
+                const uint8_t v = images[static_cast<size_t>(k)].ptr<uint8_t>(y)[x];
+                vals[static_cast<size_t>(k)] = v;
+                const double dv = static_cast<double>(v);
+                sum_all += dv;
+                sum2_all += dv * dv;
+                if (v < min_v) min_v = v;
+                if (v > max_v) max_v = v;
             }
             // Match numpy.partition((i, j, n-1-i)) exact order statistics
             std::nth_element(vals.begin(), vals.begin() + idx_mid, vals.end());
@@ -667,6 +688,26 @@ LevelStats summarize_gray_frames(const std::vector<cv::Mat>& images,
             f_row[x] = m;
             low_row[x] = lo;
             high_row[x] = hi;
+
+            double trim_sum = 0.0;
+            for (int k = idx_low; k <= idx_high; ++k) {
+                trim_sum += static_cast<double>(vals[static_cast<size_t>(k)]);
+            }
+            f32_row[x] = static_cast<float>(trim_sum / static_cast<double>(std::max(1, trimmed_n)));
+
+            double s_sum = sum_all;
+            double s_sum2 = sum2_all;
+            int s_cnt = n;
+            if (n >= 10) {
+                const double dmin = static_cast<double>(min_v);
+                const double dmax = static_cast<double>(max_v);
+                s_sum -= (dmin + dmax);
+                s_sum2 -= (dmin * dmin + dmax * dmax);
+                s_cnt = n - 2;
+            }
+            const double mean_s = s_sum / static_cast<double>(std::max(1, s_cnt));
+            const double var_s = std::max(0.0, s_sum2 / static_cast<double>(std::max(1, s_cnt)) - mean_s * mean_s);
+            sigma_row[x] = static_cast<float>(std::sqrt(var_s));
 
             for (int k = 0; k < n; ++k) {
                 const int d = static_cast<int>(vals[static_cast<size_t>(k)]) - static_cast<int>(m);
@@ -785,10 +826,22 @@ cv::Mat wide_dark_proposal(const LevelStats& level) {
         return {};
     }
 
-    cv::Mat resized_u8;
-    cv::resize(level.high, resized_u8, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+    const bool low_bright = (level.brightness < 60.0 && level.frame_count >= 12);
     cv::Mat field;
-    resized_u8.convertTo(field, CV_32FC1);
+    if (low_bright) {
+        cv::resize(level.f32, field, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+    } else {
+        cv::Mat resized_u8;
+        cv::resize(level.high, resized_u8, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+        resized_u8.convertTo(field, CV_32FC1);
+    }
+
+    const float c_edge = low_bright
+        ? std::clamp(0.10f * static_cast<float>(level.brightness), 2.5f, 5.0f)
+        : 5.0f;
+    const float c_core = low_bright
+        ? std::clamp(0.22f * static_cast<float>(level.brightness), 5.0f, 12.0f)
+        : 12.0f;
 
     cv::Mat contrast(sh, sw, CV_32FC1);
     cv::Mat mask5(sh, sw, CV_8UC1);
@@ -808,7 +861,7 @@ cv::Mat wide_dark_proposal(const LevelStats& level) {
             const float p3 = field.ptr<float>(y + d)[x - d] + field.ptr<float>(y - d)[x + d];
             const float c = 0.5f * median_4(p0, p1, p2, p3) - fy[x];
             cy[x] = c;
-            m5[x] = (c >= 5.0f) ? 1 : 0;
+            m5[x] = (c >= c_edge) ? 1 : 0;
         }
     }
 
@@ -819,7 +872,7 @@ cv::Mat wide_dark_proposal(const LevelStats& level) {
         const int32_t* lr = labels.ptr<int32_t>(y);
         const float* cr = contrast.ptr<float>(y);
         for (int x = 0; x < sw; ++x) {
-            if (cr[x] >= 12.0f) {
+            if (cr[x] >= c_core) {
                 ++cores[static_cast<size_t>(lr[x])];
             }
         }
@@ -874,14 +927,12 @@ MasksResult compute_masks(const std::vector<LevelStats>& levels, const CancelCal
 
     for (const auto& level : levels) {
         check_cancel(cancel);
-        cv::Mat local_u8, local;
-        cv::medianBlur(level.f, local_u8, 5);
-        local_u8.convertTo(local, CV_32FC1);
+        cv::Mat local;
+        cv::medianBlur(level.f32, local, 5);
 
-        cv::Mat small_u8, small_med, small;
-        cv::resize(level.f, small_u8, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
-        cv::medianBlur(small_u8, small_med, 3);
-        small_med.convertTo(small, CV_32FC1);
+        cv::Mat small_f, small;
+        cv::resize(level.f32, small_f, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+        cv::medianBlur(small_f, small, 3);
 
         cv::Mat refs[3];
         for (int ri = 0; ri < 3; ++ri) {
@@ -920,33 +971,67 @@ MasksResult compute_masks(const std::vector<LevelStats>& levels, const CancelCal
         cv::Mat broad;
         cv::resize(ref_med, broad, cv::Size(w, h), 0, 0, cv::INTER_LINEAR);
 
+        const bool allow_low_bright = (level.frame_count >= 12);
+        const float inv_sqrt_trim = 1.0f / std::sqrt(static_cast<float>(std::max(1, level.trimmed_count)));
+
         for (int y = 0; y < h; ++y) {
             const float* lr = local.ptr<float>(y);
             const float* br = broad.ptr<float>(y);
+            const float* f32r = level.f32.ptr<float>(y);
+            const float* sigr = level.sigma.ptr<float>(y);
             const uint8_t* lo = level.low.ptr<uint8_t>(y);
             const uint8_t* hi = level.high.ptr<uint8_t>(y);
             const uint8_t* md = level.mad.ptr<uint8_t>(y);
             uint8_t* cr = core.ptr<uint8_t>(y);
             uint8_t* er = edge.ptr<uint8_t>(y);
             for (int x = 0; x < w; ++x) {
-                const float dark = std::max(lr[x], br[x]) - static_cast<float>(hi[x]);
-                const float bright = static_cast<float>(lo[x]) - std::min(lr[x], br[x]);
+                const float ref_hi = std::max(lr[x], br[x]);
+                const float ref_lo = std::min(lr[x], br[x]);
+                const float dark = ref_hi - static_cast<float>(hi[x]);
+                const float bright = static_cast<float>(lo[x]) - ref_lo;
                 const float ev = std::max(dark, bright);
                 const float mad_f = static_cast<float>(md[x]);
                 if (ev >= std::max(8.0f, mad_f * 4.5f)) cr[x] = 1;
                 if (ev >= std::max(3.0f, mad_f * 2.5f)) er[x] = 1;
+
+                if (allow_low_bright) {
+                    const float dark_f = ref_hi - f32r[x];
+                    const float bright_f = f32r[x] - ref_lo;
+                    const float ev_f = std::max(dark_f, bright_f);
+                    const float bg_est = (dark_f >= bright_f) ? ref_hi : ref_lo;
+                    if (bg_est < 60.0f) {
+                        const float sigma_f = sigr[x];
+                        const float se_f = sigma_f * inv_sqrt_trim;
+                        const float core_abs = std::clamp(0.14f * bg_est, 3.5f, 8.0f);
+                        const float edge_abs = std::clamp(0.06f * bg_est, 1.5f, 3.0f);
+                        if (ev_f >= std::max({core_abs, 4.5f * mad_f, 2.5f * sigma_f, 10.0f * se_f}) &&
+                            ev >= std::max(2.0f, 0.5f * core_abs)) {
+                            cr[x] = 1;
+                        }
+                        if (ev_f >= std::max({edge_abs, 2.5f * mad_f, 1.5f * sigma_f, 5.0f * se_f}) &&
+                            ev >= 1.0f) {
+                            er[x] = 1;
+                        }
+                    }
+                }
             }
         }
 
         cv::Mat wide = wide_dark_proposal(level);
         if (!wide.empty()) {
+            const float w_edge = (level.brightness < 60.0 && level.frame_count >= 12)
+                ? std::clamp(0.06f * static_cast<float>(level.brightness), 1.5f, 3.0f)
+                : 3.0f;
+            const float w_core = (level.brightness < 60.0 && level.frame_count >= 12)
+                ? std::clamp(0.22f * static_cast<float>(level.brightness), 5.0f, 12.0f)
+                : 12.0f;
             for (int y = 0; y < h; ++y) {
                 const float* wr = wide.ptr<float>(y);
                 uint8_t* ws = wide_support.ptr<uint8_t>(y);
                 uint8_t* cr = core.ptr<uint8_t>(y);
                 for (int x = 0; x < w; ++x) {
-                    if (wr[x] >= 3.0f) ws[x] = 1;
-                    if (wr[x] >= 12.0f) cr[x] = 1;
+                    if (wr[x] >= w_edge) ws[x] = 1;
+                    if (wr[x] >= w_core) cr[x] = 1;
                 }
             }
         }
@@ -1063,10 +1148,10 @@ std::vector<std::vector<float>> ring_background(const std::vector<LevelStats>& l
     std::vector<uint8_t> keep(nr);
 
     for (const auto& level : levels) {
-        const cv::Mat f_roi = level.f(bounds);
+        const cv::Mat f_roi = level.f32(bounds);
         for (size_t i = 0; i < nr; ++i) {
             vals[i] = static_cast<double>(
-                f_roi.ptr<uint8_t>(static_cast<int>(ry[i]))[static_cast<int>(rx[i])]);
+                f_roi.ptr<float>(static_cast<int>(ry[i]))[static_cast<int>(rx[i])]);
         }
         std::array<double, 3> coeff{};
         int rank = 0;
@@ -1407,16 +1492,18 @@ VerifiedMasksResult compute_verified_masks(const std::vector<LevelStats>& levels
         for (size_t li = 0; li < levels.size(); ++li) {
             const auto& level = levels[li];
             const auto& pred = b[li];
-            const cv::Mat f_roi = level.f(roi);
+            const cv::Mat f_roi = level.f32(roi);
+            const cv::Mat sig_roi = level.sigma(roi);
             const cv::Mat lo_roi = level.low(roi);
             const cv::Mat hi_roi = level.high(roi);
             const cv::Mat mad_roi = level.mad(roi);
 
             for (size_t i = 0; i < nr; ++i) {
-                ring_res[i] = std::abs(static_cast<double>(f_roi.ptr<uint8_t>(ry[i])[rx[i]]) -
+                ring_res[i] = std::abs(static_cast<double>(f_roi.ptr<float>(ry[i])[rx[i]]) -
                                        static_cast<double>(pred[nx + i]));
             }
             const double noise = 1.4826 * median_copy(ring_res);
+            const bool allow_low_bright = (level.frame_count >= 12);
 
             for (size_t i = 0; i < nx; ++i) {
                 const int px = xs[i], py = ys[i];
@@ -1427,6 +1514,20 @@ VerifiedMasksResult compute_verified_masks(const std::vector<LevelStats>& levels
                 const double sigma = std::max(noise, static_cast<double>(mad_roi.ptr<uint8_t>(py)[px]) * 1.4826);
                 if (ev >= std::max(3.0, 2.0 * sigma)) weak[i] = 1;
                 if (ev >= std::max(8.0, 3.0 * sigma)) strong[i] = 1;
+
+                if (allow_low_bright && bg < 60.0) {
+                    const double ev_f = std::abs(static_cast<double>(f_roi.ptr<float>(py)[px]) - bg);
+                    const double t_sigma = static_cast<double>(sig_roi.ptr<float>(py)[px]);
+                    const double strong_abs = std::clamp(0.14 * bg, 3.5, 8.0);
+                    const double weak_abs = std::clamp(0.06 * bg, 1.5, 3.0);
+                    if (ev_f >= std::max({weak_abs, 2.5 * noise, 1.5 * t_sigma}) && ev >= 1.0) {
+                        weak[i] = 1;
+                    }
+                    if (ev_f >= std::max({strong_abs, 3.5 * noise, 2.5 * t_sigma}) &&
+                        ev >= std::max(2.0, 0.5 * strong_abs)) {
+                        strong[i] = 1;
+                    }
+                }
             }
         }
 
@@ -1466,7 +1567,7 @@ SingleLevelAffineOut single_level_affine_1d(const std::vector<float>& f_med,
     for (size_t i = 0; i < n; ++i) {
         const float fm = f_med[i];
         const float bm = b_med[i];
-        const bool lit = (bm >= 16.0f) && (fm >= 16.0f);
+        const bool lit = (bm >= 4.0f) && (fm >= 4.0f);
         const float raw_gain = lit ? std::clamp(bm / std::max(fm, 1.0f),
                                                 static_cast<float>(kMinAffineGain),
                                                 static_cast<float>(kMaxAffineGain))
@@ -1612,6 +1713,7 @@ struct HaloExpanded {
     std::vector<int32_t> ey;
     std::vector<std::vector<float>> f_exp;
     std::vector<std::vector<float>> b_exp;
+    std::vector<std::vector<float>> b_harm_levels;
     std::vector<float> dist_exp;
     std::vector<float> f_ref_exp;
     std::vector<float> b_harm_exp;
@@ -1630,7 +1732,7 @@ std::optional<HaloExpanded> expand_region_halo(const std::vector<LevelStats>& le
                                                int white,
                                                const std::vector<int>& seed_x,
                                                const std::vector<int>& seed_y,
-                                               float polarity_sign) {
+                                               bool need_per_level_harmonic = false) {
     const int h = edge.rows;
     const int w = edge.cols;
     const int halo_pad = std::min(12, std::max(5, std::min(width, height) / 10));
@@ -1715,36 +1817,50 @@ std::optional<HaloExpanded> expand_region_halo(const std::vector<LevelStats>& le
     std::vector<std::vector<float>> f_search(L, std::vector<float>(NS));
     for (size_t l = 0; l < L; ++l) {
         for (size_t i = 0; i < NS; ++i) {
-            f_search[l][i] = static_cast<float>(levels[l].f.ptr<uint8_t>(y0 + sy[i])[x0 + sx[i]]);
+            f_search[l][i] = levels[l].f32.ptr<float>(y0 + sy[i])[x0 + sx[i]];
         }
     }
     const auto f_med_s = column_medians(f_search);
     const auto b_med_s = column_medians(b_search);
 
     cv::Mat b_med_roi = cv::Mat::zeros(rh, rw, CV_32FC1);
-    cv::Mat signed_delta = cv::Mat::zeros(rh, rw, CV_32FC1);
+    cv::Mat dark_delta = cv::Mat::zeros(rh, rw, CV_32FC1);
+    cv::Mat bright_delta = cv::Mat::zeros(rh, rw, CV_32FC1);
     for (size_t i = 0; i < NS; ++i) {
         b_med_roi.ptr<float>(sy[i])[sx[i]] = b_med_s[i];
-        signed_delta.ptr<float>(sy[i])[sx[i]] = polarity_sign * (b_med_s[i] - f_med_s[i]);
+        const float d = b_med_s[i] - f_med_s[i];
+        if (d > 0.0f) {
+            dark_delta.ptr<float>(sy[i])[sx[i]] = d;
+        } else if (d < 0.0f) {
+            bright_delta.ptr<float>(sy[i])[sx[i]] = -d;
+        }
     }
 
-    cv::Mat smooth_deficit;
-    cv::GaussianBlur(signed_delta, smooth_deficit, cv::Size(5, 5), 1.2);
+    cv::Mat smooth_dark, smooth_bright;
+    cv::GaussianBlur(dark_delta, smooth_dark, cv::Size(5, 5), 1.2);
+    cv::GaussianBlur(bright_delta, smooth_bright, cv::Size(5, 5), 1.2);
+
+    const bool allow_low_bright = std::any_of(
+        levels.begin(), levels.end(), [](const LevelStats& lv) { return lv.frame_count >= 12; });
 
     cv::Mat candidate_roi(rh, rw, CV_8UC1, cv::Scalar(0));
     for (int r = 0; r < rh; ++r) {
         const uint8_t* sr = search.ptr<uint8_t>(r);
         const uint8_t* sed = seed_roi.ptr<uint8_t>(r);
         const float* bm = b_med_roi.ptr<float>(r);
-        const float* sd = signed_delta.ptr<float>(r);
-        const float* sm = smooth_deficit.ptr<float>(r);
+        const float* dd = dark_delta.ptr<float>(r);
+        const float* bd = bright_delta.ptr<float>(r);
+        const float* smd = smooth_dark.ptr<float>(r);
+        const float* smb = smooth_bright.ptr<float>(r);
         uint8_t* cr = candidate_roi.ptr<uint8_t>(r);
         for (int c = 0; c < rw; ++c) {
-            const bool in_range = (polarity_sign > 0.0f)
-                ? (bm[c] > static_cast<float>(black + 3))
-                : (bm[c] < static_cast<float>(white - 3));
-            const bool halo = sr[c] && in_range && (sm[c] >= 2.5f) && (sd[c] > 2.05f);
-            if (halo || sed[c]) cr[c] = 1;
+            const float halo_smooth_thr = allow_low_bright ? std::clamp(0.05f * bm[c], 1.1f, 2.5f) : 2.5f;
+            const float halo_px_thr = allow_low_bright ? std::clamp(0.04f * bm[c], 0.9f, 2.05f) : 2.05f;
+            const bool dark_halo = sr[c] && (bm[c] > static_cast<float>(black + 3)) &&
+                                   (smd[c] >= halo_smooth_thr) && (dd[c] > halo_px_thr);
+            const bool bright_halo = sr[c] && (bm[c] < static_cast<float>(white - 3)) &&
+                                     (smb[c] >= halo_smooth_thr) && (bd[c] > halo_px_thr);
+            if (dark_halo || bright_halo || sed[c]) cr[c] = 1;
         }
     }
 
@@ -1796,23 +1912,10 @@ std::optional<HaloExpanded> expand_region_halo(const std::vector<LevelStats>& le
         out.ey[i] = ey_loc[i] + y0;
         out.dist_exp[i] = dist_map.ptr<float>(ey_loc[i])[ex_loc[i]];
         for (size_t l = 0; l < L; ++l) {
-            out.f_exp[l][i] = static_cast<float>(levels[l].f.ptr<uint8_t>(out.ey[i])[out.ex[i]]);
+            out.f_exp[l][i] = levels[l].f32.ptr<float>(out.ey[i])[out.ex[i]];
         }
     }
     out.b_exp = std::move(b_exp);
-
-    // Median across levels over the full ROI
-    cv::Mat full_f_med_roi(rh, rw, CV_32FC1);
-    std::vector<double> lv_buf(L);
-    for (int r = 0; r < rh; ++r) {
-        float* dst = full_f_med_roi.ptr<float>(r);
-        for (int c = 0; c < rw; ++c) {
-            for (size_t l = 0; l < L; ++l) {
-                lv_buf[l] = static_cast<double>(levels[l].f.ptr<uint8_t>(y0 + r)[x0 + c]);
-            }
-            dst[c] = static_cast<float>(median_copy(lv_buf));
-        }
-    }
 
     cv::Mat exclude_roi(rh, rw, CV_8UC1, cv::Scalar(0));
     for (int r = 0; r < rh; ++r) {
@@ -1825,27 +1928,36 @@ std::optional<HaloExpanded> expand_region_halo(const std::vector<LevelStats>& le
             if (ol[c] || ((er[c] || cr[c]) && em[c] == 0)) exr[c] = 1;
         }
     }
-    cv::Mat b_harm_roi = harmonic_background(full_f_med_roi, expanded_mask, exclude_roi);
-    out.b_harm_exp.resize(NE);
-    for (size_t i = 0; i < NE; ++i) {
-        out.b_harm_exp[i] = b_harm_roi.ptr<float>(ey_loc[i])[ex_loc[i]];
-    }
 
-    if (NE > 16) {
-        cv::Mat in_f;
-        expanded_mask.convertTo(in_f, CV_32FC1);
-        cv::Mat den_in, num_in;
-        cv::GaussianBlur(in_f, den_in, cv::Size(5, 5), 1.0);
-        cv::GaussianBlur(full_f_med_roi.mul(in_f), num_in, cv::Size(5, 5), 1.0);
-        out.f_ref_exp.resize(NE);
-        for (size_t i = 0; i < NE; ++i) {
-            const float d = den_in.ptr<float>(ey_loc[i])[ex_loc[i]];
-            out.f_ref_exp[i] = (d > 1e-3f)
-                ? (num_in.ptr<float>(ey_loc[i])[ex_loc[i]] / std::max(d, 1e-3f))
-                : full_f_med_roi.ptr<float>(ey_loc[i])[ex_loc[i]];
+    if (need_per_level_harmonic) {
+        out.b_harm_levels.resize(L);
+        for (size_t l = 0; l < L; ++l) {
+            cv::Mat b_harm_l = harmonic_background(levels[l].f32(roi), expanded_mask, exclude_roi);
+            out.b_harm_levels[l].resize(NE);
+            for (size_t i = 0; i < NE; ++i) {
+                out.b_harm_levels[l][i] = b_harm_l.ptr<float>(ey_loc[i])[ex_loc[i]];
+            }
         }
     } else {
-        out.f_ref_exp = column_medians(out.f_exp);
+        // Median across levels over the full ROI
+        cv::Mat full_f_med_roi(rh, rw, CV_32FC1);
+        std::vector<double> lv_buf(L);
+        for (int r = 0; r < rh; ++r) {
+            float* dst = full_f_med_roi.ptr<float>(r);
+            for (int c = 0; c < rw; ++c) {
+                for (size_t l = 0; l < L; ++l) {
+                    lv_buf[l] = static_cast<double>(levels[l].f32.ptr<float>(y0 + r)[x0 + c]);
+                }
+                dst[c] = static_cast<float>(median_copy(lv_buf));
+            }
+        }
+        cv::Mat b_harm_roi = harmonic_background(full_f_med_roi, expanded_mask, exclude_roi);
+        out.b_harm_exp.resize(NE);
+        out.f_ref_exp.resize(NE);
+        for (size_t i = 0; i < NE; ++i) {
+            out.b_harm_exp[i] = b_harm_roi.ptr<float>(ey_loc[i])[ex_loc[i]];
+            out.f_ref_exp[i] = full_f_med_roi.ptr<float>(ey_loc[i])[ex_loc[i]];
+        }
     }
 
     out.roi = roi;
@@ -1913,7 +2025,7 @@ bool is_uncompensable_pixel(const std::vector<std::vector<float>>& f_mat,
 }
 
 std::pair<float, float> raw_clamped_affine(float fm, float bm) {
-    const bool lit = (bm >= 16.0f) && (fm >= 16.0f);
+    const bool lit = (bm >= 4.0f) && (fm >= 4.0f);
     const float raw_gain = lit ? std::clamp(bm / std::max(fm, 1.0f),
                                             static_cast<float>(kMinAffineGain),
                                             static_cast<float>(kMaxAffineGain))
@@ -2023,7 +2135,7 @@ RegionsResult analyze_regions(const std::vector<LevelStats>& levels,
         std::vector<std::vector<float>> f(L, std::vector<float>(NP));
         for (size_t l = 0; l < L; ++l) {
             for (size_t i = 0; i < NP; ++i) {
-                f[l][i] = static_cast<float>(levels[l].f.ptr<uint8_t>(y[i])[x[i]]);
+                f[l][i] = levels[l].f32.ptr<float>(y[i])[x[i]];
             }
         }
 
@@ -2105,6 +2217,8 @@ RegionsResult analyze_regions(const std::vector<LevelStats>& levels,
         auto compute_keep_temporal = [&]() {
             std::vector<uint8_t> keep(NP, 0);
             for (size_t l = 0; l < L; ++l) {
+                const bool allow_low_bright = (levels[l].frame_count >= 12);
+                const float inv_sqrt_trim = 1.0f / std::sqrt(static_cast<float>(std::max(1, levels[l].trimmed_count)));
                 for (size_t i = 0; i < NP; ++i) {
                     const float bg = b[l][i];
                     const float mad = static_cast<float>(levels[l].mad.ptr<uint8_t>(y[i])[x[i]]);
@@ -2113,7 +2227,24 @@ RegionsResult analyze_regions(const std::vector<LevelStats>& levels,
                     const float hi = static_cast<float>(levels[l].high.ptr<uint8_t>(y[i])[x[i]]);
                     const bool bright_keep = (bg < static_cast<float>(white - 3)) && ((lo - bg) >= thresh);
                     const bool dark_keep = (bg > static_cast<float>(black + 3)) && ((bg - hi) >= thresh);
-                    if (bright_keep || dark_keep) keep[i] = 1;
+                    if (bright_keep || dark_keep) {
+                        keep[i] = 1;
+                    } else if (allow_low_bright && bg < 60.0f) {
+                        const float fv = f[l][i];
+                        const float t_sigma = levels[l].sigma.ptr<float>(y[i])[x[i]];
+                        const float se = t_sigma * inv_sqrt_trim;
+                        const float keep_abs = std::clamp(0.10f * bg, 2.5f, 6.0f);
+                        const float ev_f = std::abs(fv - bg);
+                        const float ev_iqr = std::max(lo - bg, bg - hi);
+                        const bool in_bounds = (fv > bg)
+                            ? (bg < static_cast<float>(white - 3))
+                            : (bg > static_cast<float>(black + 3));
+                        if (in_bounds &&
+                            ev_f >= std::max({keep_abs, 4.5f * mad, 2.0f * t_sigma, 8.0f * se}) &&
+                            ev_iqr >= std::max(1.5f, 0.4f * keep_abs)) {
+                            keep[i] = 1;
+                        }
+                    }
                 }
             }
             return keep;
@@ -2141,10 +2272,97 @@ RegionsResult analyze_regions(const std::vector<LevelStats>& levels,
                 return best_i;
             };
 
-            auto median_residual_at = [&](size_t idx) {
-                std::vector<double> r(L);
-                for (size_t l = 0; l < L; ++l) r[l] = static_cast<double>(f[l][idx] - b[l][idx]);
-                return median_copy(std::move(r));
+            auto fit_pure_gain_and_assign = [&](const std::vector<std::vector<float>>& f_mat,
+                                                const std::vector<std::vector<float>>& b_mat,
+                                                size_t col,
+                                                int px,
+                                                int py,
+                                                const cv::Mat& reg_mask,
+                                                const cv::Rect& reg_roi,
+                                                float wt,
+                                                float& out_g,
+                                                float& out_b,
+                                                uint8_t& out_fill,
+                                                bool& any_interp) {
+                const float lo_lim = static_cast<float>(black + 3);
+                const float hi_lim = static_cast<float>(white - 3);
+                bool clipped_px = false;
+                double num = 0.0;
+                double den = 0.0;
+                double b_sum = 0.0;
+                double f_sum = 0.0;
+                int valid_l = 0;
+                double b_all_sum = 0.0;
+                double f_all_sum = 0.0;
+                int valid_bg_l = 0;
+                for (size_t l = 0; l < L; ++l) {
+                    const float bv = b_mat[l][col];
+                    const float fv = f_mat[l][col];
+                    if (bv <= lo_lim || bv >= hi_lim) {
+                        continue;
+                    }
+                    b_all_sum += static_cast<double>(bv);
+                    f_all_sum += static_cast<double>(fv);
+                    ++valid_bg_l;
+                    if (fv <= lo_lim || fv >= hi_lim || fv < 4.0f) {
+                        clipped_px = true;
+                        continue;
+                    }
+                    num += static_cast<double>(fv) * static_cast<double>(bv);
+                    den += static_cast<double>(fv) * static_cast<double>(fv);
+                    b_sum += static_cast<double>(bv);
+                    f_sum += static_cast<double>(fv);
+                    ++valid_l;
+                }
+                const float g_hat = (den > 0.0) ? static_cast<float>(num / den) : 1.0f;
+                const float g_clamped = std::clamp(g_hat,
+                                                   static_cast<float>(kMinAffineGain),
+                                                   static_cast<float>(kMaxAffineGain));
+                const float b_ref = (valid_l > 0)
+                    ? static_cast<float>(b_sum / valid_l)
+                    : ((valid_bg_l > 0) ? static_cast<float>(b_all_sum / valid_bg_l) : 0.0f);
+                const float f_ref = (valid_l > 0)
+                    ? static_cast<float>(f_sum / valid_l)
+                    : ((valid_bg_l > 0) ? static_cast<float>(f_all_sum / valid_bg_l) : 0.0f);
+
+                float pure_err = 0.0f;
+                float pure_rel = 0.0f;
+                for (size_t l = 0; l < L; ++l) {
+                    const float bv = b_mat[l][col];
+                    const float fv = f_mat[l][col];
+                    if (bv <= lo_lim || bv >= hi_lim || fv <= lo_lim || fv >= hi_lim || fv < 4.0f) {
+                        continue;
+                    }
+                    const float err = std::abs(bv - g_clamped * fv);
+                    pure_err = std::max(pure_err, err);
+                    pure_rel = std::max(pure_rel, err / std::max(bv, 10.0f));
+                }
+                const bool out_of_gain_range =
+                    (g_hat < static_cast<float>(kMinAffineGain) - 0.02f) ||
+                    (g_hat > static_cast<float>(kMaxAffineGain) + 0.02f);
+                const bool needs_interp =
+                    clipped_px || (den <= 0.0) ||
+                    (out_of_gain_range && (pure_err > 2.5f || pure_rel > 0.08f)) ||
+                    (pure_err > std::max(3.5f, 0.12f * b_ref));
+
+                if (needs_interp &&
+                    has_safe_local_donor(px, py, w, h, reg_mask, reg_roi, claimed, edge)) {
+                    out_g = 1.0f;
+                    out_b = 0.0f;
+                    out_fill = 1;
+                    any_interp = true;
+                } else if (needs_interp) {
+                    const float raw_b = std::clamp(b_ref - g_clamped * f_ref,
+                                                   static_cast<float>(-kMaxAffineBias),
+                                                   static_cast<float>(kMaxAffineBias));
+                    out_g = 1.0f + (g_clamped - 1.0f) * wt;
+                    out_b = raw_b * wt;
+                    out_fill = 0;
+                } else {
+                    out_g = 1.0f + (g_clamped - 1.0f) * wt;
+                    out_b = 0.0f;
+                    out_fill = 0;
+                }
             };
 
             if (spatial_only) {
@@ -2180,20 +2398,27 @@ RegionsResult analyze_regions(const std::vector<LevelStats>& levels,
                         }
                     } else {
                         kind = "soft";
-                        const float polarity_sign = median_residual_at(j) > 0.0 ? -1.0f : 1.0f;
                         std::vector<int> sx, sy;
                         for (size_t i = 0; i < NP; ++i) {
                             if (keep[i]) { sx.push_back(x[i]); sy.push_back(y[i]); }
                         }
                         auto expanded = expand_region_halo(
                             levels, labels, label, edge, claimed, left, top, width, height,
-                            black, white, sx, sy, polarity_sign);
+                            black, white, sx, sy, /*need_per_level_harmonic=*/true);
+                        bool any_interp = false;
+
                         if (expanded.has_value()) {
-                            auto aff = single_level_affine_1d(
-                                expanded->f_ref_exp, expanded->b_harm_exp, expanded->dist_exp,
-                                width, height, static_cast<int>(expanded->ex.size()), /*use_feather=*/false);
-                            append_pixels(expanded->ex, expanded->ey, aff.gain, aff.bias,
-                                          y[j] * w + x[j], aff.fill);
+                            const size_t NE = expanded->ex.size();
+                            std::vector<float> g(NE), d(NE);
+                            std::vector<uint8_t> fill(NE);
+                            for (size_t i = 0; i < NE; ++i) {
+                                fit_pure_gain_and_assign(
+                                    expanded->f_exp, expanded->b_harm_levels, i,
+                                    expanded->ex[i], expanded->ey[i],
+                                    expanded->expanded_mask, expanded->roi,
+                                    /*wt=*/1.0f, g[i], d[i], fill[i], any_interp);
+                            }
+                            append_pixels(expanded->ex, expanded->ey, g, d, y[j] * w + x[j], fill);
                         } else {
                             std::vector<size_t> avail_idx;
                             std::vector<int32_t> ax, ay;
@@ -2207,20 +2432,29 @@ RegionsResult analyze_regions(const std::vector<LevelStats>& levels,
                                 }
                             }
                             if (!avail_idx.empty()) {
-                                std::vector<std::vector<float>> fa(L, std::vector<float>(avail_idx.size()));
-                                std::vector<std::vector<float>> ba(L, std::vector<float>(avail_idx.size()));
+                                const size_t NA = avail_idx.size();
+                                std::vector<std::vector<float>> fa(L, std::vector<float>(NA));
+                                std::vector<std::vector<float>> ba(L, std::vector<float>(NA));
                                 for (size_t l = 0; l < L; ++l) {
-                                    for (size_t k = 0; k < avail_idx.size(); ++k) {
+                                    for (size_t k = 0; k < NA; ++k) {
                                         fa[l][k] = f[l][avail_idx[k]];
                                         ba[l][k] = b[l][avail_idx[k]];
                                     }
                                 }
-                                auto aff = single_level_affine_1d(
-                                    column_medians(fa), column_medians(ba), adist, width, height, area, /*use_feather=*/true);
-                                append_pixels(ax, ay, aff.gain, aff.bias, y[j] * w + x[j], aff.fill);
+                                std::vector<float> g(NA), d(NA);
+                                std::vector<uint8_t> fill(NA);
+                                for (size_t k = 0; k < NA; ++k) {
+                                    const float wt = std::min(1.0f, (adist[k] + 0.5f) / 2.0f);
+                                    fit_pure_gain_and_assign(
+                                        fa, ba, k, ax[k], ay[k], mask, bounds,
+                                        wt, g[k], d[k], fill[k], any_interp);
+                                }
+                                append_pixels(ax, ay, g, d, y[j] * w + x[j], fill);
                             }
                         }
-                        reason = "单档/有限亮度局部平场补偿（边界连续调和背景与增益校正，大区域支持直接上板）。";
+                        reason = any_interp
+                            ? "单档/低亮度纯增益平场补偿：越界或截断核心已切换板端邻域插值。"
+                            : "单档/有限亮度局部平场补偿（过原点纯增益校正与双极性晕环外扩，支持直接上板）。";
                     }
                 } else {
                     reason = "局部背景偏差未超过帧间噪声阈值。";
@@ -2234,20 +2468,17 @@ RegionsResult analyze_regions(const std::vector<LevelStats>& levels,
                 if (std::any_of(keep.begin(), keep.end(), [](uint8_t v) { return v != 0; })) {
                     j = pick_j_from_keep(keep);
                     kind = "soft";
-                    const float polarity_sign = median_residual_at(j) > 0.0 ? -1.0f : 1.0f;
                     std::vector<int> sx, sy;
                     for (size_t i = 0; i < NP; ++i) {
                         if (keep[i]) { sx.push_back(x[i]); sy.push_back(y[i]); }
                     }
                     auto expanded = expand_region_halo(
                         levels, labels, label, edge, claimed, left, top, width, height,
-                        black, white, sx, sy, polarity_sign);
+                        black, white, sx, sy, /*need_per_level_harmonic=*/true);
                     bool ok_any = false;
+                    bool any_interp = false;
                     if (expanded.has_value()) {
                         auto fit_e = fit_affine(expanded->f_exp, expanded->b_exp, black, white);
-                        auto fb = single_level_affine_1d(
-                            expanded->f_ref_exp, expanded->b_harm_exp, expanded->dist_exp,
-                            width, height, static_cast<int>(expanded->ex.size()), /*use_feather=*/false);
                         const size_t NE = expanded->ex.size();
                         std::vector<float> g(NE), d(NE);
                         std::vector<uint8_t> fill(NE);
@@ -2258,30 +2489,29 @@ RegionsResult analyze_regions(const std::vector<LevelStats>& levels,
                                 g[i] = 1.0f + (fit_e.gain[i] - 1.0f) * wt;
                                 d[i] = fit_e.bias[i] * wt;
                                 fill[i] = 0;
-                            } else {
+                            } else if (fit_e.linear_ok[i]) {
+                                ok_any = true;
                                 const float wt = std::min(1.0f, (expanded->dist_exp[i] + 0.5f) / 2.0f);
-                                float fg = fb.gain[i];
-                                float fd = fb.bias[i];
-                                if (fit_e.linear_ok[i]) {
-                                    ok_any = true;
-                                    fg = 1.0f + (fit_e.gain[i] - 1.0f) * wt;
-                                    fd = fit_e.bias[i] * wt;
-                                } else if (fb.fill[i]) {
-                                    std::tie(fg, fd) = raw_clamped_affine(
-                                        expanded->f_ref_exp[i], expanded->b_harm_exp[i]);
-                                }
-                                if ((fit_e.linear_ok[i] || fb.fill[i]) &&
-                                    has_safe_local_donor(expanded->ex[i], expanded->ey[i], w, h,
+                                const float fg = 1.0f + (fit_e.gain[i] - 1.0f) * wt;
+                                const float fd = fit_e.bias[i] * wt;
+                                if (has_safe_local_donor(expanded->ex[i], expanded->ey[i], w, h,
                                                          expanded->expanded_mask, expanded->roi,
                                                          claimed, edge)) {
                                     g[i] = 1.0f;
                                     d[i] = 0.0f;
                                     fill[i] = 1;
+                                    any_interp = true;
                                 } else {
                                     g[i] = fg;
                                     d[i] = fd;
                                     fill[i] = 0;
                                 }
+                            } else {
+                                fit_pure_gain_and_assign(
+                                    expanded->f_exp, expanded->b_harm_levels, i,
+                                    expanded->ex[i], expanded->ey[i],
+                                    expanded->expanded_mask, expanded->roi,
+                                    /*wt=*/1.0f, g[i], d[i], fill[i], any_interp);
                             }
                         }
                         append_pixels(expanded->ex, expanded->ey, g, d, y[j] * w + x[j], fill);
@@ -2307,10 +2537,6 @@ RegionsResult analyze_regions(const std::vector<LevelStats>& levels,
                                     ba[l][k] = b[l][avail_idx[k]];
                                 }
                             }
-                            const auto f_med_a = column_medians(fa);
-                            const auto b_med_a = column_medians(ba);
-                            auto fb = single_level_affine_1d(
-                                f_med_a, b_med_a, adist, width, height, area, /*use_feather=*/true);
                             std::vector<float> g(avail_idx.size()), d(avail_idx.size());
                             std::vector<uint8_t> fill(avail_idx.size());
                             for (size_t k = 0; k < avail_idx.size(); ++k) {
@@ -2320,36 +2546,34 @@ RegionsResult analyze_regions(const std::vector<LevelStats>& levels,
                                     g[k] = 1.0f + (fit.gain[i] - 1.0f) * wt;
                                     d[k] = fit.bias[i] * wt;
                                     fill[k] = 0;
-                                } else {
-                                    float fg = fb.gain[k];
-                                    float fd = fb.bias[k];
-                                    if (fit.linear_ok[i]) {
-                                        fg = 1.0f + (fit.gain[i] - 1.0f) * wt;
-                                        fd = fit.bias[i] * wt;
-                                    } else if (fb.fill[k]) {
-                                        const auto [rg, rb] = raw_clamped_affine(f_med_a[k], b_med_a[k]);
-                                        fg = 1.0f + (rg - 1.0f) * wt;
-                                        fd = rb * wt;
-                                    }
-                                    if ((fit.linear_ok[i] || fb.fill[k]) &&
-                                        has_safe_local_donor(x[i], y[i], w, h, mask, bounds,
+                                } else if (fit.linear_ok[i]) {
+                                    const float fg = 1.0f + (fit.gain[i] - 1.0f) * wt;
+                                    const float fd = fit.bias[i] * wt;
+                                    if (has_safe_local_donor(x[i], y[i], w, h, mask, bounds,
                                                              claimed, edge)) {
                                         g[k] = 1.0f;
                                         d[k] = 0.0f;
                                         fill[k] = 1;
+                                        any_interp = true;
                                     } else {
                                         g[k] = fg;
                                         d[k] = fd;
                                         fill[k] = 0;
                                     }
+                                } else {
+                                    fit_pure_gain_and_assign(
+                                        fa, ba, k, ax[k], ay[k], mask, bounds,
+                                        wt, g[k], d[k], fill[k], any_interp);
                                 }
                             }
                             append_pixels(ax, ay, g, d, y[j] * w + x[j], fill);
                         }
                     }
                     reason = ok_any
-                        ? "双档联合平场校正：已拟合跨亮度线性响应，未通过像素回退局部补偿。"
-                        : "双档局部平场补偿（含柔边晕环外扩与增益校正，大区域支持直接上板）。";
+                        ? "双档联合平场校正：已拟合跨亮度线性响应，未通过像素回退纯增益补偿或邻域插值。"
+                        : (any_interp
+                            ? "双档局部平场补偿：越界或截断核心已切换板端邻域插值。"
+                            : "双档局部平场补偿（过原点纯增益校正与双极性晕环外扩，支持直接上板）。");
                 } else {
                     reason = "局部背景偏差未超过帧间噪声阈值。";
                 }
@@ -2444,7 +2668,6 @@ RegionsResult analyze_regions(const std::vector<LevelStats>& levels,
                     (static_cast<double>(ok_cnt) / static_cast<double>(NP) >= 0.85) &&
                     (fit.linear_ok[j] || reliable_core);
                 if (affine_accepted || can_fill) {
-                    const float polarity_sign = median_residual_at(j) > 0.0 ? -1.0f : 1.0f;
                     std::vector<int> sx, sy;
                     sx.reserve(NP);
                     sy.reserve(NP);
@@ -2454,7 +2677,7 @@ RegionsResult analyze_regions(const std::vector<LevelStats>& levels,
                     }
                     auto expanded = expand_region_halo(
                         levels, labels, label, edge, claimed, left, top, width, height,
-                        black, white, sx, sy, polarity_sign);
+                        black, white, sx, sy, /*need_per_level_harmonic=*/false);
                     bool any_fill = false;
                     bool any_added = false;
                     if (expanded.has_value()) {

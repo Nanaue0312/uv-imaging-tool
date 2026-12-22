@@ -1361,3 +1361,250 @@ TEST_CASE("M2 Video frame extraction applies decoded UVCRGN1 .bin cleanly across
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
 }
+
+TEST_CASE("M2 Flatfield low-brightness narrow-span scan detects weak spots, avoids bias drift, and interpolates out-of-range cores",
+          "[m2][flatfield]") {
+    const auto root = make_temp_dir("low_bright_narrow");
+    constexpr int w = 320;
+    constexpr int h = 240;
+    constexpr int num_frames = 24;
+
+    auto paint_scene = [&](std::vector<uint8_t>& rgb, uint8_t bg, int frame_idx) {
+        rgb.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, bg);
+
+        auto set_px = [&](int x, int y, double val) {
+            const uint8_t v = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(val)), 0, 255));
+            const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 3u;
+            rgb[idx] = rgb[idx + 1] = rgb[idx + 2] = v;
+        };
+
+        // 1) Soft dark spot around (80, 60) with 22% attenuation (only ~5.7 DN at bg=26)
+        for (int dy = -5; dy <= 5; ++dy) {
+            for (int dx = -5; dx <= 5; ++dx) {
+                const double r = std::hypot(static_cast<double>(dx), static_cast<double>(dy));
+                if (r > 5.0) continue;
+                const double t = (r <= 2.5) ? 1.0 : (1.0 - (r - 2.5) / 2.5);
+                set_px(80 + dx, 60 + dy, static_cast<double>(bg) * (1.0 - 0.22 * t));
+            }
+        }
+
+        // 2) Thin dark horizontal line at y=170, x=[190..215] with 18% attenuation (~4.7 DN at bg=26)
+        for (int y = 169; y <= 171; ++y) {
+            for (int x = 190; x <= 215; ++x) {
+                const double atten = (y == 170) ? 0.18 : 0.08;
+                set_px(x, y, static_cast<double>(bg) * (1.0 - atten));
+            }
+        }
+
+        // 3) Bipolar sharp flake around (210, 80): bright edge 1.75x (gain~0.57 < 0.75) adjacent to dark shadow 0.45x (gain~2.22 > 1.80)
+        for (int dy = -3; dy <= 3; ++dy) {
+            for (int dx = -5; dx <= 5; ++dx) {
+                if (dy < 0) {
+                    set_px(210 + dx, 80 + dy, static_cast<double>(bg) * 1.75);
+                } else if (dy > 0) {
+                    set_px(210 + dx, 80 + dy, static_cast<double>(bg) * 0.45);
+                } else {
+                    set_px(210 + dx, 80 + dy, static_cast<double>(bg) * 1.25);
+                }
+            }
+        }
+
+        // 4) Low-value dark spot around (100, 160) with 0.588x transmittance (f~12 < 16 at bg=21, true gain ~1.70)
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                if (dx * dx + dy * dy <= 5) {
+                    set_px(100 + dx, 160 + dy, static_cast<double>(bg) * 0.588);
+                }
+            }
+        }
+
+        // Deterministic ±1 DN temporal jitter to mimic real camera quantization noise
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const uint32_t hval = static_cast<uint32_t>(x * 73856093u ^ y * 19349663u ^ frame_idx * 83492791u);
+                const int bucket = static_cast<int>(hval % 5u);
+                const int delta = (bucket == 0) ? -1 : ((bucket == 4) ? 1 : 0);
+                if (delta != 0) {
+                    const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 3u;
+                    const uint8_t v = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(rgb[idx]) + delta, 0, 255));
+                    rgb[idx] = rgb[idx + 1] = rgb[idx + 2] = v;
+                }
+            }
+        }
+    };
+
+    auto write_level = [&](const std::string& name, uint8_t bg) {
+        const auto dir = root / name;
+        std::filesystem::create_directories(dir);
+        nlohmann::json frames = nlohmann::json::array();
+        std::vector<uint8_t> rgb;
+        for (int f = 0; f < num_frames; ++f) {
+            paint_scene(rgb, bg, f);
+            char fname[64];
+            std::snprintf(fname, sizeof(fname), "frame-%06d.bmp", f + 1);
+            const int row_stride = w * 3;
+            const int pad = (4 - (row_stride % 4)) % 4;
+            const int bmp_stride = row_stride + pad;
+            const uint32_t pixel_bytes = static_cast<uint32_t>(bmp_stride) * static_cast<uint32_t>(h);
+            const uint32_t file_size = 54u + pixel_bytes;
+            std::vector<uint8_t> bmp(file_size, 0);
+            bmp[0] = 'B';
+            bmp[1] = 'M';
+            auto put32 = [&](size_t off, uint32_t v) {
+                bmp[off] = static_cast<uint8_t>(v & 0xFFu);
+                bmp[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+                bmp[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+                bmp[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+            };
+            auto put16 = [&](size_t off, uint16_t v) {
+                bmp[off] = static_cast<uint8_t>(v & 0xFFu);
+                bmp[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+            };
+            put32(2, file_size);
+            put32(10, 54);
+            put32(14, 40);
+            put32(18, static_cast<uint32_t>(w));
+            put32(22, static_cast<uint32_t>(h));
+            put16(26, 1);
+            put16(28, 24);
+            put32(34, pixel_bytes);
+            uint8_t* dst_base = bmp.data() + 54;
+            for (int y = 0; y < h; ++y) {
+                const uint8_t* src_row = rgb.data() + static_cast<size_t>(h - 1 - y) * static_cast<size_t>(row_stride);
+                uint8_t* dst_row = dst_base + static_cast<size_t>(y) * static_cast<size_t>(bmp_stride);
+                for (int x = 0; x < w; ++x) {
+                    dst_row[x * 3 + 0] = src_row[x * 3 + 2];
+                    dst_row[x * 3 + 1] = src_row[x * 3 + 1];
+                    dst_row[x * 3 + 2] = src_row[x * 3 + 0];
+                }
+            }
+            uv::calibration::atomic_write_bytes(dir / fname, bmp, /*sync=*/false, /*overwrite=*/true);
+            frames.push_back({{"file", fname}, {"sequence", f + 1}, {"elapsed", f * 0.033}});
+        }
+        nlohmann::json meta = {
+            {"version", 1},
+            {"duration", 1.0},
+            {"source_kind", "usb"},
+            {"source_identity", "usb:low-cam"},
+            {"error", nullptr},
+            {"frames", frames},
+            {"stats", {{"saved_frames", num_frames}}},
+        };
+        uv::calibration::atomic_write_text(dir / "capture.json", meta.dump(2), /*sync=*/false, /*overwrite=*/true);
+        return dir;
+    };
+
+    const auto ds1 = write_level("lvl_021", 21);
+    const auto ds2 = write_level("lvl_026", 26);
+
+    const auto scan_out = uv::calibration::scan_datasets({ds1, ds2}, true, true, 24);
+    const auto& asset = scan_out.result.asset;
+
+    auto found_near = [&](int cx, int cy, int rx, int ry) {
+        for (const auto& c : scan_out.result.candidates) {
+            if (c.kind != "review" && std::abs(c.x - cx) <= rx && std::abs(c.y - cy) <= ry) {
+                return true;
+            }
+        }
+        return false;
+    };
+    REQUIRE(found_near(80, 60, 6, 6));     // weak soft dark spot
+    REQUIRE(found_near(202, 170, 15, 3));  // thin dark horizontal line
+    REQUIRE(found_near(210, 80, 8, 5));    // bipolar sharp flake
+    REQUIRE(found_near(100, 160, 4, 4));   // low-value dark spot (f < 16)
+
+    std::map<std::pair<int, int>, size_t> lookup;
+    for (size_t i = 0; i < asset.x.size(); ++i) {
+        lookup[{asset.x[i], asset.y[i]}] = i;
+    }
+
+    // Bipolar flake out-of-range bright/dark core pixels must be promoted to interpolate == 1
+    REQUIRE(lookup.contains({210, 78}));
+    REQUIRE(lookup.contains({210, 82}));
+    const uint8_t i_bright = asset.interpolate.empty() ? 0 : asset.interpolate[lookup.at({210, 78})];
+    const uint8_t i_dark = asset.interpolate.empty() ? 0 : asset.interpolate[lookup.at({210, 82})];
+    REQUIRE(i_bright == 1);
+    REQUIRE(i_dark == 1);
+
+    // Low-value dark spot (100, 160) must use pure multiplicative gain (bias == 0, gain ~ 1.70)
+    REQUIRE(lookup.contains({100, 160}));
+    const size_t idx_low = lookup.at({100, 160});
+    const uint8_t low_interp = asset.interpolate.empty() ? 0 : asset.interpolate[idx_low];
+    REQUIRE(low_interp == 0);
+    REQUIRE(asset.gain[idx_low] >= 1.55f);
+    REQUIRE(asset.gain[idx_low] <= 1.80f);
+    REQUIRE(std::abs(asset.bias[idx_low]) <= 0.1f);
+
+    // Verify 16 px board donor check passes when mapped to 1920x1080 coordinates
+    uv::core::FlatfieldAssetData as_1080 = asset;
+    as_1080.width = 1920;
+    as_1080.height = 1080;
+    REQUIRE_FALSE(uv::core::find_missing_board_donor(as_1080).has_value());
+
+    // Build noise-free test frames at bg=26 and extrapolated 3x brightness bg=80
+    auto make_clean_frame = [&](uint8_t bg) {
+        uv::calibration::ImageRgb8 img;
+        img.width = w;
+        img.height = h;
+        img.data.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, bg);
+        auto set_px = [&](int x, int y, double val) {
+            const uint8_t v = static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(val)), 0, 255));
+            const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 3u;
+            img.data[idx] = img.data[idx + 1] = img.data[idx + 2] = v;
+        };
+        for (int dy = -5; dy <= 5; ++dy) {
+            for (int dx = -5; dx <= 5; ++dx) {
+                const double r = std::hypot(static_cast<double>(dx), static_cast<double>(dy));
+                if (r > 5.0) continue;
+                const double t = (r <= 2.5) ? 1.0 : (1.0 - (r - 2.5) / 2.5);
+                set_px(80 + dx, 60 + dy, static_cast<double>(bg) * (1.0 - 0.22 * t));
+            }
+        }
+        for (int y = 169; y <= 171; ++y) {
+            for (int x = 190; x <= 215; ++x) {
+                const double atten = (y == 170) ? 0.18 : 0.08;
+                set_px(x, y, static_cast<double>(bg) * (1.0 - atten));
+            }
+        }
+        for (int dy = -3; dy <= 3; ++dy) {
+            for (int dx = -5; dx <= 5; ++dx) {
+                if (dy < 0) set_px(210 + dx, 80 + dy, static_cast<double>(bg) * 1.75);
+                else if (dy > 0) set_px(210 + dx, 80 + dy, static_cast<double>(bg) * 0.45);
+                else set_px(210 + dx, 80 + dy, static_cast<double>(bg) * 1.25);
+            }
+        }
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                if (dx * dx + dy * dy <= 5) {
+                    set_px(100 + dx, 160 + dy, static_cast<double>(bg) * 0.588);
+                }
+            }
+        }
+        return img;
+    };
+
+    auto check_max_err = [&](uint8_t bg, int limit) {
+        const auto frame = make_clean_frame(bg);
+        const auto corrected = uv::calibration::apply_asset_rgb(frame, asset);
+        auto max_roi_err = [&](int x0, int x1, int y0, int y1) {
+            int me = 0;
+            for (int y = y0; y <= y1; ++y) {
+                for (int x = x0; x <= x1; ++x) {
+                    const int v = static_cast<int>(corrected.data[(static_cast<size_t>(y) * w + static_cast<size_t>(x)) * 3u]);
+                    me = std::max(me, std::abs(v - static_cast<int>(bg)));
+                }
+            }
+            return me;
+        };
+        REQUIRE(max_roi_err(73, 87, 53, 67) <= limit);
+        REQUIRE(max_roi_err(188, 217, 168, 172) <= limit);
+        REQUIRE(max_roi_err(203, 217, 75, 85) <= limit);
+        REQUIRE(max_roi_err(96, 104, 156, 164) <= limit);
+    };
+
+    check_max_err(26, 2);
+    check_max_err(80, 4);
+
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+}
