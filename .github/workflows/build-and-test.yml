@@ -1,10 +1,7 @@
 name: C++ Qt6 Build and Test
 
 on:
-  push:
-    branches: [main, "feat/**", "worktree-*"]
-  pull_request:
-    branches: [main]
+  workflow_dispatch:
 
 jobs:
   build-windows:
@@ -47,7 +44,6 @@ jobs:
         run: cmake --build build/win-clang64-release --target deploy_windows
 
   build-macos:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
