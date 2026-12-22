@@ -38,6 +38,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
 #include <set>
 #include <sstream>
@@ -83,7 +84,11 @@ QList<QSize> unique_resolutions(const QCameraDevice& cam) {
         }
     }
     std::sort(out.begin(), out.end(), [](const QSize& a, const QSize& b) {
-        return a.width() * a.height() > b.width() * b.height();
+        const int64_t area_a = static_cast<int64_t>(a.width()) * a.height();
+        const int64_t area_b = static_cast<int64_t>(b.width()) * b.height();
+        if (area_a != area_b) return area_a > area_b;
+        if (a.width() != b.width()) return a.width() > b.width();
+        return a.height() > b.height();
     });
     QList<QSize> qlist;
     for (const auto& s : out) qlist.push_back(s);
@@ -147,7 +152,7 @@ DacPanel::DacPanel(const std::filesystem::path& output_root, QWidget* parent)
 
     dual_lay->addWidget(new QLabel(QStringLiteral("分辨率："), dual_ref_container_));
     reference_res_combo_ = new QComboBox(dual_ref_container_);
-    reference_res_combo_->addItem(QStringLiteral("默认"), QSize());
+    reference_res_combo_->addItem(QStringLiteral("无可用分辨率"), QSize());
     reference_res_combo_->setMinimumWidth(96);
     connect(reference_res_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &DacPanel::on_reference_resolution_changed);
@@ -834,11 +839,10 @@ void DacPanel::on_reference_camera_changed() {
 void DacPanel::refresh_reference_resolutions() {
     const QByteArray id = reference_combo_->currentData().toByteArray();
     const std::string key = QString::fromUtf8(id).toStdString();
-    const QSize saved = ref_res_selections_.count(key) ? ref_res_selections_[key] : QSize();
+    const auto it = ref_res_selections_.find(key);
 
     reference_res_combo_->blockSignals(true);
     reference_res_combo_->clear();
-    reference_res_combo_->addItem(QStringLiteral("默认"), QSize());
     for (const auto& cam : cameras_) {
         if (cam.id() == id) {
             for (const auto& sz : unique_resolutions(cam)) {
@@ -847,11 +851,18 @@ void DacPanel::refresh_reference_resolutions() {
             break;
         }
     }
+    if (reference_res_combo_->count() == 0) {
+        reference_res_combo_->addItem(
+            id.isEmpty() ? QStringLiteral("无可用分辨率") : QStringLiteral("未报告分辨率"),
+            QSize());
+    }
     int restore = 0;
-    for (int i = 0; i < reference_res_combo_->count(); ++i) {
-        if (reference_res_combo_->itemData(i).toSize() == saved) {
-            restore = i;
-            break;
+    if (it != ref_res_selections_.end() && it->second.isValid()) {
+        for (int i = 0; i < reference_res_combo_->count(); ++i) {
+            if (reference_res_combo_->itemData(i).toSize() == it->second) {
+                restore = i;
+                break;
+            }
         }
     }
     reference_res_combo_->setCurrentIndex(restore);
@@ -2028,7 +2039,8 @@ void DacPanel::update_controls() {
     ref_mode_combo_->setEnabled(!connected && !active && !busy);
     reference_combo_->setEnabled(!connected && !active && !busy && is_dual_mode());
     reference_res_combo_->setEnabled(!connected && !active && !busy && is_dual_mode() &&
-                                     !reference_combo_->currentData().toByteArray().isEmpty());
+                                     !reference_combo_->currentData().toByteArray().isEmpty() &&
+                                     reference_res_combo_->currentData().toSize().isValid());
     config_curve_button_->setEnabled(!active && !busy && !is_dual_mode());
     load_curve_button_->setEnabled(!active && !busy && !is_dual_mode());
     save_curve_button_->setEnabled(!busy && (!is_dual_mode() || full_17));

@@ -51,6 +51,7 @@ private slots:
     void refresh_devices();
     void on_source_mode_changed();
     void on_usb_device_changed();
+    void on_usb_resolution_changed();
     void toggle_stream();
     void toggle_recording();
     void on_detection_param_changed();
@@ -75,6 +76,7 @@ private:
     QWidget* build_dac_calib_tab();
     void load_pu_controls_for_selected_camera();
     void apply_single_pu_control(const std::string& key, bool enabled, double value, bool from_dataset_panel);
+    void reset_live_stream_indicators();
     void update_control_states();
     void sync_dataset_panel_source();
     void ensure_camera_permission(std::function<void()> on_granted);
@@ -91,6 +93,8 @@ private:
     QList<QCameraDevice> qt_cameras_;
     std::vector<uv::platform::UsbCameraDescriptor> native_cameras_;
     std::map<std::string, uv::platform::PuControlState> active_pu_states_;
+    std::map<std::string, QSize> usb_res_selections_;
+    QSize requested_usb_resolution_;
 
     // Top bar
     QComboBox* source_mode_combo_ = nullptr;
@@ -99,6 +103,7 @@ private:
     QLineEdit* rtsp_edit_ = nullptr;
     QPushButton* refresh_btn_ = nullptr;
     QPushButton* open_close_btn_ = nullptr;
+    QLabel* active_res_label_ = nullptr;
     QLabel* fps_label_ = nullptr;
     QLabel* backend_label_ = nullptr;
 

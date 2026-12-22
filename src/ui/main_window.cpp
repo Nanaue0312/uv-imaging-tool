@@ -38,7 +38,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <set>
+#include <vector>
 
 namespace uv::ui {
 
@@ -162,6 +164,8 @@ void MainWindow::build_ui() {
     resolution_combo_ = new QComboBox(top_card);
     resolution_combo_->setMinimumWidth(150);
     resolution_combo_->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    connect(resolution_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &MainWindow::on_usb_resolution_changed);
 
     rtsp_edit_ = new QLineEdit(top_card);
     rtsp_edit_->setPlaceholderText(QStringLiteral("rtsp://host:port/stream（凭据仅存内存，绝不落盘）"));
@@ -174,6 +178,10 @@ void MainWindow::build_ui() {
     open_close_btn_ = new QPushButton(QStringLiteral("打开画面"), top_card);
     set_button_role(open_close_btn_, "primary");
     connect(open_close_btn_, &QPushButton::clicked, this, &MainWindow::toggle_stream);
+
+    active_res_label_ = new QLabel(QString(), top_card);
+    set_label_role(active_res_label_, "muted");
+    active_res_label_->setVisible(false);
 
     fps_label_ = new QLabel(QStringLiteral("0.0 FPS"), top_card);
     set_label_role(fps_label_, "metricHighlight");
@@ -188,6 +196,7 @@ void MainWindow::build_ui() {
     top_layout->addWidget(refresh_btn_);
     top_layout->addWidget(open_close_btn_);
     top_layout->addStretch(1);
+    top_layout->addWidget(active_res_label_);
     top_layout->addWidget(fps_label_);
     top_layout->addWidget(backend_label_);
     root->addWidget(top_card);
@@ -383,6 +392,7 @@ QWidget* MainWindow::build_dataset_calib_tab() {
             pipeline_->stop();
             monitor_preview_->clear_frame();
             dataset_panel_->clear_preview();
+            reset_live_stream_indicators();
             update_control_states();
             return true;
         },
@@ -463,31 +473,81 @@ std::string MainWindow::resolve_native_device_id(const QCameraDevice& cam) const
 }
 
 void MainWindow::on_usb_device_changed() {
+    resolution_combo_->blockSignals(true);
     resolution_combo_->clear();
     const int idx = device_combo_->currentIndex();
     if (idx < 0 || idx >= qt_cameras_.size()) {
-        resolution_combo_->addItem(QStringLiteral("默认分辨率"));
+        resolution_combo_->addItem(QStringLiteral("无可用分辨率"), QSize());
+        resolution_combo_->blockSignals(false);
         load_pu_controls_for_selected_camera();
+        update_control_states();
         return;
     }
 
     const auto& cam = qt_cameras_[idx];
-    std::set<std::pair<int, int>> unique_sizes;
+    std::set<std::pair<int, int>> seen;
+    std::vector<QSize> sizes;
     for (const QCameraFormat& fmt : cam.videoFormats()) {
         const QSize sz = fmt.resolution();
-        if (sz.isValid() && sz.width() > 0 && sz.height() > 0) {
-            unique_sizes.insert({sz.width(), sz.height()});
+        if (sz.isValid() && sz.width() > 0 && sz.height() > 0 &&
+            seen.insert({sz.width(), sz.height()}).second) {
+            sizes.push_back(sz);
+        }
+    }
+    std::sort(sizes.begin(), sizes.end(), [](const QSize& a, const QSize& b) {
+        const int64_t area_a = static_cast<int64_t>(a.width()) * a.height();
+        const int64_t area_b = static_cast<int64_t>(b.width()) * b.height();
+        if (area_a != area_b) return area_a > area_b;
+        if (a.width() != b.width()) return a.width() > b.width();
+        return a.height() > b.height();
+    });
+
+    if (sizes.empty()) {
+        resolution_combo_->addItem(QStringLiteral("未报告分辨率"), QSize());
+    } else {
+        for (const QSize& sz : sizes) {
+            resolution_combo_->addItem(
+                QStringLiteral("%1 x %2").arg(sz.width()).arg(sz.height()), sz);
         }
     }
 
-    resolution_combo_->addItem(QStringLiteral("默认分辨率"), QSize());
-    for (auto it = unique_sizes.rbegin(); it != unique_sizes.rend(); ++it) {
-        resolution_combo_->addItem(
-            QStringLiteral("%1 x %2").arg(it->first).arg(it->second),
-            QSize(it->first, it->second));
+    int restore_idx = 0;
+    const std::string key = QString::fromUtf8(cam.id()).toStdString();
+    const auto it = usb_res_selections_.find(key);
+    if (it != usb_res_selections_.end() && it->second.isValid()) {
+        for (int i = 0; i < resolution_combo_->count(); ++i) {
+            if (resolution_combo_->itemData(i).toSize() == it->second) {
+                restore_idx = i;
+                break;
+            }
+        }
     }
+    resolution_combo_->setCurrentIndex(restore_idx);
+    resolution_combo_->blockSignals(false);
 
     load_pu_controls_for_selected_camera();
+    update_control_states();
+}
+
+void MainWindow::reset_live_stream_indicators() {
+    requested_usb_resolution_ = {};
+    if (active_res_label_) {
+        active_res_label_->clear();
+        active_res_label_->setVisible(false);
+    }
+    fps_label_->setText(QStringLiteral("0.0 FPS"));
+    live_spot_label_->setText(QStringLiteral("当前光斑：0"));
+    live_res_label_->setText(QStringLiteral("分辨率：--"));
+    set_label_role(live_res_label_, "muted");
+    decode_info_label_->setText(QStringLiteral("解码状态：待机"));
+}
+
+void MainWindow::on_usb_resolution_changed() {
+    const int idx = device_combo_->currentIndex();
+    if (idx >= 0 && idx < qt_cameras_.size()) {
+        const std::string key = QString::fromUtf8(qt_cameras_[idx].id()).toStdString();
+        usb_res_selections_[key] = resolution_combo_->currentData().toSize();
+    }
 }
 
 void MainWindow::load_pu_controls_for_selected_camera() {
@@ -607,6 +667,7 @@ void MainWindow::toggle_stream() {
                 pipeline_->stop();
                 monitor_preview_->clear_frame();
                 if (dataset_panel_) dataset_panel_->clear_preview();
+                reset_live_stream_indicators();
             }
             try {
                 dac_panel_->open_target(target_cam, pref_res);
@@ -626,9 +687,7 @@ void MainWindow::toggle_stream() {
         elapsed_timer_.stop();
         monitor_preview_->clear_frame();
         if (dataset_panel_) dataset_panel_->clear_preview();
-        fps_label_->setText(QStringLiteral("0.0 FPS"));
-        live_spot_label_->setText(QStringLiteral("当前光斑：0"));
-        decode_info_label_->setText(QStringLiteral("解码状态：待机"));
+        reset_live_stream_indicators();
         update_control_states();
         return;
     }
@@ -639,6 +698,11 @@ void MainWindow::toggle_stream() {
         QString err;
         if (!pipeline_->start_rtsp(rtsp_edit_->text(), &err)) {
             QMessageBox::warning(this, QStringLiteral("打开画面失败"), err);
+        } else {
+            requested_usb_resolution_ = {};
+            active_res_label_->setText(QStringLiteral("等待首帧…"));
+            set_label_role(active_res_label_, "muted");
+            active_res_label_->setVisible(true);
         }
         update_control_states();
         return;
@@ -657,6 +721,14 @@ void MainWindow::toggle_stream() {
         QString err;
         if (!pipeline_->start_usb(selected_cam, pref_res, &err)) {
             QMessageBox::warning(this, QStringLiteral("打开画面失败"), err);
+        } else {
+            requested_usb_resolution_ = pref_res;
+            active_res_label_->setText(
+                pref_res.isValid()
+                    ? QStringLiteral("打开 %1×%2…").arg(pref_res.width()).arg(pref_res.height())
+                    : QStringLiteral("等待首帧…"));
+            set_label_role(active_res_label_, "muted");
+            active_res_label_->setVisible(true);
         }
         update_control_states();
     });
@@ -808,7 +880,25 @@ void MainWindow::on_preview_ready(const std::shared_ptr<const uv::media::Preview
     fps_label_->setText(QStringLiteral("%1 FPS").arg(frame->live_fps, 0, 'f', 1));
     backend_label_->setText(QStringLiteral("RHI: %1").arg(monitor_preview_->rhi_backend_name()));
     live_spot_label_->setText(QStringLiteral("当前光斑：%1").arg(frame->spot_count));
-    live_res_label_->setText(QStringLiteral("分辨率：%1x%2").arg(frame->width).arg(frame->height));
+
+    const bool is_usb = (pipeline_ && pipeline_->source_kind() == uv::media::SourceKind::UsbCamera);
+    const QSize actual_sz(frame->width, frame->height);
+    const bool mismatch = is_usb && requested_usb_resolution_.isValid() && actual_sz != requested_usb_resolution_;
+    if (mismatch) {
+        const QString warn = QStringLiteral("实际 %1×%2（请求 %3×%4）")
+                                 .arg(frame->width).arg(frame->height)
+                                 .arg(requested_usb_resolution_.width()).arg(requested_usb_resolution_.height());
+        active_res_label_->setText(warn);
+        set_label_role(active_res_label_, "statusWarning");
+        live_res_label_->setText(warn);
+        set_label_role(live_res_label_, "statusWarning");
+    } else {
+        active_res_label_->setText(QStringLiteral("当前 %1×%2").arg(frame->width).arg(frame->height));
+        set_label_role(active_res_label_, "statusSuccess");
+        live_res_label_->setText(QStringLiteral("分辨率：%1×%2").arg(frame->width).arg(frame->height));
+        set_label_role(live_res_label_, "statusSuccess");
+    }
+    active_res_label_->setVisible(!tabs_ || tabs_->currentIndex() != 2);
 }
 
 void MainWindow::on_recording_finished(const uv::core::SessionSummary& summary,
@@ -889,8 +979,12 @@ void MainWindow::update_control_states() {
     set_button_role(open_close_btn_, running ? "danger" : "primary");
     source_mode_combo_->setEnabled(!running && !dac_busy);
     device_combo_->setEnabled(!running && !dac_busy);
-    resolution_combo_->setEnabled(!running && !dac_busy);
+    const bool has_valid_res = resolution_combo_->currentData().toSize().isValid();
+    resolution_combo_->setEnabled(!running && !dac_busy && has_valid_res);
     rtsp_edit_->setEnabled(!running && !dac_busy);
+    if (active_res_label_) {
+        active_res_label_->setVisible(!on_dac_tab && pipeline_->is_running());
+    }
 
     if (tabs_) {
         const bool lock_tabs = recording || dac_connected || dac_busy ||
