@@ -459,7 +459,7 @@ public:
 
         if (intf_) {
             last_kr = (*intf_)->ControlRequestTO(intf_, 0, &req);
-            if (last_kr == kIOReturnSuccess && (!is_in || req.wLenDone >= length)) {
+            if (last_kr == kIOReturnSuccess && (!is_in || req.wLenDone == length)) {
                 if (kr_out) *kr_out = last_kr;
                 return true;
             }
@@ -468,7 +468,7 @@ public:
         if (dev_) {
             req.wLenDone = 0;
             last_kr = (*dev_)->DeviceRequestTO(dev_, &req);
-            if (last_kr == kIOReturnSuccess && (!is_in || req.wLenDone >= length)) {
+            if (last_kr == kIOReturnSuccess && (!is_in || req.wLenDone == length)) {
                 if (kr_out) *kr_out = last_kr;
                 return true;
             }

@@ -998,6 +998,7 @@ void DacPanel::open_target_from_catalog(const QCameraDevice& target_camera, cons
     }
 
     fault_ = false;
+    fault_flag_.store(false, std::memory_order_relaxed);
     samples_.clear();
     actual_resolutions_.clear();
     opened_at_sec_ = uv::dac::ManualDacSession::default_monotonic_seconds();
@@ -1098,6 +1099,7 @@ void DacPanel::connection_lost(const QString& text) {
     pending_open_.reset();
     catalog_.clear();
     fault_ = true;
+    fault_flag_.store(true, std::memory_order_relaxed);
     status_label_->setText(QStringLiteral("视频预览连接异常或已断开：") + text);
     close_streams();
     if (!is_busy() && is_active()) {
@@ -1201,7 +1203,7 @@ void DacPanel::on_poll_previews() {
                     }
                 }
             } else {
-                const uint16_t cur_x = (is_active() && session_->current_x().has_value())
+                const uint16_t cur_x = (!is_busy() && is_active() && session_->current_x().has_value())
                     ? *session_->current_x()
                     : static_cast<uint16_t>(point_combo_->currentData().toInt());
                 ref_m = target_curve_.evaluate(cur_x);
@@ -1237,7 +1239,7 @@ bool DacPanel::fresh_samples() const {
         if (it == samples_.end()) return false;
         const double age = now - it->second.captured_at_sec;
         if (age < 0.0 || age > 2.0) return false;
-        if (is_active() && it->second.captured_at_sec < session_->ready_at_seconds()) return false;
+        if (!is_busy() && is_active() && it->second.captured_at_sec < session_->ready_at_seconds()) return false;
     }
     return true;
 }
@@ -1331,14 +1333,21 @@ void DacPanel::on_begin_calibration() {
     // Do not mistake a failed preflight for a failed restore of a previous session.
     session_.reset();
     run_job(JobKind::Begin, [this, settle, x, single_target]() {
-        session_ = std::make_unique<uv::dac::ManualDacSession>(
+        auto new_session = std::make_unique<uv::dac::ManualDacSession>(
             target_conn_, reference_conn_, points_, /*confirmed=*/true, settle,
             uv::dac::ManualDacSession::default_monotonic_seconds, single_target);
-        if (fault_) {
-            session_->stop();
+        if (fault_flag_.load(std::memory_order_relaxed)) {
+            new_session->stop();
+            job_new_session_ = std::move(new_session);
             throw std::runtime_error("设备画面已断开，已取消开始标定操作。");
         }
-        session_->select(x);
+        try {
+            new_session->select(x);
+        } catch (...) {
+            job_new_session_ = std::move(new_session);
+            throw;
+        }
+        job_new_session_ = std::move(new_session);
     });
 }
 
@@ -1870,6 +1879,7 @@ void DacPanel::run_job(JobKind kind, std::function<void()> action, bool cancella
     job_cancellable_ = cancellable;
     cancel_flag_.store(false, std::memory_order_relaxed);
     job_error_.clear();
+    job_new_session_.reset();
     job_scan_result_.clear();
     job_restore_errors_.clear();
     job_auto_report_.reset();
@@ -1901,8 +1911,14 @@ void DacPanel::on_job_finished() {
     auto_progress_bar_->setVisible(false);
 
     if (kind == JobKind::Begin) {
-        if (is_active() && !fault_) set_target_range(session_->target_max());
-        else set_target_range(std::nullopt);
+        if (job_new_session_) {
+            session_ = std::move(job_new_session_);
+        }
+        if (is_active() && !fault_) {
+            set_target_range(session_->target_max());
+        } else if (fault_ || !is_connected()) {
+            set_target_range(std::nullopt);
+        }
     }
     if (!job_error_.isEmpty()) {
         const QString err_text = job_error_;
@@ -1926,6 +1942,7 @@ void DacPanel::on_job_finished() {
                    (kind == JobKind::Begin || kind == JobKind::Select || kind == JobKind::Adjust ||
                     kind == JobKind::Record || kind == JobKind::AutoCalibrate || kind == JobKind::RefineNode)) {
             fault_ = true;
+            fault_flag_.store(true, std::memory_order_relaxed);
             show_restore_result(session_->restore_errors());
             const QString combined = err_text + QStringLiteral("；") + status_label_->text();
             status_label_->setText(combined);
@@ -2106,6 +2123,7 @@ void DacPanel::on_job_finished() {
 void DacPanel::show_restore_result(const std::vector<std::string>& errors) {
     if (!errors.empty()) {
         fault_ = true;
+        fault_flag_.store(true, std::memory_order_relaxed);
         status_label_->setText(
             QStringLiteral("原始输入或映射模式恢复失败，设备当前状态未知；请检查连接并执行「恢复正常模式」。"));
         QStringList lines;

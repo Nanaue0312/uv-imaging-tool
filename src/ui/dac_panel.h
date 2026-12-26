@@ -190,6 +190,7 @@ private:
     std::map<int, QSize> actual_resolutions_;
     double opened_at_sec_ = 0.0;
     bool fault_ = false;
+    std::atomic<bool> fault_flag_{false};
 
     // Calibration data, session & verification summary
     std::map<uint16_t, uv::core::DacManualPoint> points_;
@@ -209,6 +210,7 @@ private:
     bool job_cancellable_ = false;
     std::atomic<bool> cancel_flag_{false};
     QString job_error_;
+    std::unique_ptr<uv::dac::ManualDacSession> job_new_session_;
     std::vector<uv::dac::DacDeviceEndpoint> job_scan_result_;
     std::vector<std::string> job_restore_errors_;
     std::optional<uv::dac::AutoCalibrationReport> job_auto_report_;

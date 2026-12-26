@@ -360,7 +360,9 @@ bool ks_procamp_get_range(HANDLE h, ULONG prop_id, PuControlRange& range_out) {
 }
 
 bool ks_dac_transfer(HANDLE h, ULONG flags, ULONG node_id, ULONG selector,
-                     uint8_t* data, DWORD size) {
+                     uint8_t* data, DWORD size,
+                     DWORD* error_code_out = nullptr,
+                     DWORD* returned_out = nullptr) {
     KSP_NODE req{};
     req.Property.Set = kDacXuGuid;
     req.Property.Id = selector;
@@ -368,14 +370,29 @@ bool ks_dac_transfer(HANDLE h, ULONG flags, ULONG node_id, ULONG selector,
     req.NodeId = node_id;
 
     DWORD returned = 0;
-    return DeviceIoControl(h, IOCTL_KS_PROPERTY, &req, sizeof(req), data, size,
-                           &returned, nullptr) &&
-           (flags != KSPROPERTY_TYPE_GET || returned == size);
+    if (!DeviceIoControl(h, IOCTL_KS_PROPERTY, &req, sizeof(req), data, size,
+                         &returned, nullptr)) {
+        if (error_code_out) *error_code_out = GetLastError();
+        if (returned_out) *returned_out = returned;
+        return false;
+    }
+    if (error_code_out) *error_code_out = ERROR_SUCCESS;
+    if (returned_out) *returned_out = returned;
+    return flags != KSPROPERTY_TYPE_GET || returned == size;
 }
 
 bool ks_xu_ioctl(HANDLE h, ULONG flags, ULONG node_id, uint8_t& mode_byte) {
-    return ks_dac_transfer(h, flags, node_id, kDacModeSelector, &mode_byte, 1) &&
-           (flags != KSPROPERTY_TYPE_GET || mode_byte <= 1);
+    uint8_t buf = mode_byte;
+    if (!ks_dac_transfer(h, flags, node_id, kDacModeSelector, &buf, 1)) {
+        return false;
+    }
+    if (flags == KSPROPERTY_TYPE_GET) {
+        if (buf > 1) {
+            return false;
+        }
+        mode_byte = buf;
+    }
+    return true;
 }
 
 std::optional<ULONG> find_dac_xu_node(HANDLE h) {
@@ -584,9 +601,19 @@ public:
         ScopedHandle handle(open_ks_device(device_id_, error_out));
         if (!handle.valid()) return std::nullopt;
         uint8_t data[2]{};
+        DWORD win_err = ERROR_SUCCESS;
+        DWORD returned = 0;
         if (!ks_dac_transfer(handle.h, KSPROPERTY_TYPE_GET, xu_node_,
-                             kDacCalibrationMaxSelector, data, sizeof(data))) {
-            if (error_out) *error_out = "无法读取 XU 0x0E，请检查目标机固件。";
+                             kDacCalibrationMaxSelector, data, sizeof(data),
+                             &win_err, &returned)) {
+            if (error_out) {
+                if (win_err != ERROR_SUCCESS) {
+                    *error_out = "无法读取 XU 0x0E（" + win32_error_text(win_err) + "），请检查目标机固件。";
+                } else {
+                    *error_out = "XU 0x0E 返回长度无效（预期 2 字节，实际 " +
+                                 std::to_string(returned) + " 字节），请检查目标机固件。";
+                }
+            }
             return std::nullopt;
         }
         return static_cast<uint16_t>(data[0] | (data[1] << 8));
