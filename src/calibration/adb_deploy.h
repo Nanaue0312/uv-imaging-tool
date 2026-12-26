@@ -56,6 +56,20 @@ std::string sha256_hex(const uint8_t* data, size_t size);
 std::string sha256_hex(const std::vector<uint8_t>& data);
 
 /**
+ * Match strictly the target camera's ADB device from an online device list.
+ * - When `target_serial` is non-empty, only exact or case-insensitive serial match is allowed
+ *   (never falls back to another device or name matching).
+ * - When `target_serial` is empty, matches a unique trailing hex suffix (>= 6 hex chars)
+ *   from `target_name` (after stripping optional trailing `[...]`).
+ * - Always excludes `excluded_serial` (e.g., the dual-camera reference device) if provided.
+ */
+std::optional<AdbDevice> match_target_adb_device(
+    const std::vector<AdbDevice>& devices,
+    const std::string& target_serial,
+    const std::string& target_name = {},
+    const std::string& excluded_serial = {});
+
+/**
  * ADB board deployment client mirroring Python `noise_detect.defects.adb_deploy.Adb`:
  * - Online device discovery (`adb devices -l`) with duplicate-serial guard
  * - Safe publish of `UVCRGN1` `.bin` (or auto-compiled `.npz`) to

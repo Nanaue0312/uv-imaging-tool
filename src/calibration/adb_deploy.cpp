@@ -141,6 +141,12 @@ std::string trim_copy(const std::string& s) {
     return s.substr(b, e - b);
 }
 
+std::string ascii_lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
 std::vector<std::string> split_lines(const std::string& s) {
     std::vector<std::string> lines;
     std::istringstream iss(s);
@@ -240,6 +246,86 @@ std::string sha256_hex(const uint8_t* data, size_t size) {
 
 std::string sha256_hex(const std::vector<uint8_t>& data) {
     return sha256_hex(data.data(), data.size());
+}
+
+std::optional<AdbDevice> match_target_adb_device(
+    const std::vector<AdbDevice>& devices,
+    const std::string& target_serial,
+    const std::string& target_name,
+    const std::string& excluded_serial) {
+    const std::string want_serial = trim_copy(target_serial);
+    const std::string excl_low = ascii_lower(trim_copy(excluded_serial));
+
+    if (!want_serial.empty()) {
+        const std::string want_low = ascii_lower(want_serial);
+        if (!excl_low.empty() && want_low == excl_low) {
+            return std::nullopt;
+        }
+        std::optional<AdbDevice> exact_match;
+        size_t exact_count = 0;
+        for (const auto& d : devices) {
+            if (d.serial == want_serial) {
+                exact_match = d;
+                ++exact_count;
+            }
+        }
+        if (exact_count == 1) {
+            return exact_match;
+        }
+        if (exact_count > 1) {
+            return std::nullopt;
+        }
+
+        std::optional<AdbDevice> ci_match;
+        size_t ci_count = 0;
+        for (const auto& d : devices) {
+            if (ascii_lower(d.serial) == want_low) {
+                ci_match = d;
+                ++ci_count;
+            }
+        }
+        if (ci_count == 1) {
+            return ci_match;
+        }
+        return std::nullopt;
+    }
+
+    std::string cleaned = trim_copy(target_name);
+    if (!cleaned.empty() && cleaned.back() == ']') {
+        const size_t open_pos = cleaned.rfind(" [");
+        if (open_pos != std::string::npos) {
+            cleaned = trim_copy(cleaned.substr(0, open_pos));
+        }
+    }
+    const size_t sep_pos = cleaned.find_last_of("-_");
+    if (sep_pos == std::string::npos || sep_pos + 1 >= cleaned.size()) {
+        return std::nullopt;
+    }
+    const std::string suffix = cleaned.substr(sep_pos + 1);
+    if (suffix.size() < 6) {
+        return std::nullopt;
+    }
+    for (char ch : suffix) {
+        if (!std::isxdigit(static_cast<unsigned char>(ch))) {
+            return std::nullopt;
+        }
+    }
+    const std::string suffix_low = ascii_lower(suffix);
+
+    std::optional<AdbDevice> matched;
+    size_t match_count = 0;
+    for (const auto& d : devices) {
+        const std::string low_serial = ascii_lower(d.serial);
+        if (!excl_low.empty() && low_serial == excl_low) {
+            continue;
+        }
+        if (low_serial.size() >= suffix_low.size() &&
+            low_serial.compare(low_serial.size() - suffix_low.size(), suffix_low.size(), suffix_low) == 0) {
+            matched = d;
+            ++match_count;
+        }
+    }
+    return (match_count == 1) ? matched : std::nullopt;
 }
 
 std::string DeployReceipt::recovery_command() const {

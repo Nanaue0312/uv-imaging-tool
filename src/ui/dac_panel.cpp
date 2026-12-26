@@ -30,6 +30,7 @@
 #include <QMetaObject>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QSizePolicy>
 #include <QSlider>
 #include <QSpinBox>
 #include <QSplitter>
@@ -500,15 +501,18 @@ DacPanel::DacPanel(const std::filesystem::path& output_root, QWidget* parent)
 
     auto* adb_dev_row = new QHBoxLayout();
     adb_dev_row->setSpacing(5);
-    adb_dev_row->addWidget(new QLabel(QStringLiteral("ADB:"), deploy_card));
-    adb_device_combo_ = new QComboBox(deploy_card);
-    adb_device_combo_->setPlaceholderText(QStringLiteral("点击刷新检测设备"));
-    adb_device_combo_->setMinimumWidth(120);
+    adb_dev_row->addWidget(new QLabel(QStringLiteral("目标 ADB:"), deploy_card));
+    adb_target_label_ = new QLabel(deploy_card);
+    set_label_role(adb_target_label_, "pathBadge");
+    adb_target_label_->setMinimumWidth(120);
+    adb_target_label_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    adb_target_label_->setTextInteractionFlags(Qt::TextSelectableByMouse);
 
     adb_refresh_button_ = new QPushButton(QStringLiteral("刷新"), deploy_card);
+    adb_refresh_button_->setToolTip(QStringLiteral("检测当前目标相机对应的在线 ADB 设备"));
     connect(adb_refresh_button_, &QPushButton::clicked, this, &DacPanel::on_refresh_adb_devices);
 
-    adb_dev_row->addWidget(adb_device_combo_, 1);
+    adb_dev_row->addWidget(adb_target_label_, 1);
     adb_dev_row->addWidget(adb_refresh_button_);
     deploy_lay->addLayout(adb_dev_row);
 
@@ -556,6 +560,7 @@ DacPanel::DacPanel(const std::filesystem::path& output_root, QWidget* parent)
     on_reference_mode_changed();
     render_project();
     sync_table_selection(point_combo_->currentIndex());
+    update_adb_target_display();
     update_controls();
 }
 
@@ -987,14 +992,26 @@ void DacPanel::open_target_from_catalog(const QCameraDevice& target_camera, cons
     }
 
     target_conn_ = uv::dac::open_platform_dac_device(*target_ep);
+    const QString new_target_name = !target_camera.description().isEmpty()
+        ? target_camera.description()
+        : QString::fromStdString(target_ep->friendly_name);
+    const bool target_changed =
+        (target_serial_ != target_ep->serial_number) ||
+        (target_name_ != new_target_name);
     target_identity_ = target_ep->identity;
+    target_name_ = new_target_name;
     target_serial_ = target_ep->serial_number;
     if (is_dual_mode()) {
         reference_conn_ = uv::dac::open_platform_dac_device(*ref_ep);
         reference_identity_ = ref_ep->identity;
+        reference_serial_ = ref_ep->serial_number;
     } else {
         reference_conn_.reset();
         reference_identity_ = "curve:" + target_curve_.name;
+        reference_serial_.clear();
+    }
+    if (target_changed) {
+        reset_adb_deploy_state();
     }
 
     fault_ = false;
@@ -1029,6 +1046,7 @@ void DacPanel::open_target_from_catalog(const QCameraDevice& target_camera, cons
             ? QStringLiteral("双路画面已连接；点击「开始标定」后可使用「一键自动标定」拟合 17 点，再逐点复核微调。")
             : QStringLiteral("单机目标曲线模式已连接；点击「开始标定」后可使用「一键自动标定」对齐目标亮度曲线。"));
     update_resolution_displays();
+    update_adb_target_display();
     update_controls();
 }
 
@@ -1567,8 +1585,23 @@ void DacPanel::on_clear_points() {
     }
     points_.clear();
     last_verification_.reset();
+    if (!is_connected()) {
+        const std::string want_serial = effective_target_serial();
+        const std::string want_name = effective_target_name().toStdString();
+        const std::string excl = effective_excluded_adb_serial();
+        const bool matched_ok = !matched_adb_device_.has_value() ||
+            uv::calibration::match_target_adb_device(
+                {*matched_adb_device_}, want_serial, want_name, excl).has_value();
+        const bool deployed_ok = !deployed_adb_device_.has_value() ||
+            uv::calibration::match_target_adb_device(
+                {*deployed_adb_device_}, want_serial, want_name, excl).has_value();
+        if (!matched_ok || !deployed_ok) {
+            reset_adb_deploy_state();
+        }
+    }
     render_project();
     status_label_->setText(QStringLiteral("已清空所有标定点。"));
+    update_adb_target_display();
     update_controls();
 }
 
@@ -1616,17 +1649,166 @@ void DacPanel::on_plot_mode_changed() {
     render_curve_plot();
 }
 
+QString DacPanel::effective_target_name() const {
+    if (is_connected() || !points_.empty()) {
+        if (!target_name_.isEmpty()) return target_name_;
+        return selected_target_name_;
+    }
+    if (!selected_target_name_.isEmpty()) return selected_target_name_;
+    return target_name_;
+}
+
+std::string DacPanel::effective_target_serial() const {
+    if (is_connected() || !points_.empty()) {
+        if (!target_serial_.empty()) return target_serial_;
+        return selected_target_serial_;
+    }
+    if (!selected_target_serial_.empty()) return selected_target_serial_;
+    return target_serial_;
+}
+
+std::string DacPanel::effective_excluded_adb_serial() const {
+    if (is_dual_mode() && (is_connected() || !points_.empty())) {
+        return reference_serial_;
+    }
+    return {};
+}
+
+void DacPanel::reset_adb_deploy_state() {
+    matched_adb_device_.reset();
+    adb_scanned_ = false;
+    last_adb_online_count_ = 0;
+    deployed_adb_device_.reset();
+    deploy_receipt_.reset();
+    reload_stage_ = ReloadStage::None;
+    if (copy_recovery_button_) {
+        copy_recovery_button_->setVisible(false);
+    }
+}
+
+void DacPanel::update_adb_target_display() {
+    if (!adb_target_label_) return;
+    const QString name = effective_target_name();
+    const std::string serial = effective_target_serial();
+    const QString serial_q = QString::fromStdString(serial);
+
+    if (name.isEmpty() && serial.empty()) {
+        adb_target_label_->setText(QStringLiteral("未选择目标相机"));
+        adb_target_label_->setToolTip(QStringLiteral("请先在顶部选择目标 USB 相机"));
+        return;
+    }
+
+    const QString primary = !name.isEmpty() ? name : serial_q;
+    if (matched_adb_device_.has_value()) {
+        const QString adb_sn = QString::fromStdString(matched_adb_device_->serial);
+        adb_target_label_->setText(
+            !name.isEmpty()
+                ? QStringLiteral("✓ %1 (%2)").arg(name, adb_sn)
+                : QStringLiteral("✓ %1").arg(adb_sn));
+        QString tip = QStringLiteral("目标相机：%1\nADB 序列号：%2")
+            .arg(primary, adb_sn);
+        if (!matched_adb_device_->details.empty()) {
+            tip += QStringLiteral("\n连接信息：%1")
+                .arg(QString::fromStdString(matched_adb_device_->details));
+        }
+        adb_target_label_->setToolTip(tip);
+        return;
+    }
+
+    if (adb_scanned_) {
+        adb_target_label_->setText(QStringLiteral("⚠ %1（ADB 未在线）").arg(primary));
+        QString tip = QStringLiteral("目标相机：%1\n").arg(primary);
+        if (!serial.empty()) {
+            tip += QStringLiteral("预期 ADB 序列号：%1\n").arg(serial_q);
+        } else {
+            tip += QStringLiteral("未能读取目标相机的 USB 序列号，仅尝试按名称后缀唯一匹配。\n");
+        }
+        tip += QStringLiteral("当前在线 ADB 设备数：%1，请确认目标相机已连接并授权 ADB 后点击「刷新」。")
+            .arg(last_adb_online_count_);
+        adb_target_label_->setToolTip(tip);
+        return;
+    }
+
+    adb_target_label_->setText(QStringLiteral("%1（待检测 ADB）").arg(primary));
+    QString tip = QStringLiteral("目标相机：%1").arg(primary);
+    if (!serial.empty()) {
+        tip += QStringLiteral("\nUSB 序列号：%1").arg(serial_q);
+    }
+    tip += QStringLiteral("\n点击右侧「刷新」或完成标定后将自动检测对应 ADB 设备。");
+    adb_target_label_->setToolTip(tip);
+}
+
+void DacPanel::set_selected_target(const QCameraDevice& target_camera,
+                                   const std::string& native_serial) {
+    selected_target_camera_ = target_camera;
+    selected_target_name_ = target_camera.isNull() ? QString() : target_camera.description();
+    selected_target_serial_.clear();
+    if (!target_camera.isNull()) {
+        if (const auto ep = match_endpoint(target_camera);
+            ep.has_value() && !ep->serial_number.empty()) {
+            selected_target_serial_ = ep->serial_number;
+        } else {
+            selected_target_serial_ = native_serial;
+        }
+    }
+
+    if (!is_connected() && !is_active() && !is_busy() && points_.empty()) {
+        const std::string want_serial = effective_target_serial();
+        const std::string want_name = effective_target_name().toStdString();
+        const std::string excl = effective_excluded_adb_serial();
+
+        if (matched_adb_device_.has_value() &&
+            !uv::calibration::match_target_adb_device(
+                {*matched_adb_device_}, want_serial, want_name, excl).has_value()) {
+            matched_adb_device_.reset();
+            adb_scanned_ = false;
+            last_adb_online_count_ = 0;
+        }
+        if (deployed_adb_device_.has_value() &&
+            !uv::calibration::match_target_adb_device(
+                {*deployed_adb_device_}, want_serial, want_name, excl).has_value()) {
+            deployed_adb_device_.reset();
+            deploy_receipt_.reset();
+            reload_stage_ = ReloadStage::None;
+            if (copy_recovery_button_) {
+                copy_recovery_button_->setVisible(false);
+            }
+        }
+        update_adb_target_display();
+        update_controls();
+    }
+}
+
 std::optional<uv::calibration::AdbDevice> DacPanel::selected_adb_device() const {
-    const int idx = adb_device_combo_->currentIndex();
-    if (idx < 0 || idx >= static_cast<int>(adb_devices_.size())) return std::nullopt;
-    return adb_devices_[static_cast<size_t>(idx)];
+    return matched_adb_device_;
 }
 
 void DacPanel::on_refresh_adb_devices() {
+    refresh_adb_devices(/*silent=*/false);
+}
+
+void DacPanel::refresh_adb_devices(bool silent) {
     if (is_busy()) return;
-    adb_device_combo_->clear();
-    adb_devices_.clear();
-    status_label_->setText(QStringLiteral("正在扫描在线 ADB 设备……"));
+    const QString want_name = effective_target_name();
+    const std::string want_serial = effective_target_serial();
+    if (want_name.isEmpty() && want_serial.empty()) {
+        matched_adb_device_.reset();
+        adb_scanned_ = false;
+        last_adb_online_count_ = 0;
+        update_adb_target_display();
+        if (!silent) {
+            status_label_->setText(QStringLiteral("请先在顶部选择目标 USB 相机。"));
+        }
+        update_controls();
+        return;
+    }
+    adb_refresh_silent_ = silent;
+    matched_adb_device_.reset();
+    if (!silent) {
+        status_label_->setText(
+            QStringLiteral("正在检测目标相机 %1 对应的在线 ADB 设备……")
+                .arg(!want_name.isEmpty() ? want_name : QString::fromStdString(want_serial)));
+    }
     run_job(JobKind::AdbDevices, [this]() { job_adb_devices_ = adb_.devices(); });
 }
 
@@ -1634,8 +1816,8 @@ void DacPanel::on_deploy_adb() {
     if (is_busy() || is_active()) return;
     const auto dev = selected_adb_device();
     if (!dev.has_value()) {
-        QMessageBox::warning(this, QStringLiteral("未选择 ADB 设备"),
-                             QStringLiteral("请先点击「刷新」并选择目标相机对应的 ADB 设备。"));
+        QMessageBox::warning(this, QStringLiteral("未匹配到目标 ADB 设备"),
+                             QStringLiteral("请先点击「刷新」检测并确认当前目标相机对应的 ADB 设备已在线。"));
         return;
     }
     std::array<uint16_t, uv::core::kDacLutSize> lut{};
@@ -1646,11 +1828,17 @@ void DacPanel::on_deploy_adb() {
         return;
     }
 
+    const QString tgt_name = effective_target_name();
+    const QString adb_sn = QString::fromStdString(dev->serial);
+    const QString tgt_desc = !tgt_name.isEmpty()
+        ? QStringLiteral("%1（%2）").arg(tgt_name, adb_sn)
+        : adb_sn;
+
     if (QMessageBox::question(
             this,
             QStringLiteral("确认推送 DAC 曲线"),
-            QStringLiteral("即将把 4096 点 LUT（8192 字节）推送到 ADB 设备 %1 的 %2，自动备份旧文件并做双次 SHA-256 校验。是否继续？")
-                .arg(QString::fromStdString(dev->serial))
+            QStringLiteral("即将把 4096 点 LUT（8192 字节）推送到目标相机 %1 的 %2，自动备份旧文件并做双次 SHA-256 校验。是否继续？")
+                .arg(tgt_desc)
                 .arg(QString::fromLatin1(uv::calibration::kBoardDacCurveTarget)),
             QMessageBox::Yes | QMessageBox::No,
             QMessageBox::No) != QMessageBox::Yes) {
@@ -1662,8 +1850,8 @@ void DacPanel::on_deploy_adb() {
     reload_stage_ = ReloadStage::None;
     copy_recovery_button_->setVisible(false);
     status_label_->setText(
-        QStringLiteral("正在推送 dac_curve.bin 至设备 %1（备份旧表 + SHA-256 校验）……")
-            .arg(QString::fromStdString(dev->serial)));
+        QStringLiteral("正在推送 dac_curve.bin 至目标相机 %1（备份旧表 + SHA-256 校验）……")
+            .arg(tgt_desc));
     run_job(JobKind::AdbDeploy, [this, lut, dev = *dev]() {
         job_deploy_receipt_ = adb_.deploy_dac_lut(lut, dev);
     });
@@ -1922,45 +2110,65 @@ void DacPanel::on_job_finished() {
     }
     if (!job_error_.isEmpty()) {
         const QString err_text = job_error_;
-        status_label_->setText(err_text);
-        if (kind == JobKind::Scan && pending_open_.has_value()) {
-            pending_open_.reset();
-            QMessageBox::warning(this, QStringLiteral("打开 DAC 标定设备失败"), err_text);
-        } else if (kind == JobKind::AdbDevices || kind == JobKind::AdbDeploy ||
-            kind == JobKind::AdbCheckReload || kind == JobKind::AdbReload) {
-            if (kind == JobKind::AdbCheckReload) {
-                reload_stage_ = ReloadStage::Unavailable;
-                status_label_->setText(
-                    QStringLiteral("已上传并通过 SHA-256 校验；当前设备不支持一键重载（可断电重连生效）：") + err_text);
-            } else {
-                if (kind == JobKind::AdbReload) reload_stage_ = ReloadStage::Done;
+        if (kind == JobKind::AdbDevices) {
+            const bool silent = adb_refresh_silent_;
+            adb_refresh_silent_ = false;
+            adb_scanned_ = true;
+            matched_adb_device_.reset();
+            last_adb_online_count_ = 0;
+            update_adb_target_display();
+            if (!silent) {
+                status_label_->setText(err_text);
                 QMessageBox::warning(this, QStringLiteral("ADB 操作提示"), err_text);
             }
-        } else if (kind == JobKind::VerifyNormal) {
-            QMessageBox::warning(this, QStringLiteral("一致性回测失败"), err_text);
-        } else if (session_ && !session_->is_active() &&
-                   (kind == JobKind::Begin || kind == JobKind::Select || kind == JobKind::Adjust ||
-                    kind == JobKind::Record || kind == JobKind::AutoCalibrate || kind == JobKind::RefineNode)) {
-            fault_ = true;
-            fault_flag_.store(true, std::memory_order_relaxed);
-            show_restore_result(session_->restore_errors());
-            const QString combined = err_text + QStringLiteral("；") + status_label_->text();
-            status_label_->setText(combined);
-            QMessageBox::warning(this, QStringLiteral("标定控制异常并已退出"), combined);
-            close_streams();
-        } else if (kind == JobKind::AutoCalibrate || kind == JobKind::RefineNode) {
-            render_project();
-            if (is_active() && session_->current_x().has_value()) {
-                sync_current_node_ui(*session_->current_x());
-            }
-            if (is_active() && session_->current_y().has_value()) {
-                target_spin_->setValue(static_cast<int>(*session_->current_y()));
+        } else {
+            status_label_->setText(err_text);
+            if (kind == JobKind::Scan && pending_open_.has_value()) {
+                pending_open_.reset();
+                QMessageBox::warning(this, QStringLiteral("打开 DAC 标定设备失败"), err_text);
+            } else if (kind == JobKind::AdbDeploy ||
+                kind == JobKind::AdbCheckReload || kind == JobKind::AdbReload) {
+                if (kind == JobKind::AdbCheckReload) {
+                    reload_stage_ = ReloadStage::Unavailable;
+                    status_label_->setText(
+                        QStringLiteral("已上传并通过 SHA-256 校验；当前设备不支持一键重载（可断电重连生效）：") + err_text);
+                } else {
+                    if (kind == JobKind::AdbReload) reload_stage_ = ReloadStage::Done;
+                    QMessageBox::warning(this, QStringLiteral("ADB 操作提示"), err_text);
+                }
+            } else if (kind == JobKind::VerifyNormal) {
+                QMessageBox::warning(this, QStringLiteral("一致性回测失败"), err_text);
+            } else if (session_ && !session_->is_active() &&
+                       (kind == JobKind::Begin || kind == JobKind::Select || kind == JobKind::Adjust ||
+                        kind == JobKind::Record || kind == JobKind::AutoCalibrate || kind == JobKind::RefineNode)) {
+                fault_ = true;
+                fault_flag_.store(true, std::memory_order_relaxed);
+                show_restore_result(session_->restore_errors());
+                const QString combined = err_text + QStringLiteral("；") + status_label_->text();
+                status_label_->setText(combined);
+                QMessageBox::warning(this, QStringLiteral("标定控制异常并已退出"), combined);
+                close_streams();
+            } else if (kind == JobKind::AutoCalibrate || kind == JobKind::RefineNode) {
+                render_project();
+                if (is_active() && session_->current_x().has_value()) {
+                    sync_current_node_ui(*session_->current_x());
+                }
+                if (is_active() && session_->current_y().has_value()) {
+                    target_spin_->setValue(static_cast<int>(*session_->current_y()));
+                }
             }
         }
     } else {
         switch (kind) {
             case JobKind::Scan:
                 catalog_ = std::move(job_scan_result_);
+                if (!selected_target_camera_.isNull()) {
+                    if (const auto ep = match_endpoint(selected_target_camera_);
+                        ep.has_value() && !ep->serial_number.empty()) {
+                        selected_target_serial_ = ep->serial_number;
+                        update_adb_target_display();
+                    }
+                }
                 if (pending_open_.has_value()) {
                     auto req = std::move(*pending_open_);
                     pending_open_.reset();
@@ -2038,35 +2246,50 @@ void DacPanel::on_job_finished() {
             case JobKind::Stop:
                 show_restore_result(job_restore_errors_);
                 if (fault_) close_streams();
+                if (!fault_ && job_restore_errors_.empty() &&
+                    points_.size() == uv::core::kDacNodeCount &&
+                    !matched_adb_device_.has_value()) {
+                    refresh_adb_devices(/*silent=*/true);
+                    return;
+                }
                 break;
             case JobKind::RecoverModes:
                 status_label_->setText(
                     QStringLiteral("已恢复正常映射模式并完成回读确认；当前输入保持不变，未修改曲线文件。"));
                 break;
             case JobKind::AdbDevices: {
-                adb_devices_ = std::move(job_adb_devices_);
-                adb_device_combo_->blockSignals(true);
-                adb_device_combo_->clear();
-                int match_idx = 0;
-                for (size_t i = 0; i < adb_devices_.size(); ++i) {
-                    const auto& d = adb_devices_[i];
-                    const QString lbl = d.details.empty()
-                        ? QString::fromStdString(d.serial)
-                        : QStringLiteral("%1 (%2)").arg(QString::fromStdString(d.serial)).arg(QString::fromStdString(d.details));
-                    adb_device_combo_->addItem(lbl);
-                    if (!target_serial_.empty() && d.serial == target_serial_) {
-                        match_idx = static_cast<int>(i);
+                const bool silent = adb_refresh_silent_;
+                adb_refresh_silent_ = false;
+                adb_scanned_ = true;
+                last_adb_online_count_ = job_adb_devices_.size();
+                const QString want_name = effective_target_name();
+                const std::string want_serial = effective_target_serial();
+                matched_adb_device_ = uv::calibration::match_target_adb_device(
+                    job_adb_devices_, want_serial, want_name.toStdString(), effective_excluded_adb_serial());
+                update_adb_target_display();
+                if (!silent) {
+                    const QString display_name = !want_name.isEmpty()
+                        ? want_name
+                        : QString::fromStdString(want_serial);
+                    if (matched_adb_device_.has_value()) {
+                        status_label_->setText(
+                            QStringLiteral("已匹配目标相机 %1 的 ADB 设备：%2。")
+                                .arg(display_name)
+                                .arg(QString::fromStdString(matched_adb_device_->serial)));
+                    } else if (!want_serial.empty()) {
+                        status_label_->setText(
+                            QStringLiteral("未检测到目标相机 %1（序列号 %2）对应的在线 ADB 设备（当前共 %3 台在线）。")
+                                .arg(display_name)
+                                .arg(QString::fromStdString(want_serial))
+                                .arg(last_adb_online_count_));
+                    } else if (!display_name.isEmpty()) {
+                        status_label_->setText(
+                            QStringLiteral("未匹配到目标相机 %1 对应的在线 ADB 设备（当前共 %2 台在线），请确认设备已连接并授权 ADB。")
+                                .arg(display_name)
+                                .arg(last_adb_online_count_));
+                    } else {
+                        status_label_->setText(QStringLiteral("请先在顶部选择目标 USB 相机。"));
                     }
-                }
-                adb_device_combo_->blockSignals(false);
-                if (!adb_devices_.empty()) {
-                    adb_device_combo_->setCurrentIndex(match_idx);
-                    status_label_->setText(
-                        QStringLiteral("发现 %1 台在线 ADB 设备，已选中 %2。")
-                            .arg(adb_devices_.size())
-                            .arg(QString::fromStdString(adb_devices_[static_cast<size_t>(match_idx)].serial)));
-                } else {
-                    status_label_->setText(QStringLiteral("未发现已授权在线 ADB 设备，请检查连接或驱动。"));
                 }
                 break;
             }
@@ -2095,6 +2318,9 @@ void DacPanel::on_job_finished() {
             case JobKind::AdbReload:
                 reload_stage_ = ReloadStage::Done;
                 catalog_.clear();
+                matched_adb_device_.reset();
+                adb_scanned_ = false;
+                update_adb_target_display();
                 status_label_->setText(
                     QStringLiteral("✓ 相机视频服务已重启并加载新 dac_curve.bin！请重新打开画面后点击「一致性回测」核验。"));
                 break;
@@ -2347,8 +2573,8 @@ void DacPanel::update_controls() {
     verify_button_->setEnabled(!active && !busy && connected && !fault_ && target_conn_ != nullptr &&
                                (!is_dual_mode() || reference_conn_ != nullptr));
 
-    adb_refresh_button_->setEnabled(!busy);
-    adb_device_combo_->setEnabled(!busy && adb_device_combo_->count() > 0);
+    const bool has_target = !effective_target_name().isEmpty() || !effective_target_serial().empty();
+    adb_refresh_button_->setEnabled(!busy && has_target);
     adb_deploy_button_->setEnabled(!busy && !active && full_17 && selected_adb_device().has_value());
     adb_reload_button_->setEnabled(!busy && !active && reload_stage_ == ReloadStage::Ready);
 

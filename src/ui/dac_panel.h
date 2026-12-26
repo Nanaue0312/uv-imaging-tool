@@ -57,6 +57,8 @@ public:
 
     void set_output_root(const std::filesystem::path& root);
     void set_cameras(const QList<QCameraDevice>& cameras);
+    void set_selected_target(const QCameraDevice& target_camera,
+                             const std::string& native_serial = {});
     void ensure_scanned();
 
     bool is_connected() const { return !previews_.empty(); }
@@ -163,6 +165,12 @@ private:
     void open_target_from_catalog(const QCameraDevice& target_camera, const QSize& target_resolution);
     std::optional<uv::dac::DacDeviceEndpoint> match_endpoint(const QCameraDevice& cam) const;
     std::optional<uv::calibration::AdbDevice> selected_adb_device() const;
+    QString effective_target_name() const;
+    std::string effective_target_serial() const;
+    std::string effective_excluded_adb_serial() const;
+    void update_adb_target_display();
+    void refresh_adb_devices(bool silent);
+    void reset_adb_deploy_state();
     uv::dac::AutoCalibrationOptions current_auto_options() const;
     int target_preview_index() const { return is_dual_mode() ? 1 : 0; }
     bool is_dual_mode() const { return ref_mode_ == uv::core::DacReferenceMode::DualCamera; }
@@ -180,12 +188,17 @@ private:
     // Active preview & hardware state:
     // DualCamera mode: previews_[0] = reference, previews_[1] = target
     // TargetCurve mode: previews_[0] = target
+    QCameraDevice selected_target_camera_;
+    QString selected_target_name_;
+    std::string selected_target_serial_;
     std::vector<std::unique_ptr<uv::dac::DacCameraPreview>> previews_;
     std::shared_ptr<uv::dac::SetpointDevice> target_conn_;
     std::shared_ptr<uv::dac::SetpointDevice> reference_conn_;
     std::string target_identity_;
+    QString target_name_;
     std::string target_serial_;
     std::string reference_identity_;
+    std::string reference_serial_;
     std::map<int, uv::dac::BrightnessSample> samples_;
     std::map<int, QSize> actual_resolutions_;
     double opened_at_sec_ = 0.0;
@@ -199,7 +212,10 @@ private:
 
     // ADB deploy state
     uv::calibration::AdbClient adb_;
-    std::vector<uv::calibration::AdbDevice> adb_devices_;
+    std::optional<uv::calibration::AdbDevice> matched_adb_device_;
+    bool adb_scanned_ = false;
+    bool adb_refresh_silent_ = false;
+    size_t last_adb_online_count_ = 0;
     std::optional<uv::calibration::AdbDevice> deployed_adb_device_;
     std::optional<uv::calibration::DeployReceipt> deploy_receipt_;
     ReloadStage reload_stage_ = ReloadStage::None;
@@ -272,7 +288,7 @@ private:
     // Export / ADB deploy / verification widgets
     QPushButton* clear_button_ = nullptr;
     QPushButton* export_button_ = nullptr;
-    QComboBox* adb_device_combo_ = nullptr;
+    QLabel* adb_target_label_ = nullptr;
     QPushButton* adb_refresh_button_ = nullptr;
     QPushButton* adb_deploy_button_ = nullptr;
     QPushButton* adb_reload_button_ = nullptr;

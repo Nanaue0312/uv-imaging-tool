@@ -1231,6 +1231,57 @@ TEST_CASE("M2 AdbClient pull_region_binary pulls regular file and rejects absent
     REQUIRE_THROWS_AS(adb.pull_region_binary(other), uv::calibration::DeployError);
 }
 
+TEST_CASE("M2 match_target_adb_device matches only the target camera safely", "[m2][adb]") {
+    const uv::calibration::AdbDevice target_dev{"cc05bb006ea5565c", "usb:51576832X product:UVT02U transport_id:1"};
+    const uv::calibration::AdbDevice ref_dev{"cc05bb00bbc517b8", "usb:51576833X product:UVT02U transport_id:2"};
+    const std::vector<uv::calibration::AdbDevice> online = {ref_dev, target_dev};
+
+    // 1. Exact serial match among multiple online ADB devices
+    const auto exact = uv::calibration::match_target_adb_device(
+        online, "cc05bb006ea5565c", "UVT02U-6EA5565C", "cc05bb00bbc517b8");
+    REQUIRE(exact.has_value());
+    REQUIRE(exact->serial == target_dev.serial);
+
+    // 2. Case-insensitive serial match (Windows uppercase PnP serial vs lowercase ADB serial)
+    const auto ci = uv::calibration::match_target_adb_device(
+        online, "CC05BB006EA5565C", "UVT02U-6EA5565C");
+    REQUIRE(ci.has_value());
+    REQUIRE(ci->serial == target_dev.serial);
+
+    // 3. Target serial offline while reference device is online -> no match (never fall back)
+    const auto offline = uv::calibration::match_target_adb_device(
+        {ref_dev}, "cc05bb006ea5565c", "UVT02U-BBC517B8");
+    REQUIRE_FALSE(offline.has_value());
+
+    // 4. Target serial equals excluded reference serial -> rejected
+    const auto excluded = uv::calibration::match_target_adb_device(
+        online, "cc05bb00bbc517b8", "UVT02U-BBC517B8", "cc05bb00bbc517b8");
+    REQUIRE_FALSE(excluded.has_value());
+
+    // 5. Empty target serial with unique hex suffix in target name (with and without hash tag)
+    const auto suffix_plain = uv::calibration::match_target_adb_device(
+        online, "", "UVT02U-6EA5565C", "cc05bb00bbc517b8");
+    REQUIRE(suffix_plain.has_value());
+    REQUIRE(suffix_plain->serial == target_dev.serial);
+
+    const auto suffix_tagged = uv::calibration::match_target_adb_device(
+        online, "", "UVT02U-6EA5565C [abcd1234]", "cc05bb00bbc517b8");
+    REQUIRE(suffix_tagged.has_value());
+    REQUIRE(suffix_tagged->serial == target_dev.serial);
+
+    // 6. Empty target serial with non-hex, short suffix, or generic name -> no match
+    REQUIRE_FALSE(uv::calibration::match_target_adb_device(online, "", "USB Video Device").has_value());
+    REQUIRE_FALSE(uv::calibration::match_target_adb_device(online, "", "UVT02U-5565C").has_value());
+    REQUIRE_FALSE(uv::calibration::match_target_adb_device(online, "", "UVT02U-ZZZZZZ").has_value());
+
+    // 7. Empty target serial with ambiguous suffix across two devices -> no match
+    const std::vector<uv::calibration::AdbDevice> ambiguous = {
+        {"aa01bb006ea5565c", "transport_id:1"},
+        {"cc05bb006ea5565c", "transport_id:2"},
+    };
+    REQUIRE_FALSE(uv::calibration::match_target_adb_device(ambiguous, "", "UVT02U-6EA5565C").has_value());
+}
+
 TEST_CASE("M2 decode_region_table_to_asset decodes affine/interpolated entries and previews via apply_asset_rgb",
           "[m2][region_table]") {
     const std::string serial = "TESTDECODE01";

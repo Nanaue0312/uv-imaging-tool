@@ -485,6 +485,7 @@ void MainWindow::on_usb_device_changed() {
         resolution_combo_->addItem(QStringLiteral("无可用分辨率"), QSize());
         resolution_combo_->blockSignals(false);
         load_pu_controls_for_selected_camera();
+        sync_dac_panel_target();
         update_control_states();
         return;
     }
@@ -531,6 +532,7 @@ void MainWindow::on_usb_device_changed() {
     resolution_combo_->blockSignals(false);
 
     load_pu_controls_for_selected_camera();
+    sync_dac_panel_target();
     update_control_states();
 }
 
@@ -1036,6 +1038,25 @@ void MainWindow::sync_dataset_panel_source() {
         kind = "rtsp";
     }
     dataset_panel_->set_source_context(running, kind, resolve_current_source_identity());
+}
+
+void MainWindow::sync_dac_panel_target() {
+    if (!dac_panel_) return;
+    const int idx = device_combo_->currentIndex();
+    if (idx < 0 || idx >= qt_cameras_.size()) {
+        dac_panel_->set_selected_target(QCameraDevice{}, {});
+        return;
+    }
+    const QCameraDevice cam = qt_cameras_[idx];
+    const std::string native_id = resolve_native_device_id(cam);
+    std::string serial;
+    for (const auto& nc : native_cameras_) {
+        if (nc.device_id == native_id && !nc.serial_number.empty()) {
+            serial = nc.serial_number;
+            break;
+        }
+    }
+    dac_panel_->set_selected_target(cam, serial);
 }
 
 void MainWindow::save_config_silent() {

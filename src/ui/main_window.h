@@ -79,6 +79,7 @@ private:
     void reset_live_stream_indicators();
     void update_control_states();
     void sync_dataset_panel_source();
+    void sync_dac_panel_target();
     void ensure_camera_permission(std::function<void()> on_granted);
     void save_config_silent();
     uv::core::DetectionSettings current_detection_settings() const;
