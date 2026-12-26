@@ -23,6 +23,7 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QItemSelectionModel>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
@@ -181,11 +182,6 @@ DacPanel::DacPanel(const std::filesystem::path& output_root, QWidget* parent)
     connect(save_curve_button_, &QPushButton::clicked, this, &DacPanel::on_save_curve_from_points);
     top_row->addWidget(save_curve_button_);
 
-    scan_button_ = new QPushButton(QStringLiteral("检测 DAC 接口"), top_card);
-    set_button_role(scan_button_, "primary");
-    scan_button_->setToolTip(QStringLiteral("以只读方式检测支持 dac-mode-v1 协议的 USB 控制接口"));
-    connect(scan_button_, &QPushButton::clicked, this, &DacPanel::on_scan_devices);
-    top_row->addWidget(scan_button_);
 
     root->addWidget(top_card);
 
@@ -339,6 +335,11 @@ DacPanel::DacPanel(const std::filesystem::path& output_root, QWidget* parent)
     settle_spin_->setValue(350);
     settle_spin_->setSuffix(QStringLiteral(" ms"));
     settle_spin_->setMinimumWidth(94);
+    connect(settle_spin_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int ms) {
+        if (session_ && !is_busy()) {
+            session_->set_settle_seconds(static_cast<double>(ms) / 1000.0);
+        }
+    });
 
     refine_check_ = new QCheckBox(QStringLiteral("闭环精修"), ctrl_card);
     refine_check_->setChecked(true);
@@ -436,6 +437,7 @@ DacPanel::DacPanel(const std::filesystem::path& output_root, QWidget* parent)
     table_->setAlternatingRowColors(true);
     table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table_->setSelectionMode(QAbstractItemView::SingleSelection);
     table_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     table_->verticalHeader()->hide();
     table_->verticalHeader()->setDefaultSectionSize(20);
@@ -540,7 +542,7 @@ DacPanel::DacPanel(const std::filesystem::path& output_root, QWidget* parent)
     root->addWidget(body, 1);
 
     status_label_ = new QLabel(
-        QStringLiteral("先点击「检测 DAC 接口」，选择基准模式后点击顶部「打开画面」即可开始标定。"),
+        QStringLiteral("选择基准模式后点击顶部「打开画面」即可自动检测 DAC 接口并开始标定。"),
         this);
     set_label_role(status_label_, "infoBanner");
     status_label_->setWordWrap(true);
@@ -552,6 +554,7 @@ DacPanel::DacPanel(const std::filesystem::path& output_root, QWidget* parent)
     update_target_curve_summary();
     on_reference_mode_changed();
     render_project();
+    sync_table_selection(point_combo_->currentIndex());
     update_controls();
 }
 
@@ -584,6 +587,7 @@ void DacPanel::set_cameras(const QList<QCameraDevice>& cameras) {
         return;
     }
 
+    catalog_.clear();
     const QByteArray prev_id = reference_combo_->currentData().toByteArray();
     reference_combo_->blockSignals(true);
     reference_combo_->clear();
@@ -601,6 +605,9 @@ void DacPanel::set_cameras(const QList<QCameraDevice>& cameras) {
     reference_combo_->blockSignals(false);
     refresh_reference_resolutions();
     update_controls();
+    if (isVisible() && !cameras_.isEmpty()) {
+        on_scan_devices();
+    }
 }
 
 void DacPanel::on_reference_mode_changed() {
@@ -890,8 +897,15 @@ std::optional<uv::dac::DacDeviceEndpoint> DacPanel::match_endpoint(const QCamera
     return matched;
 }
 
+void DacPanel::ensure_scanned() {
+    if (is_active() || is_connected() || is_busy()) return;
+    if (!catalog_.empty() || cameras_.isEmpty()) return;
+    on_scan_devices();
+}
+
 void DacPanel::on_scan_devices() {
     if (is_active() || is_connected() || is_busy()) return;
+    pending_open_.reset();
     catalog_.clear();
     status_label_->setText(QStringLiteral("正在以只读方式检测 DAC 控制接口……"));
     run_job(JobKind::Scan, [this]() { job_scan_result_ = uv::dac::discover_dac_devices(); });
@@ -903,9 +917,43 @@ void DacPanel::open_target(const QCameraDevice& target_camera, const QSize& targ
         throw std::invalid_argument("请先在顶部选择目标 USB 相机。");
     }
 
+    QCameraDevice ref_camera;
+    if (is_dual_mode()) {
+        const QByteArray ref_id = reference_combo_->currentData().toByteArray();
+        if (ref_id.isEmpty()) {
+            throw std::invalid_argument("双机模式下，请先在本页选择参考设备（或切换为「单机目标曲线」模式）。");
+        }
+        if (target_camera.id() == ref_id) {
+            throw std::invalid_argument("目标设备与参考设备不可为同一台相机。");
+        }
+        for (const auto& c : cameras_) {
+            if (c.id() == ref_id) {
+                ref_camera = c;
+                break;
+            }
+        }
+        if (ref_camera.isNull()) {
+            throw std::invalid_argument("所选参考设备当前不可用，请刷新设备列表。");
+        }
+    }
+
+    const bool has_target_ep = match_endpoint(target_camera).has_value();
+    const bool has_ref_ep = !is_dual_mode() || match_endpoint(ref_camera).has_value();
+    if (has_target_ep && has_ref_ep) {
+        open_target_from_catalog(target_camera, target_resolution);
+        return;
+    }
+
+    pending_open_ = PendingOpenRequest{target_camera, target_resolution};
+    catalog_.clear();
+    status_label_->setText(QStringLiteral("正在自动检测 DAC 控制接口并打开画面……"));
+    run_job(JobKind::Scan, [this]() { job_scan_result_ = uv::dac::discover_dac_devices(); });
+}
+
+void DacPanel::open_target_from_catalog(const QCameraDevice& target_camera, const QSize& target_resolution) {
     const auto target_ep = match_endpoint(target_camera);
     if (!target_ep.has_value()) {
-        throw std::invalid_argument("目标设备未匹配到支持 dac-mode-v1 的 DAC 控制接口；请先点击「检测 DAC 接口」。");
+        throw std::invalid_argument("目标设备未检测到支持 dac-mode-v1 的 DAC 控制接口，请确认设备连接及固件版本。");
     }
 
     QCameraDevice ref_camera;
@@ -929,7 +977,7 @@ void DacPanel::open_target(const QCameraDevice& target_camera, const QSize& targ
         }
         ref_ep = match_endpoint(ref_camera);
         if (!ref_ep.has_value()) {
-            throw std::invalid_argument("参考设备未匹配到支持 dac-mode-v1 的 DAC 控制接口；请先点击「检测 DAC 接口」。");
+            throw std::invalid_argument("参考设备未检测到支持 dac-mode-v1 的 DAC 控制接口，请确认设备连接及固件版本。");
         }
         if (target_ep->device_id == ref_ep->device_id || target_ep->identity == ref_ep->identity ||
             (!target_ep->serial_number.empty() && target_ep->serial_number == ref_ep->serial_number)) {
@@ -986,7 +1034,7 @@ bool DacPanel::close_connection() {
     close_streams();
     target_conn_.reset();
     reference_conn_.reset();
-    catalog_.clear();
+    pending_open_.reset();
     update_controls();
     return true;
 }
@@ -1031,6 +1079,7 @@ void DacPanel::close_streams() {
 
 void DacPanel::connection_lost(const QString& text) {
     cancel_flag_.store(true, std::memory_order_relaxed);
+    pending_open_.reset();
     catalog_.clear();
     fault_ = true;
     status_label_->setText(QStringLiteral("视频预览连接异常或已断开：") + text);
@@ -1056,6 +1105,38 @@ void DacPanel::on_poll_previews() {
         const int widget_idx = is_dual_mode() ? i : 1;
         preview_widgets_[widget_idx]->present_frame(
             pkt->pixels.data(), pkt->width, pkt->height, pkt->width * pkt->channels, fmt);
+        if (is_dual_mode() && pkt->sample.has_point_source_metrics &&
+            pkt->sample.roi_width > 0 && pkt->sample.roi_height > 0) {
+            const auto st = uv::dac::evaluate_point_source(pkt->sample);
+            QColor color(34, 197, 94);  // green
+            QString label;
+            bool dashed = false;
+            switch (st) {
+                case uv::dac::PointSourceState::Valid:
+                    color = QColor(34, 197, 94);
+                    label = QStringLiteral("ROI %1").arg(pkt->sample.roi_mean, 0, 'f', 1);
+                    break;
+                case uv::dac::PointSourceState::MultipleSpots:
+                    color = QColor(56, 189, 248);  // cyan
+                    label = QStringLiteral("ROI %1 (主斑)").arg(pkt->sample.roi_mean, 0, 'f', 1);
+                    break;
+                case uv::dac::PointSourceState::AreaTooLarge:
+                    color = QColor(239, 68, 68);  // red
+                    label = QStringLiteral("ROI 过曝 %1%").arg(pkt->sample.bright_area_ratio * 100.0, 0, 'f', 1);
+                    dashed = true;
+                    break;
+                case uv::dac::PointSourceState::NoSpot:
+                    color = QColor(251, 191, 36);  // amber
+                    label = QStringLiteral("ROI %1 (无光斑)").arg(pkt->sample.roi_mean, 0, 'f', 1);
+                    dashed = true;
+                    break;
+            }
+            preview_widgets_[widget_idx]->set_roi_overlay(
+                QRect(pkt->sample.roi_x, pkt->sample.roi_y, pkt->sample.roi_width, pkt->sample.roi_height),
+                color, label, dashed, true);
+        } else {
+            preview_widgets_[widget_idx]->clear_roi_overlay();
+        }
     }
     if (res_changed) {
         update_resolution_displays();
@@ -1080,11 +1161,29 @@ void DacPanel::on_poll_previews() {
         if (fresh_samples()) {
             const int tgt_idx = target_preview_index();
             const auto& tgt_s = samples_.at(tgt_idx);
+            const bool dual = is_dual_mode();
+            const double tgt_m = uv::dac::active_brightness(tgt_s, dual);
             double ref_m = 0.0;
             QString ref_tag;
-            if (is_dual_mode()) {
-                ref_m = samples_.at(0).mean;
+            QString ps_info;
+            QString warn;
+            if (dual) {
+                const auto& ref_s = samples_.at(0);
+                ref_m = uv::dac::active_brightness(ref_s, true);
                 ref_tag = QStringLiteral("参考");
+                if (ref_s.has_point_source_metrics) {
+                    const auto ps_state = uv::dac::evaluate_point_source(ref_s);
+                    if (ps_state == uv::dac::PointSourceState::AreaTooLarge) {
+                        ps_info = QStringLiteral(" (亮区 %1%)").arg(ref_s.bright_area_ratio * 100.0, 0, 'f', 1);
+                        warn = QStringLiteral("  [⚠ 画面过曝/亮区过大，请调弱光源]");
+                    } else if (ps_state == uv::dac::PointSourceState::MultipleSpots) {
+                        ps_info = QStringLiteral(" (主斑+散射 %1%)").arg(ref_s.bright_area_ratio * 100.0, 0, 'f', 1);
+                    } else if (ps_state == uv::dac::PointSourceState::NoSpot) {
+                        ps_info = QStringLiteral(" (低增益/无光斑)");
+                    } else {
+                        ps_info = QStringLiteral(" (1斑 %1%)").arg(ref_s.bright_area_ratio * 100.0, 0, 'f', 1);
+                    }
+                }
             } else {
                 const uint16_t cur_x = (is_active() && session_->current_x().has_value())
                     ? *session_->current_x()
@@ -1092,16 +1191,17 @@ void DacPanel::on_poll_previews() {
                 ref_m = target_curve_.evaluate(cur_x);
                 ref_tag = QStringLiteral("目标曲线(x=%1)").arg(cur_x);
             }
-            const double diff = tgt_s.mean - ref_m;
-            QString warn;
-            if (tgt_s.clipped_high_ratio > 0.05) {
+            const double diff = tgt_m - ref_m;
+            if (warn.isEmpty() && tgt_s.clipped_high_ratio > 0.05) {
                 warn = QStringLiteral("  [⚠ 亮削顶 %1%]").arg(tgt_s.clipped_high_ratio * 100.0, 0, 'f', 1);
             }
             brightness_label_->setText(
-                QStringLiteral("平均灰度：%1 %2  |  目标 %3  |  差值 %4%5%6")
+                QStringLiteral("%1：%2 %3%4  |  目标 %5  |  差值 %6%7%8")
+                    .arg(dual ? QStringLiteral("光斑ROI灰度") : QStringLiteral("平均灰度"))
                     .arg(ref_tag)
                     .arg(ref_m, 0, 'f', 2)
-                    .arg(tgt_s.mean, 0, 'f', 2)
+                    .arg(ps_info)
+                    .arg(tgt_m, 0, 'f', 2)
                     .arg(diff >= 0.0 ? QStringLiteral("+") : QString())
                     .arg(diff, 0, 'f', 2)
                     .arg(warn));
@@ -1142,8 +1242,9 @@ uv::dac::AutoCalibrationOptions DacPanel::current_auto_options() const {
     opts.steady_frame_count = steady_frames_spin_->value();
     opts.brightness_tolerance = tolerance_spin_->value();
     opts.enable_closed_loop_refine = refine_check_->isChecked();
-    opts.max_refine_iterations = 7;
+    opts.max_refine_iterations = 8;
     opts.sample_timeout_sec = std::max(4.0, static_cast<double>(settle_spin_->value()) / 1000.0 + 3.5);
+    opts.use_point_source_roi = is_dual_mode();
     return opts;
 }
 
@@ -1210,6 +1311,7 @@ void DacPanel::on_begin_calibration() {
     const double settle = static_cast<double>(settle_spin_->value()) / 1000.0;
     const uint16_t x = static_cast<uint16_t>(point_combo_->currentData().toInt());
     const bool single_target = !is_dual_mode();
+    sync_table_selection(point_combo_->currentIndex());
     run_job(JobKind::Begin, [this, settle, x, single_target]() {
         session_ = std::make_unique<uv::dac::ManualDacSession>(
             target_conn_, reference_conn_, points_, /*confirmed=*/true, settle,
@@ -1249,18 +1351,36 @@ void DacPanel::on_auto_calibrate() {
             auto progress_cb = [this](const uv::dac::AutoProgress& p) {
                 const int pct = (p.total_steps > 0) ? (p.completed_steps * 100 / p.total_steps) : 0;
                 const QString txt = QString::fromUtf8(p.detail.c_str());
+                const auto cur_x = p.current_x;
                 QMetaObject::invokeMethod(
                     this,
-                    [this, pct, txt]() {
+                    [this, pct, txt, cur_x]() {
                         auto_progress_bar_->setValue(pct);
                         auto_progress_bar_->setFormat(QStringLiteral("%1 (%p%)").arg(txt));
                         status_label_->setText(txt);
                         render_project();
+                        if (cur_x.has_value()) {
+                            sync_current_node_ui(*cur_x);
+                        }
                     },
                     Qt::QueuedConnection);
             };
+            uv::dac::LightAdjustCallbackFn light_adjust_cb;
+            if (session_->is_dual_camera()) {
+                light_adjust_cb = [this](const uv::dac::LightAdjustRequest& req) -> uv::dac::LightAdjustAction {
+                    if (cancel_flag_.load(std::memory_order_relaxed)) {
+                        return uv::dac::LightAdjustAction::Cancel;
+                    }
+                    uv::dac::LightAdjustAction action = uv::dac::LightAdjustAction::Cancel;
+                    QMetaObject::invokeMethod(
+                        this,
+                        [this, req, &action]() { action = prompt_light_intensity_adjustment(req); },
+                        Qt::BlockingQueuedConnection);
+                    return action;
+                };
+            }
             job_auto_report_ = cal.run_auto_calibration(
-                *session_, points_, opts, cancel_flag_, curve_opt, progress_cb);
+                *session_, points_, opts, cancel_flag_, curve_opt, progress_cb, light_adjust_cb);
         },
         /*cancellable=*/true);
 }
@@ -1301,7 +1421,7 @@ void DacPanel::on_refine_current_node() {
             if (dual) {
                 const auto ref_s = uv::dac::collect_steady_sample(
                     ref_sampler, session_->ready_at_seconds(), opts, cancel_flag_);
-                desired_l = ref_s.sample.mean;
+                desired_l = uv::dac::active_brightness(ref_s.sample, true);
             }
             const auto res = cal.refine_single_node(
                 *session_, x, desired_l, init_y, opts, cancel_flag_);
@@ -1310,8 +1430,12 @@ void DacPanel::on_refine_current_node() {
             if (dual) {
                 const auto final_ref = uv::dac::collect_steady_sample(
                     ref_sampler, session_->ready_at_seconds(), opts, cancel_flag_);
+                uv::dac::BrightnessSample ref_rec = final_ref.sample;
+                ref_rec.mean = uv::dac::active_brightness(final_ref.sample, true);
+                uv::dac::BrightnessSample tgt_rec = final_tgt.sample;
+                tgt_rec.mean = uv::dac::active_brightness(final_tgt.sample, true);
                 session_->record_with_meta(
-                    final_ref.sample, final_tgt.sample,
+                    ref_rec, tgt_rec,
                     uv::core::DacPointSource::AutoRefined, res.saturation);
             } else {
                 session_->record_target_only(
@@ -1326,12 +1450,14 @@ void DacPanel::on_refine_current_node() {
 void DacPanel::on_choose_row(int row) {
     if (is_busy() || row < 0 || row >= point_combo_->count()) return;
     point_combo_->setCurrentIndex(row);
+    sync_table_selection(row);
     if (is_active()) on_select_point();
 }
 
 void DacPanel::on_select_point() {
     if (!is_active() || is_busy() || fault_) return;
     const uint16_t x = static_cast<uint16_t>(point_combo_->currentData().toInt());
+    sync_table_selection(point_combo_->currentIndex());
     run_job(JobKind::Select, [this, x]() { session_->select(x); });
 }
 
@@ -1344,8 +1470,10 @@ void DacPanel::on_adjust_target() {
 void DacPanel::on_record_point() {
     if (!can_record()) return;
     if (is_dual_mode()) {
-        const auto ref_s = samples_.at(0);
-        const auto tgt_s = samples_.at(1);
+        auto ref_s = samples_.at(0);
+        auto tgt_s = samples_.at(1);
+        ref_s.mean = uv::dac::active_brightness(ref_s, true);
+        tgt_s.mean = uv::dac::active_brightness(tgt_s, true);
         run_job(JobKind::Record, [this, ref_s, tgt_s]() { session_->record(ref_s, tgt_s); });
     } else {
         const auto tgt_s = samples_.at(0);
@@ -1666,6 +1794,58 @@ void DacPanel::show_verification_dialog(const uv::dac::VerificationReport& repor
     dlg.exec();
 }
 
+uv::dac::LightAdjustAction DacPanel::prompt_light_intensity_adjustment(
+    const uv::dac::LightAdjustRequest& req) {
+    QString reason;
+    switch (req.state) {
+        case uv::dac::PointSourceState::AreaTooLarge:
+            reason = QStringLiteral("高亮区域面积占比过大（当前 %1%，最大光斑占比 %2%），光斑已扩散或过曝")
+                         .arg(req.sample.bright_area_ratio * 100.0, 0, 'f', 1)
+                         .arg(req.sample.largest_spot_ratio * 100.0, 0, 'f', 1);
+            break;
+        case uv::dac::PointSourceState::MultipleSpots:
+            reason = QStringLiteral("检测到多个离散亮斑（当前 %1 个），可能存在背景杂散光或噪点")
+                         .arg(req.sample.spot_count);
+            break;
+        case uv::dac::PointSourceState::NoSpot:
+            reason = QStringLiteral("调整后未检测到点光源，可能光源调得过暗，请适当调强一点使画面恢复单个清晰点光源后再点击「已调整，继续」");
+            break;
+        case uv::dac::PointSourceState::Valid:
+            return uv::dac::LightAdjustAction::Retry;
+    }
+
+    status_label_->setText(
+        QStringLiteral("⚠ 档位 x=%1（%2/17）暂停：%3，请调整光源强度后继续。")
+            .arg(req.x)
+            .arg(req.node_index + 1)
+            .arg(reason));
+
+    QMessageBox box(this);
+    box.setIcon(QMessageBox::Warning);
+    box.setWindowTitle(QStringLiteral("请调整目标光源强度"));
+    box.setText(QStringLiteral("当前档位 x=%1（第 %2 / 17 档）的参考画面不是单一有效点光源：")
+                    .arg(req.x)
+                    .arg(req.node_index + 1));
+    box.setInformativeText(
+        reason + QStringLiteral("\n\n请观察左侧实时画面，适当调弱（过暗时调强）紫外光源强度或加装衰减片，"
+                                "使参考画面恢复为清晰的单个点光源后，点击「已调整，继续」。\n"
+                                "已标定的低档位数据会保留。"));
+
+    auto* retry_btn = box.addButton(QStringLiteral("已调整，继续"), QMessageBox::AcceptRole);
+    auto* ignore_btn = box.addButton(QStringLiteral("忽略直接对齐"), QMessageBox::DestructiveRole);
+    box.addButton(QStringLiteral("停止标定"), QMessageBox::RejectRole);
+    box.setDefaultButton(retry_btn);
+    box.exec();
+
+    if (box.clickedButton() == retry_btn) {
+        return uv::dac::LightAdjustAction::Retry;
+    }
+    if (box.clickedButton() == ignore_btn) {
+        return uv::dac::LightAdjustAction::ProceedAnyway;
+    }
+    return uv::dac::LightAdjustAction::Cancel;
+}
+
 void DacPanel::run_job(JobKind kind, std::function<void()> action, bool cancellable) {
     if (job_) return;
     job_kind_ = kind;
@@ -1705,7 +1885,10 @@ void DacPanel::on_job_finished() {
     if (!job_error_.isEmpty()) {
         const QString err_text = job_error_;
         status_label_->setText(err_text);
-        if (kind == JobKind::AdbDevices || kind == JobKind::AdbDeploy ||
+        if (kind == JobKind::Scan && pending_open_.has_value()) {
+            pending_open_.reset();
+            QMessageBox::warning(this, QStringLiteral("打开 DAC 标定设备失败"), err_text);
+        } else if (kind == JobKind::AdbDevices || kind == JobKind::AdbDeploy ||
             kind == JobKind::AdbCheckReload || kind == JobKind::AdbReload) {
             if (kind == JobKind::AdbCheckReload) {
                 reload_stage_ = ReloadStage::Unavailable;
@@ -1728,18 +1911,39 @@ void DacPanel::on_job_finished() {
             close_streams();
         } else if (kind == JobKind::AutoCalibrate || kind == JobKind::RefineNode) {
             render_project();
+            if (is_active() && session_->current_x().has_value()) {
+                sync_current_node_ui(*session_->current_x());
+            }
+            if (is_active() && session_->current_y().has_value()) {
+                target_spin_->setValue(static_cast<int>(*session_->current_y()));
+            }
         }
     } else {
         switch (kind) {
             case JobKind::Scan:
                 catalog_ = std::move(job_scan_result_);
-                status_label_->setText(
-                    QStringLiteral("已检测到 %1 个 DAC 控制接口（设备固件需支持 dac-mode-v1 协议）。")
-                        .arg(catalog_.size()));
+                if (pending_open_.has_value()) {
+                    auto req = std::move(*pending_open_);
+                    pending_open_.reset();
+                    try {
+                        open_target_from_catalog(req.target_camera, req.target_resolution);
+                    } catch (const std::exception& ex) {
+                        const QString err_msg = QString::fromUtf8(ex.what());
+                        status_label_->setText(err_msg);
+                        QMessageBox::warning(this, QStringLiteral("打开 DAC 标定设备失败"), err_msg);
+                    }
+                } else {
+                    status_label_->setText(
+                        QStringLiteral("已检测到 %1 个 DAC 控制接口（设备固件需支持 dac-mode-v1 协议）。")
+                            .arg(catalog_.size()));
+                }
                 break;
             case JobKind::Begin:
             case JobKind::Select:
             case JobKind::Adjust:
+                if (is_active() && session_->current_x().has_value()) {
+                    sync_current_node_ui(*session_->current_x());
+                }
                 if (is_active() && session_->current_y().has_value()) {
                     target_spin_->setValue(static_cast<int>(*session_->current_y()));
                     status_label_->setText(
@@ -1756,6 +1960,9 @@ void DacPanel::on_job_finished() {
                 break;
             case JobKind::AutoCalibrate:
                 render_project();
+                if (is_active() && session_->current_x().has_value()) {
+                    sync_current_node_ui(*session_->current_x());
+                }
                 if (is_active() && session_->current_y().has_value()) {
                     target_spin_->setValue(static_cast<int>(*session_->current_y()));
                 }
@@ -1774,6 +1981,9 @@ void DacPanel::on_job_finished() {
                 break;
             case JobKind::RefineNode:
                 render_project();
+                if (is_active() && session_->current_x().has_value()) {
+                    sync_current_node_ui(*session_->current_x());
+                }
                 if (job_refine_result_.has_value()) {
                     const auto& r = *job_refine_result_;
                     target_spin_->setValue(static_cast<int>(r.best_y));
@@ -1845,6 +2055,7 @@ void DacPanel::on_job_finished() {
                 break;
             case JobKind::AdbReload:
                 reload_stage_ = ReloadStage::Done;
+                catalog_.clear();
                 status_label_->setText(
                     QStringLiteral("✓ 相机视频服务已重启并加载新 dac_curve.bin！请重新打开画面后点击「一致性回测」核验。"));
                 break;
@@ -2030,6 +2241,24 @@ void DacPanel::render_curve_plot() {
     plot_->replot();
 }
 
+void DacPanel::sync_table_selection(int row) {
+    if (!table_ || row < 0 || row >= table_->rowCount()) return;
+    table_->setCurrentCell(row, 0, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    if (auto* item = table_->item(row, 0)) {
+        table_->scrollToItem(item, QAbstractItemView::EnsureVisible);
+    }
+}
+
+void DacPanel::sync_current_node_ui(uint16_t x) {
+    if (!point_combo_) return;
+    const int idx = point_combo_->findData(static_cast<int>(x));
+    if (idx < 0) return;
+    if (point_combo_->currentIndex() != idx) {
+        point_combo_->setCurrentIndex(idx);
+    }
+    sync_table_selection(idx);
+}
+
 void DacPanel::update_controls() {
     const bool busy = is_busy();
     const bool connected = is_connected();
@@ -2044,27 +2273,30 @@ void DacPanel::update_controls() {
     config_curve_button_->setEnabled(!active && !busy && !is_dual_mode());
     load_curve_button_->setEnabled(!active && !busy && !is_dual_mode());
     save_curve_button_->setEnabled(!busy && (!is_dual_mode() || full_17));
-    scan_button_->setEnabled(!connected && !active && !busy);
 
     begin_button_->setEnabled(connected && !active && !busy && !fault_);
     auto_calib_button_->setEnabled(can_auto_calibrate());
+    auto_calib_button_->setToolTip(
+        is_dual_mode()
+            ? QStringLiteral("双机逐档自动标定：检测参考点光源（异常暂停提示调光）→ 256 码档位包络 + 区间逼近对齐 17 点")
+            : QStringLiteral("自动扫点 → 保序单调反演 → 闭环精修 17 点"));
     cancel_auto_button_->setVisible(busy && job_cancellable_);
     cancel_auto_button_->setEnabled(busy && job_cancellable_ && !cancel_flag_.load(std::memory_order_relaxed));
     cancel_button_->setEnabled(active && !busy);
     recover_mode_button_->setEnabled(!active && !busy && target_conn_ != nullptr &&
                                      (!is_dual_mode() || reference_conn_ != nullptr));
 
-    sweep_density_combo_->setEnabled(!busy);
+    sweep_density_combo_->setEnabled(!busy && !is_dual_mode());
     steady_frames_spin_->setEnabled(!busy);
     tolerance_spin_->setEnabled(!busy);
-    refine_check_->setEnabled(!busy);
+    refine_check_->setEnabled(!busy && !is_dual_mode());
 
     point_combo_->setEnabled(active && !busy && !fault_);
     target_spin_->setEnabled(active && !busy && !fault_);
     target_slider_->setEnabled(active && !busy && !fault_);
     apply_button_->setEnabled(active && !busy && !fault_);
     refine_node_button_->setEnabled(can_auto_calibrate());
-    settle_spin_->setEnabled(!active && !busy);
+    settle_spin_->setEnabled(!busy);
     record_button_->setEnabled(can_record());
     next_node_button_->setEnabled(active && !busy && !fault_);
     finish_button_->setEnabled(active && !busy);

@@ -206,7 +206,12 @@ void MainWindow::build_ui() {
     tabs_->addTab(build_noise_monitor_tab(), QStringLiteral("噪声监测"));
     tabs_->addTab(build_dataset_calib_tab(), QStringLiteral("画面采集与校正"));
     tabs_->addTab(build_dac_calib_tab(), QStringLiteral("DAC 曲线标定"));
-    connect(tabs_, &QTabWidget::currentChanged, this, [this](int) { update_control_states(); });
+    connect(tabs_, &QTabWidget::currentChanged, this, [this](int idx) {
+        update_control_states();
+        if (idx == 2 && dac_panel_) {
+            dac_panel_->ensure_scanned();
+        }
+    });
     root->addWidget(tabs_, 1);
 
     setCentralWidget(central);

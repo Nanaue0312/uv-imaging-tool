@@ -10,6 +10,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace uv::dac {
@@ -18,13 +19,52 @@ inline constexpr uint8_t kDacModeNormal = 0;
 inline constexpr uint8_t kDacModeCalibrationLinear = 1;
 inline constexpr const char* kDacModeProtocol = "dac-mode-v1";
 
+enum class PointSourceState {
+    Valid,
+    NoSpot,
+    MultipleSpots,
+    AreaTooLarge,
+};
+
+struct PointSourceAnalysisOptions {
+    double min_threshold = 35.0;
+    double bg_delta_threshold = 25.0;
+    double max_threshold = 128.0;
+    int min_spot_area = 9;
+    double max_bright_area_ratio = 0.05;
+    int min_roi_radius = 24;
+    double roi_radius_fraction = 1.0 / 20.0;
+};
+
 struct BrightnessSample {
     double mean = 0.0;
     double captured_at_sec = 0.0;  // monotonic seconds
     double stddev = 0.0;
     double clipped_low_ratio = 0.0;
     double clipped_high_ratio = 0.0;
+    bool has_point_source_metrics = false;
+    double roi_mean = 0.0;
+    int spot_count = 0;
+    double bright_area_ratio = 0.0;
+    double largest_spot_ratio = 0.0;
+    int roi_x = 0;
+    int roi_y = 0;
+    int roi_width = 0;
+    int roi_height = 0;
 };
+
+double active_brightness(const BrightnessSample& sample, bool use_roi);
+
+PointSourceState evaluate_point_source(const BrightnessSample& sample,
+                                       const PointSourceAnalysisOptions& opts = {});
+
+void analyze_point_source_frame(const uint8_t* gray,
+                                int width,
+                                int height,
+                                int stride_bytes,
+                                BrightnessSample& sample_out,
+                                const PointSourceAnalysisOptions& opts = {},
+                                std::optional<std::pair<double, double>> fallback_center = std::nullopt);
 
 /**
  * Hardware control interface for a single UVC DAC camera (Saturation setpoint 0..4095 + dac-mode-v1 XU).
@@ -94,6 +134,7 @@ public:
     std::optional<uint16_t> current_y() const { return current_y_; }
     double ready_at_seconds() const { return ready_at_sec_; }
     double settle_seconds() const { return settle_seconds_; }
+    void set_settle_seconds(double settle_seconds);
 
     uint16_t original_target_setpoint() const { return original_target_setpoint_; }
     uint16_t original_reference_setpoint() const { return original_reference_setpoint_; }

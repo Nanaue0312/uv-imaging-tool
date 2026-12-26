@@ -1,9 +1,16 @@
 #include "dac/dac_session.h"
 
 #include "calibration/adb_deploy.h"
+#include "core/frame_marker.h"
 #include "platform/device_control.h"
 
+#ifdef UV_HAS_OPENCV
+#include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
+#endif
+
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <ctime>
 #include <iomanip>
@@ -107,6 +114,190 @@ private:
 };
 
 }  // namespace
+
+double active_brightness(const BrightnessSample& sample, bool use_roi) {
+    return (use_roi && sample.has_point_source_metrics) ? sample.roi_mean : sample.mean;
+}
+
+PointSourceState evaluate_point_source(const BrightnessSample& sample,
+                                       const PointSourceAnalysisOptions& opts) {
+    if (!sample.has_point_source_metrics) {
+        return PointSourceState::Valid;
+    }
+    if (sample.bright_area_ratio > opts.max_bright_area_ratio ||
+        sample.largest_spot_ratio > opts.max_bright_area_ratio) {
+        return PointSourceState::AreaTooLarge;
+    }
+    if (sample.spot_count > 1) {
+        return PointSourceState::MultipleSpots;
+    }
+    if (sample.spot_count <= 0) {
+        return PointSourceState::NoSpot;
+    }
+    return PointSourceState::Valid;
+}
+
+void analyze_point_source_frame(const uint8_t* gray,
+                                int width,
+                                int height,
+                                int stride_bytes,
+                                BrightnessSample& sample_out,
+                                const PointSourceAnalysisOptions& opts,
+                                std::optional<std::pair<double, double>> fallback_center) {
+    const double saved_ts = sample_out.captured_at_sec;
+    sample_out = BrightnessSample{};
+    sample_out.captured_at_sec = saved_ts;
+
+    if (!gray || width <= 0 || height <= 0) {
+        return;
+    }
+    const int stride = (stride_bytes > 0) ? stride_bytes : width;
+    const size_t total = static_cast<size_t>(width) * static_cast<size_t>(height);
+
+    uint64_t sum = 0;
+    uint64_t sum_sq = 0;
+    uint64_t clip_low = 0;
+    uint64_t clip_high = 0;
+    std::array<uint64_t, 256> hist{};
+    for (int y = 0; y < height; ++y) {
+        const uint8_t* row = gray + static_cast<size_t>(y) * static_cast<size_t>(stride);
+        for (int x = 0; x < width; ++x) {
+            const uint8_t v = row[x];
+            sum += v;
+            sum_sq += static_cast<uint64_t>(v) * static_cast<uint64_t>(v);
+            if (v == 0) ++clip_low;
+            if (v == 255) ++clip_high;
+            ++hist[v];
+        }
+    }
+
+    const double n = static_cast<double>(total);
+    const double mean = static_cast<double>(sum) / n;
+    const double var = std::max(0.0, static_cast<double>(sum_sq) / n - mean * mean);
+    sample_out.mean = mean;
+    sample_out.stddev = std::sqrt(var);
+    sample_out.clipped_low_ratio = static_cast<double>(clip_low) / n;
+    sample_out.clipped_high_ratio = static_cast<double>(clip_high) / n;
+
+    // Background median from histogram
+    uint64_t cum = 0;
+    const uint64_t half = total / 2;
+    double bg_median = 0.0;
+    for (int b = 0; b < 256; ++b) {
+        cum += hist[static_cast<size_t>(b)];
+        if (cum >= half) {
+            bg_median = static_cast<double>(b);
+            break;
+        }
+    }
+    const double thresh = std::clamp(bg_median + opts.bg_delta_threshold,
+                                     opts.min_threshold,
+                                     opts.max_threshold);
+
+    const auto marker = uv::core::decode_frame_marker(gray, width, height, stride, 1);
+    int mx0 = 0, my0 = 0, mx1 = 0, my1 = 0;
+    if (marker.has_value()) {
+        mx0 = std::clamp(marker->x, 0, width);
+        my0 = std::clamp(marker->y, 0, height);
+        mx1 = std::clamp(marker->x + marker->width, mx0, width);
+        my1 = std::clamp(marker->y + marker->height, my0, height);
+    }
+
+    int spot_count = 0;
+    double largest_area = 0.0;
+    double bright_area_ratio = 0.0;
+    std::optional<std::pair<double, double>> primary_center;
+
+#ifdef UV_HAS_OPENCV
+    cv::Mat mat(height, width, CV_8UC1, const_cast<uint8_t*>(gray), static_cast<size_t>(stride));
+    cv::Mat mask;
+    cv::threshold(mat, mask, thresh, 255.0, cv::THRESH_BINARY);
+    if (marker.has_value() && mx1 > mx0 && my1 > my0) {
+        mask(cv::Rect(mx0, my0, mx1 - mx0, my1 - my0)).setTo(0);
+    }
+    const int bright_pixels = cv::countNonZero(mask);
+    bright_area_ratio = static_cast<double>(bright_pixels) / n;
+
+    cv::Mat labels, stats, centroids;
+    const int label_count = cv::connectedComponentsWithStats(mask, labels, stats, centroids, 8, CV_32S);
+
+    double best_area = -1.0;
+    double best_dist_sq = std::numeric_limits<double>::infinity();
+    for (int label = 1; label < label_count; ++label) {
+        const int area = stats.at<int>(label, cv::CC_STAT_AREA);
+        if (area < opts.min_spot_area) continue;
+        ++spot_count;
+        const double area_d = static_cast<double>(area);
+        if (area_d > largest_area) {
+            largest_area = area_d;
+        }
+        const double cx = centroids.at<double>(label, 0);
+        const double cy = centroids.at<double>(label, 1);
+        const double ref_cx = fallback_center.has_value() ? fallback_center->first : width * 0.5;
+        const double ref_cy = fallback_center.has_value() ? fallback_center->second : height * 0.5;
+        const double dx = cx - ref_cx;
+        const double dy = cy - ref_cy;
+        const double dist_sq = dx * dx + dy * dy;
+        if (area_d > best_area + 1e-6 ||
+            (std::abs(area_d - best_area) <= 1e-6 && dist_sq < best_dist_sq)) {
+            best_area = area_d;
+            best_dist_sq = dist_sq;
+            primary_center = std::make_pair(cx, cy);
+        }
+    }
+#else
+    const int thresh_bin = std::clamp(static_cast<int>(std::floor(thresh)) + 1, 0, 256);
+    uint64_t bright_pixels = 0;
+    for (int b = thresh_bin; b < 256; ++b) {
+        bright_pixels += hist[static_cast<size_t>(b)];
+    }
+    bright_area_ratio = static_cast<double>(bright_pixels) / n;
+    if (static_cast<double>(bright_pixels) >= opts.min_spot_area) {
+        spot_count = 1;
+        largest_area = static_cast<double>(bright_pixels);
+    }
+#endif
+
+    const double cx = primary_center.has_value()
+        ? primary_center->first
+        : (fallback_center.has_value() ? fallback_center->first : width * 0.5);
+    const double cy = primary_center.has_value()
+        ? primary_center->second
+        : (fallback_center.has_value() ? fallback_center->second : height * 0.5);
+
+    const int radius = std::max(
+        opts.min_roi_radius,
+        static_cast<int>(std::llround(static_cast<double>(std::min(width, height)) * opts.roi_radius_fraction)));
+    const int icx = static_cast<int>(std::llround(cx));
+    const int icy = static_cast<int>(std::llround(cy));
+    const int x0 = std::clamp(icx - radius, 0, width - 1);
+    const int y0 = std::clamp(icy - radius, 0, height - 1);
+    const int x1 = std::clamp(icx + radius + 1, x0 + 1, width);
+    const int y1 = std::clamp(icy + radius + 1, y0 + 1, height);
+
+    uint64_t roi_sum = 0;
+    uint64_t roi_cnt = 0;
+    for (int y = y0; y < y1; ++y) {
+        const uint8_t* row = gray + static_cast<size_t>(y) * static_cast<size_t>(stride);
+        for (int x = x0; x < x1; ++x) {
+            if (marker.has_value() && x >= mx0 && x < mx1 && y >= my0 && y < my1) {
+                continue;
+            }
+            roi_sum += row[x];
+            ++roi_cnt;
+        }
+    }
+
+    sample_out.has_point_source_metrics = true;
+    sample_out.spot_count = spot_count;
+    sample_out.bright_area_ratio = bright_area_ratio;
+    sample_out.largest_spot_ratio = largest_area / n;
+    sample_out.roi_x = x0;
+    sample_out.roi_y = y0;
+    sample_out.roi_width = x1 - x0;
+    sample_out.roi_height = y1 - y0;
+    sample_out.roi_mean = (roi_cnt > 0) ? (static_cast<double>(roi_sum) / static_cast<double>(roi_cnt)) : mean;
+}
 
 std::vector<DacDeviceEndpoint> discover_dac_devices() {
     std::vector<DacDeviceEndpoint> out;
@@ -227,6 +418,13 @@ void ManualDacSession::require_active() const {
     if (!active_) {
         throw std::runtime_error("标定已停止，需要重新连接并确认后开始。");
     }
+}
+
+void ManualDacSession::set_settle_seconds(double settle_seconds) {
+    if (!std::isfinite(settle_seconds) || settle_seconds < 0.0) {
+        throw std::invalid_argument("稳定时间必须为有限非负数。");
+    }
+    settle_seconds_ = settle_seconds;
 }
 
 void ManualDacSession::write_and_verify_setpoint(SetpointDevice& dev, uint16_t value) {

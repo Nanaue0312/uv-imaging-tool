@@ -20,16 +20,34 @@ struct AutoCalibrationOptions {
     double max_frame_jitter = 1.5;          // Soft warning threshold for temporal peak-to-peak jitter
     double brightness_tolerance = 0.5;      // Target |target_mean - desired_mean| for closed-loop refinement
     bool enable_closed_loop_refine = true;  // Run secant/bisection refinement after sweep inversion
-    int max_refine_iterations = 7;          // Max hardware writes per node during refinement
+    int max_refine_iterations = 8;          // Max refinement steps inside bracketed interval (8 covers 1-LSB bisection on 256 codes)
     double sample_timeout_sec = 4.0;        // Max wait to collect steady frames per step
     int poll_interval_ms = 20;              // Sleep interval when waiting for new frames (0 in unit tests)
+    bool use_point_source_roi = false;      // Use local point-source ROI mean instead of whole-frame mean
+    PointSourceAnalysisOptions point_source;
 };
+
+enum class LightAdjustAction {
+    Retry,
+    ProceedAnyway,
+    Cancel,
+};
+
+struct LightAdjustRequest {
+    uint16_t x = 0;
+    int node_index = 0;
+    PointSourceState state = PointSourceState::Valid;
+    BrightnessSample sample;
+};
+
+using LightAdjustCallbackFn = std::function<LightAdjustAction(const LightAdjustRequest&)>;
 
 struct AutoProgress {
     int completed_steps = 0;
     int total_steps = 1;
     std::string stage;   // "ref_sweep", "target_sweep", "invert", "refine", "verify"
     std::string detail;
+    std::optional<uint16_t> current_x;
 };
 
 struct AutoCalibrationReport {
@@ -131,11 +149,13 @@ public:
         const AutoCalibrationOptions& opts,
         const std::atomic<bool>& cancel_flag,
         const std::optional<uv::core::TargetBrightnessCurve>& target_curve = std::nullopt,
-        const ProgressCallbackFn& on_progress = nullptr);
+        const ProgressCallbackFn& on_progress = nullptr,
+        const LightAdjustCallbackFn& on_light_adjust = nullptr);
 
     /**
      * Closed-loop refinement for a single node x (already selected or specified) inside an active session.
-     * Moves target y via secant/bisection to match `desired_brightness` (or live reference brightness in dual mode).
+     * Brackets `desired_brightness` by stepping across 256-code gear nodes (e.g. 1024 -> 1280 -> 1536),
+     * then refines inside the bracketed interval via linear interpolation with bisection fallback.
      * Leaves the session parked at the best found y and optionally records it to `points_store`.
      */
     SinglePointRefineResult refine_single_node(
@@ -147,7 +167,8 @@ public:
         const std::atomic<bool>& cancel_flag,
         double local_slope_hint = 0.0,
         uint16_t min_y_bound = 0,
-        uint16_t max_y_bound = 4095);
+        uint16_t max_y_bound = 4095,
+        double min_ready_at_sec = 0.0);
 
     /**
      * Post-deployment consistency verification in NORMAL mode (outside any active calibration session).

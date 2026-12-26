@@ -26,6 +26,24 @@ public:
         update();
     }
 
+    void set_roi(const QRect& roi,
+                 const QColor& color,
+                 const QString& label,
+                 bool dashed,
+                 bool visible) {
+        roi_ = roi;
+        roi_color_ = color;
+        roi_label_ = label;
+        roi_dashed_ = dashed;
+        roi_visible_ = visible;
+        update();
+    }
+
+    void set_has_frame(bool has_frame) {
+        has_frame_ = has_frame;
+        update();
+    }
+
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
@@ -34,7 +52,9 @@ protected:
             painter.drawText(rect(), Qt::AlignCenter, QStringLiteral("摄像头未打开，请选择设备或 RTSP 流并点击“打开画面”"));
             return;
         }
-        if (!visible_ || boxes_.empty() || !video_) {
+        const bool draw_boxes = visible_ && !boxes_.empty();
+        const bool draw_roi = roi_visible_ && roi_.isValid();
+        if ((!draw_boxes && !draw_roi) || !video_) {
             return;
         }
         const QSize fs = video_->frame_size();
@@ -50,26 +70,64 @@ protected:
         const qreal sy = img_rect.height() / static_cast<qreal>(fs.height());
 
         painter.setRenderHint(QPainter::Antialiasing, false);
-        QPen pen(QColor(239, 68, 68), 1.8);  // crisp red bounding box
-        painter.setPen(pen);
-        painter.setBrush(Qt::NoBrush);
-
         QFont font = painter.font();
         font.setPointSize(9);
         font.setBold(true);
         painter.setFont(font);
 
-        for (size_t i = 0; i < boxes_.size(); ++i) {
-            const auto& b = boxes_[i];
+        if (draw_boxes) {
+            QPen pen(QColor(239, 68, 68), 1.8);  // crisp red bounding box
+            painter.setPen(pen);
+            painter.setBrush(Qt::NoBrush);
+
+            for (size_t i = 0; i < boxes_.size(); ++i) {
+                const auto& b = boxes_[i];
+                const QRectF r(
+                    img_rect.left() + static_cast<qreal>(b.x) * sx,
+                    img_rect.top() + static_cast<qreal>(b.y) * sy,
+                    std::max<qreal>(2.0, static_cast<qreal>(b.width) * sx),
+                    std::max<qreal>(2.0, static_cast<qreal>(b.height) * sy));
+                painter.drawRect(r);
+                if (boxes_.size() <= 80) {
+                    painter.drawText(QPointF(r.left(), std::max<qreal>(img_rect.top() + 12.0, r.top() - 3.0)),
+                                     QString::number(i + 1));
+                }
+            }
+        }
+
+        if (draw_roi) {
             const QRectF r(
-                img_rect.left() + static_cast<qreal>(b.x) * sx,
-                img_rect.top() + static_cast<qreal>(b.y) * sy,
-                std::max<qreal>(2.0, static_cast<qreal>(b.width) * sx),
-                std::max<qreal>(2.0, static_cast<qreal>(b.height) * sy));
+                img_rect.left() + static_cast<qreal>(roi_.x()) * sx,
+                img_rect.top() + static_cast<qreal>(roi_.y()) * sy,
+                std::max<qreal>(4.0, static_cast<qreal>(roi_.width()) * sx),
+                std::max<qreal>(4.0, static_cast<qreal>(roi_.height()) * sy));
+
+            QPen roi_pen(roi_color_, 2.0, roi_dashed_ ? Qt::DashLine : Qt::SolidLine);
+            painter.setPen(roi_pen);
+            painter.setBrush(Qt::NoBrush);
             painter.drawRect(r);
-            if (boxes_.size() <= 80) {
-                painter.drawText(QPointF(r.left(), std::max<qreal>(img_rect.top() + 12.0, r.top() - 3.0)),
-                                 QString::number(i + 1));
+
+            const QPointF center = r.center();
+            QPen cross_pen(roi_color_, 1.2);
+            painter.setPen(cross_pen);
+            painter.drawLine(QPointF(center.x() - 5.0, center.y()), QPointF(center.x() + 5.0, center.y()));
+            painter.drawLine(QPointF(center.x(), center.y() - 5.0), QPointF(center.x(), center.y() + 5.0));
+
+            if (!roi_label_.isEmpty()) {
+                const QFontMetrics fm(font);
+                const int pad_x = 5;
+                const int pad_y = 2;
+                const qreal badge_w = fm.horizontalAdvance(roi_label_) + 2 * pad_x;
+                const qreal badge_h = fm.height() + 2 * pad_y;
+                qreal bx = std::clamp(r.left(), img_rect.left(), std::max(img_rect.left(), img_rect.right() - badge_w));
+                qreal by = r.top() - badge_h - 2.0;
+                if (by < img_rect.top()) {
+                    by = r.top() + 2.0;
+                }
+                const QRectF badge_rect(bx, by, badge_w, badge_h);
+                painter.fillRect(badge_rect, QColor(15, 23, 42, 185));
+                painter.setPen(roi_color_);
+                painter.drawText(badge_rect, Qt::AlignCenter, roi_label_);
             }
         }
     }
@@ -79,6 +137,11 @@ private:
     std::vector<uv::core::BoundingBox> boxes_;
     bool visible_ = true;
     bool has_frame_ = false;
+    QRect roi_;
+    QColor roi_color_ = QColor(34, 197, 94);
+    QString roi_label_;
+    bool roi_dashed_ = false;
+    bool roi_visible_ = false;
 };
 
 namespace {
@@ -164,7 +227,7 @@ void RhiVideoWidget::present_frame(const uint8_t* pixel_data,
     has_frame_ = true;
     texture_dirty_ = true;
     if (was_empty && overlay_) {
-        overlay_->set_data(boxes_, boxes_visible_, true);
+        overlay_->set_has_frame(true);
     }
     update();
 }
@@ -178,11 +241,28 @@ void RhiVideoWidget::set_bounding_boxes(std::vector<uv::core::BoundingBox> boxes
     update();
 }
 
+void RhiVideoWidget::set_roi_overlay(const QRect& roi,
+                                     const QColor& color,
+                                     const QString& label,
+                                     bool dashed,
+                                     bool visible) {
+    if (overlay_) {
+        overlay_->set_roi(roi, color, label, dashed, visible);
+    }
+}
+
+void RhiVideoWidget::clear_roi_overlay() {
+    if (overlay_) {
+        overlay_->set_roi(QRect(), QColor(34, 197, 94), QString(), false, false);
+    }
+}
+
 void RhiVideoWidget::clear_frame() {
     has_frame_ = false;
     texture_dirty_ = false;
     boxes_.clear();
     if (overlay_) {
+        overlay_->set_roi(QRect(), QColor(34, 197, 94), QString(), false, false);
         overlay_->set_data(boxes_, boxes_visible_, false);
     }
     update();

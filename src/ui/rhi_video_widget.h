@@ -3,8 +3,11 @@
 #include "core/models.h"
 
 #include <QByteArray>
+#include <QColor>
+#include <QRect>
 #include <QRectF>
 #include <QSize>
+#include <QString>
 #include <QRhiWidget>
 #include <rhi/qrhi.h>
 
@@ -44,6 +47,12 @@ public:
                        VideoPixelFormat format);
 
     void set_bounding_boxes(std::vector<uv::core::BoundingBox> boxes, bool visible = true);
+    void set_roi_overlay(const QRect& roi,
+                         const QColor& color = QColor(34, 197, 94),
+                         const QString& label = QString(),
+                         bool dashed = false,
+                         bool visible = true);
+    void clear_roi_overlay();
     void clear_frame();
 
     QSize frame_size() const { return frame_size_; }

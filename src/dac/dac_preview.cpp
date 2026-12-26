@@ -9,48 +9,6 @@
 
 namespace uv::dac {
 
-namespace {
-
-void compute_gray_stats(const uint8_t* base,
-                        int stride,
-                        int width,
-                        int height,
-                        BrightnessSample& sample) {
-    const size_t total = static_cast<size_t>(std::max(0, width)) *
-                         static_cast<size_t>(std::max(0, height));
-    if (total == 0) {
-        sample.mean = 0.0;
-        sample.stddev = 0.0;
-        sample.clipped_low_ratio = 0.0;
-        sample.clipped_high_ratio = 0.0;
-        return;
-    }
-
-    uint64_t sum = 0;
-    uint64_t sum_sq = 0;
-    uint64_t clip_low = 0;
-    uint64_t clip_high = 0;
-    for (int y = 0; y < height; ++y) {
-        const uint8_t* row = base + static_cast<size_t>(y) * static_cast<size_t>(stride);
-        for (int x = 0; x < width; ++x) {
-            const uint8_t v = row[x];
-            sum += v;
-            sum_sq += static_cast<uint64_t>(v) * static_cast<uint64_t>(v);
-            if (v == 0) ++clip_low;
-            if (v == 255) ++clip_high;
-        }
-    }
-    const double n = static_cast<double>(total);
-    const double mean = static_cast<double>(sum) / n;
-    const double var = std::max(0.0, static_cast<double>(sum_sq) / n - mean * mean);
-    sample.mean = mean;
-    sample.stddev = std::sqrt(var);
-    sample.clipped_low_ratio = static_cast<double>(clip_low) / n;
-    sample.clipped_high_ratio = static_cast<double>(clip_high) / n;
-}
-
-}  // namespace
-
 DacCameraPreview::DacCameraPreview(const QCameraDevice& device,
                                    const QSize& requested_resolution,
                                    QObject* parent)
@@ -121,6 +79,7 @@ void DacCameraPreview::close() {
         closed_ = true;
         latest_.reset();
         latest_sample_.reset();
+        last_spot_center_.reset();
     }
     if (camera_) {
         camera_->stop();
@@ -140,9 +99,11 @@ void DacCameraPreview::on_video_frame(const QVideoFrame& frame) {
     const double captured_at = ManualDacSession::default_monotonic_seconds();
     if (!frame.isValid()) return;
 
+    std::optional<std::pair<double, double>> fallback_center;
     {
         std::lock_guard<std::mutex> lock(mtx_);
         if (closed_) return;
+        fallback_center = last_spot_center_;
     }
 
     QVideoFrame copy = frame;
@@ -164,7 +125,7 @@ void DacCameraPreview::on_video_frame(const QVideoFrame& frame) {
             std::memcpy(out.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(w),
                         row, static_cast<size_t>(w));
         }
-        compute_gray_stats(bits, stride, w, h, out.sample);
+        analyze_point_source_frame(bits, w, h, stride, out.sample, {}, fallback_center);
         copy.unmap();
     } else {
         QImage img = frame.toImage();
@@ -188,11 +149,18 @@ void DacCameraPreview::on_video_frame(const QVideoFrame& frame) {
                         static_cast<size_t>(w) * 4u);
         }
 
-        compute_gray_stats(gray.constBits(), static_cast<int>(gray.bytesPerLine()), w, h, out.sample);
+        analyze_point_source_frame(
+            gray.constBits(), w, h, static_cast<int>(gray.bytesPerLine()), out.sample, {}, fallback_center);
     }
 
     std::lock_guard<std::mutex> lock(mtx_);
     if (!closed_) {
+        if (out.sample.has_point_source_metrics && out.sample.spot_count >= 1) {
+            last_spot_center_ = {
+                out.sample.roi_x + out.sample.roi_width * 0.5,
+                out.sample.roi_y + out.sample.roi_height * 0.5,
+            };
+        }
         actual_resolution_ = QSize(out.width, out.height);
         latest_sample_ = out.sample;
         latest_ = std::move(out);

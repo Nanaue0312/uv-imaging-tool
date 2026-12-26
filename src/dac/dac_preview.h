@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace uv::dac {
@@ -77,6 +78,7 @@ private:
     QSize actual_resolution_;
     std::optional<DacPreviewFrame> latest_;
     std::optional<BrightnessSample> latest_sample_;
+    std::optional<std::pair<double, double>> last_spot_center_;
 };
 
 }  // namespace uv::dac

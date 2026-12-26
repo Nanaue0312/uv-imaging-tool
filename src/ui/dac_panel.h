@@ -57,6 +57,7 @@ public:
 
     void set_output_root(const std::filesystem::path& root);
     void set_cameras(const QList<QCameraDevice>& cameras);
+    void ensure_scanned();
 
     bool is_connected() const { return !previews_.empty(); }
     bool is_active() const { return session_ && session_->is_active(); }
@@ -145,12 +146,20 @@ private:
     void update_target_curve_summary();
     void render_project();
     void render_curve_plot();
+    void sync_table_selection(int row);
+    void sync_current_node_ui(uint16_t x);
     void update_controls();
     bool fresh_samples() const;
     bool can_record() const;
     bool can_auto_calibrate() const;
     void show_restore_result(const std::vector<std::string>& errors);
     void show_verification_dialog(const uv::dac::VerificationReport& report);
+    uv::dac::LightAdjustAction prompt_light_intensity_adjustment(const uv::dac::LightAdjustRequest& req);
+    struct PendingOpenRequest {
+        QCameraDevice target_camera;
+        QSize target_resolution;
+    };
+    void open_target_from_catalog(const QCameraDevice& target_camera, const QSize& target_resolution);
     std::optional<uv::dac::DacDeviceEndpoint> match_endpoint(const QCameraDevice& cam) const;
     std::optional<uv::calibration::AdbDevice> selected_adb_device() const;
     uv::dac::AutoCalibrationOptions current_auto_options() const;
@@ -160,6 +169,7 @@ private:
     std::filesystem::path output_root_;
     QList<QCameraDevice> cameras_;
     std::vector<uv::dac::DacDeviceEndpoint> catalog_;
+    std::optional<PendingOpenRequest> pending_open_;
     std::map<std::string, QSize> ref_res_selections_;
 
     // Reference mode & target brightness curve
@@ -210,7 +220,6 @@ private:
 
     // Top compact configuration bar
     QComboBox* ref_mode_combo_ = nullptr;
-    QPushButton* scan_button_ = nullptr;
 
     QWidget* dual_ref_container_ = nullptr;
     QComboBox* reference_combo_ = nullptr;

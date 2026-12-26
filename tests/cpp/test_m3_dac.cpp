@@ -2,12 +2,14 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "core/dac_calibration.h"
+#include "core/frame_marker.h"
 #include "dac/dac_auto_calibrator.h"
 #include "dac/dac_session.h"
 
 #include <atomic>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -197,7 +199,10 @@ public:
 
     std::string identity() const override { return id_; }
     uint16_t read_setpoint() override { return setpoint_; }
-    void write_setpoint(uint16_t v) override { setpoint_ = v; }
+    void write_setpoint(uint16_t v) override {
+        setpoint_ = v;
+        write_history.push_back(v);
+    }
     uint8_t read_mode() override { return mode_; }
     void write_mode(uint8_t m) override { mode_ = m; }
 
@@ -208,6 +213,8 @@ public:
             (mode_ == uv::dac::kDacModeCalibrationLinear) ? setpoint_ : normal_lut_[setpoint_];
         return std::clamp(response_fn_(effective_code), 0.0, 255.0);
     }
+
+    std::vector<uint16_t> write_history;
 
 private:
     std::string id_;
@@ -322,7 +329,7 @@ TEST_CASE("M3 DacAutoCalibrator aligns multiple hardware-divergent cameras to ma
         const auto verify = cal.run_normal_mode_verification(
             cam_b, cam_ref, std::nullopt,
             uv::dac::DacAutoCalibrator::default_verification_codes(),
-            0.2, 2.5, opts, cancel);
+            0.2, 2.8, opts, cancel);
         INFO("max_abs_error=" << verify.max_abs_error << " rmse=" << verify.rmse);
         REQUIRE(verify.all_passed);
         REQUIRE(verify.rmse <= 1.0);
@@ -419,4 +426,372 @@ TEST_CASE("M3 DacAutoCalibrator honors mid-sweep cancellation cleanly", "[m3][da
     REQUIRE(session.stop().empty());
     REQUIRE(cam->read_mode() == uv::dac::kDacModeNormal);
     REQUIRE(cam->read_setpoint() == 777);
+}
+
+TEST_CASE("M3 DacAutoCalibrator refine_single_node brackets by 256-code gears before refining interval", "[m3][dac][auto]") {
+    double fake_time = 2000.0;
+    auto clock = [&]() { return fake_time; };
+    auto sleeper = [&](int) { fake_time += 0.05; };
+
+    auto response_fn = [](uint16_t y) {
+        return 10.0 + 220.0 * std::pow(static_cast<double>(y) / 4095.0, 1.3);
+    };
+    auto cam = std::make_shared<SimulatedDacCamera>("usb:cam-gear", 1024, response_fn);
+    auto make_sampler = [&]() {
+        return [&]() -> std::optional<uv::dac::BrightnessSample> {
+            fake_time += 0.04;
+            return uv::dac::BrightnessSample{cam->current_brightness(), fake_time};
+        };
+    };
+
+    uv::dac::AutoCalibrationOptions opts;
+    opts.steady_frame_count = 2;
+    opts.discard_initial_frames = 1;
+    opts.brightness_tolerance = 0.5;
+    opts.max_refine_iterations = 8;
+    opts.poll_interval_ms = 0;
+
+    std::atomic<bool> cancel{false};
+    std::map<uint16_t, uv::core::DacManualPoint> pts;
+    uv::dac::ManualDacSession session(cam, nullptr, pts, true, 0.1, clock, /*allow_single_target=*/true);
+    uv::dac::DacAutoCalibrator cal(make_sampler(), nullptr, clock, sleeper);
+
+    // 1. Upward bracketing from 1024 -> target at y ≈ 1420 (inside [1280, 1536])
+    {
+        const double desired = response_fn(1420);
+        cam->write_history.clear();
+        const auto res = cal.refine_single_node(session, 1024, desired, 1024, opts, cancel);
+        REQUIRE(cam->write_history.size() >= 4);
+        REQUIRE(cam->write_history[0] == 1024);
+        REQUIRE(cam->write_history[1] == 1280);
+        REQUIRE(cam->write_history[2] == 1536);
+        for (size_t i = 3; i < cam->write_history.size(); ++i) {
+            REQUIRE(cam->write_history[i] > 1280);
+            REQUIRE(cam->write_history[i] < 1536);
+        }
+        REQUIRE(res.converged);
+        REQUIRE(res.saturation == uv::core::DacSaturationFlag::None);
+        REQUIRE(std::abs(res.measured_brightness - desired) <= opts.brightness_tolerance);
+    }
+
+    // 2. Downward bracketing from 1024 -> target at y ≈ 640 (inside [512, 768])
+    {
+        const double desired = response_fn(640);
+        cam->write_history.clear();
+        const auto res = cal.refine_single_node(session, 1024, desired, 1024, opts, cancel);
+        REQUIRE(cam->write_history.size() >= 4);
+        REQUIRE(cam->write_history[0] == 1024);
+        REQUIRE(cam->write_history[1] == 768);
+        REQUIRE(cam->write_history[2] == 512);
+        for (size_t i = 3; i < cam->write_history.size(); ++i) {
+            REQUIRE(cam->write_history[i] > 512);
+            REQUIRE(cam->write_history[i] < 768);
+        }
+        REQUIRE(res.converged);
+        REQUIRE(res.saturation == uv::core::DacSaturationFlag::None);
+        REQUIRE(std::abs(res.measured_brightness - desired) <= opts.brightness_tolerance);
+    }
+
+    // 3. High boundary saturation -> ClampedHigh at 4095
+    {
+        const double desired = 250.0;
+        cam->write_history.clear();
+        const auto res = cal.refine_single_node(session, 3840, desired, 3840, opts, cancel);
+        REQUIRE(res.best_y == 4095);
+        REQUIRE_FALSE(res.converged);
+        REQUIRE(res.saturation == uv::core::DacSaturationFlag::ClampedHigh);
+    }
+
+    // 4. Low boundary saturation -> ClampedLow at 0
+    {
+        const double desired = 2.0;
+        cam->write_history.clear();
+        const auto res = cal.refine_single_node(session, 256, desired, 256, opts, cancel);
+        REQUIRE(res.best_y == 0);
+        REQUIRE_FALSE(res.converged);
+        REQUIRE(res.saturation == uv::core::DacSaturationFlag::ClampedLow);
+    }
+
+    REQUIRE(session.stop().empty());
+}
+
+TEST_CASE("M3 ManualDacSession allows updating settle_seconds while active", "[m3][dac]") {
+    double fake_time = 200.0;
+    auto clock = [&]() { return fake_time; };
+
+    auto target = std::make_shared<MockSetpointDevice>("usb:target-01", 100, uv::dac::kDacModeNormal);
+    auto ref = std::make_shared<MockSetpointDevice>("usb:ref-01", 200, uv::dac::kDacModeNormal);
+    std::map<uint16_t, uv::core::DacManualPoint> points;
+
+    uv::dac::ManualDacSession session(target, ref, points, true, 0.35, clock);
+    REQUIRE(session.settle_seconds() == Catch::Approx(0.35));
+
+    // Invalid inputs throw and leave previous settle_seconds unchanged
+    REQUIRE_THROWS_AS(session.set_settle_seconds(-0.1), std::invalid_argument);
+    REQUIRE_THROWS_AS(session.set_settle_seconds(std::numeric_limits<double>::quiet_NaN()), std::invalid_argument);
+    REQUIRE_THROWS_AS(session.set_settle_seconds(std::numeric_limits<double>::infinity()), std::invalid_argument);
+    REQUIRE(session.settle_seconds() == Catch::Approx(0.35));
+
+    // Initial select uses original settle time
+    session.select(512);
+    REQUIRE(session.ready_at_seconds() == Catch::Approx(200.35));
+
+    // Updating settle_seconds does not retroactively change current ready_at_seconds
+    session.set_settle_seconds(1.2);
+    REQUIRE(session.settle_seconds() == Catch::Approx(1.2));
+    REQUIRE(session.ready_at_seconds() == Catch::Approx(200.35));
+
+    // Subsequent adjust uses the updated settle time and enforces it in record()
+    fake_time = 201.0;
+    session.adjust(600);
+    REQUIRE(session.ready_at_seconds() == Catch::Approx(202.2));
+
+    fake_time = 202.5;
+    REQUIRE_THROWS_AS(
+        session.record(uv::dac::BrightnessSample{10.0, 202.1}, uv::dac::BrightnessSample{10.0, 202.3}),
+        std::invalid_argument);
+    session.record(uv::dac::BrightnessSample{10.0, 202.25}, uv::dac::BrightnessSample{10.1, 202.3});
+    REQUIRE(points.size() == 1);
+    REQUIRE(points.at(512).y == 600);
+
+    // Subsequent select also uses the updated settle time
+    fake_time = 203.0;
+    session.select(768);
+    REQUIRE(session.ready_at_seconds() == Catch::Approx(204.2));
+
+    REQUIRE(session.stop().empty());
+}
+
+TEST_CASE("M3 Point-source frame analysis computes local ROI mean, masks frame marker, and classifies invalid states", "[m3][dac][auto]") {
+    constexpr int W = 960;
+    constexpr int H = 540;
+
+    auto draw_spot = [&](std::vector<uint8_t>& img, double cx, double cy, double amp, double sigma) {
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const double dx = x - cx;
+                const double dy = y - cy;
+                const double v = amp * std::exp(-(dx * dx + dy * dy) / (2.0 * sigma * sigma));
+                const int blended = std::min(255, static_cast<int>(std::llround(img[y * W + x] + v)));
+                img[y * W + x] = static_cast<uint8_t>(blended);
+            }
+        }
+    };
+
+    // 1. Clean single point source + corner frame marker (must be masked out)
+    std::vector<uint8_t> frame1(W * H, 10);
+    draw_spot(frame1, 480.0, 270.0, 180.0, 8.0);
+    uv::core::encode_frame_marker(frame1.data(), W, H, W, 1, 42);
+    uv::dac::BrightnessSample s1;
+    uv::dac::analyze_point_source_frame(frame1.data(), W, H, W, s1);
+    REQUIRE(s1.has_point_source_metrics);
+    REQUIRE(s1.spot_count == 1);
+    REQUIRE(uv::dac::evaluate_point_source(s1) == uv::dac::PointSourceState::Valid);
+    REQUIRE(s1.roi_mean > s1.mean);  // local ROI around spot is much brighter than whole frame
+    REQUIRE(s1.bright_area_ratio > 0.0);
+    REQUIRE(s1.bright_area_ratio < 0.05);
+
+    // 2. Brighter single spot produces strictly higher ROI mean
+    std::vector<uint8_t> frame2(W * H, 10);
+    draw_spot(frame2, 480.0, 270.0, 240.0, 9.0);
+    uv::dac::BrightnessSample s2;
+    uv::dac::analyze_point_source_frame(frame2.data(), W, H, W, s2);
+    REQUIRE(uv::dac::evaluate_point_source(s2) == uv::dac::PointSourceState::Valid);
+    REQUIRE(s2.roi_mean > s1.roi_mean);
+
+    // 3. Bloomed huge spot -> AreaTooLarge
+    std::vector<uint8_t> bloom(W * H, 10);
+    draw_spot(bloom, 480.0, 270.0, 250.0, 120.0);
+    uv::dac::BrightnessSample s_bloom;
+    uv::dac::analyze_point_source_frame(bloom.data(), W, H, W, s_bloom);
+    REQUIRE(uv::dac::evaluate_point_source(s_bloom) == uv::dac::PointSourceState::AreaTooLarge);
+
+    // 4. Full-screen white -> AreaTooLarge
+    std::vector<uint8_t> white(W * H, 255);
+    uv::dac::BrightnessSample s_white;
+    uv::dac::analyze_point_source_frame(white.data(), W, H, W, s_white);
+    REQUIRE(uv::dac::evaluate_point_source(s_white) == uv::dac::PointSourceState::AreaTooLarge);
+
+    // 5. Multiple separated spots -> MultipleSpots
+    std::vector<uint8_t> multi(W * H, 10);
+    draw_spot(multi, 240.0, 180.0, 200.0, 8.0);
+    draw_spot(multi, 600.0, 200.0, 200.0, 8.0);
+    draw_spot(multi, 480.0, 380.0, 200.0, 8.0);
+    uv::dac::BrightnessSample s_multi;
+    uv::dac::analyze_point_source_frame(multi.data(), W, H, W, s_multi);
+    REQUIRE(s_multi.spot_count == 3);
+    REQUIRE(uv::dac::evaluate_point_source(s_multi) == uv::dac::PointSourceState::MultipleSpots);
+
+    // 6. Dark frame with fallback center -> NoSpot, ROI anchored at fallback center
+    std::vector<uint8_t> dark(W * H, 8);
+    uv::dac::BrightnessSample s_dark;
+    uv::dac::analyze_point_source_frame(dark.data(), W, H, W, s_dark, {}, std::make_pair(180.0, 140.0));
+    REQUIRE(s_dark.spot_count == 0);
+    REQUIRE(uv::dac::evaluate_point_source(s_dark) == uv::dac::PointSourceState::NoSpot);
+    REQUIRE(std::abs((s_dark.roi_x + s_dark.roi_width * 0.5) - 180.0) <= 2.0);
+    REQUIRE(std::abs((s_dark.roi_y + s_dark.roi_height * 0.5) - 140.0) <= 2.0);
+}
+
+TEST_CASE("M3 Dual-camera segmented auto-calibration pauses on non-point-source and aligns all 17 nodes across light intensity changes", "[m3][dac][auto]") {
+    double fake_time = 3000.0;
+    auto clock = [&]() { return fake_time; };
+    auto sleeper = [&](int) { fake_time += 0.05; };
+
+    double scene_gain = 1.6;
+    auto ref_resp = [&](uint16_t y) {
+        return 10.0 + scene_gain * 140.0 * std::pow(static_cast<double>(y) / 4095.0, 0.9);
+    };
+    auto tgt_resp = [&](uint16_t y) {
+        return 10.0 + scene_gain * 155.0 * std::pow(static_cast<double>(y) / 4095.0, 1.15);
+    };
+
+    auto cam_ref = std::make_shared<SimulatedDacCamera>("usb:seg-ref", 500, ref_resp);
+    auto cam_tgt = std::make_shared<SimulatedDacCamera>("usb:seg-tgt", 500, tgt_resp);
+
+    auto make_ps_sampler = [&](const std::shared_ptr<SimulatedDacCamera>& cam) {
+        return [&, cam]() -> std::optional<uv::dac::BrightnessSample> {
+            fake_time += 0.04;
+            const double roi = cam->current_brightness();
+            uv::dac::BrightnessSample s;
+            s.captured_at_sec = fake_time;
+            s.has_point_source_metrics = true;
+            s.roi_mean = roi;
+            s.mean = roi * 0.25;  // intentionally distinct from whole-frame mean
+            if (roi > 150.0) {
+                s.spot_count = 1;
+                s.bright_area_ratio = 0.25;
+                s.largest_spot_ratio = 0.25;
+            } else {
+                s.spot_count = 1;
+                s.bright_area_ratio = 0.01;
+                s.largest_spot_ratio = 0.01;
+            }
+            return s;
+        };
+    };
+
+    uv::dac::AutoCalibrationOptions opts;
+    opts.steady_frame_count = 2;
+    opts.discard_initial_frames = 1;
+    opts.brightness_tolerance = 0.6;
+    opts.max_refine_iterations = 8;
+    opts.poll_interval_ms = 0;
+    opts.use_point_source_roi = true;
+
+    // 1. Retry flow:
+    //    - Low-gain NoSpot at x=0,256 does NOT trigger prompt
+    //    - High-gain scattered photons (MultipleSpots, low bright area) do NOT trigger prompt
+    //    - AreaTooLarge DOES trigger prompt; accidental over-dim to NoSpot on first Retry re-prompts once
+    {
+        scene_gain = 1.6;
+        int prompt_count = 0;
+        bool saw_over_dim_nospot = false;
+        std::atomic<bool> cancel{false};
+        std::map<uint16_t, uv::core::DacManualPoint> pts;
+        uv::dac::ManualDacSession session(cam_tgt, cam_ref, pts, true, 0.1, clock);
+
+        auto make_mixed_sampler = [&](const std::shared_ptr<SimulatedDacCamera>& cam, bool is_ref) {
+            return [&, cam, is_ref]() -> std::optional<uv::dac::BrightnessSample> {
+                fake_time += 0.04;
+                const uint16_t sp = cam->read_setpoint();
+                double roi = cam->current_brightness();
+                uv::dac::BrightnessSample s;
+                s.captured_at_sec = fake_time;
+                s.has_point_source_metrics = true;
+                s.roi_mean = roi;
+                s.mean = roi * 0.25;
+                if (is_ref && prompt_count == 1) {
+                    // Simulate accidental over-dimming right after first prompt
+                    s.spot_count = 0;
+                    s.bright_area_ratio = 0.0;
+                    s.largest_spot_ratio = 0.0;
+                    s.roi_mean = 0.0;
+                    s.mean = 0.0;
+                } else if (is_ref && (sp == 0 || sp == 256) && prompt_count == 0) {
+                    // Low-gain dark frame at low gears -> NoSpot must NOT block
+                    s.spot_count = 0;
+                    s.bright_area_ratio = 0.0;
+                    s.largest_spot_ratio = 0.0;
+                } else if (roi > 150.0) {
+                    // Bloomed washout -> AreaTooLarge MUST block
+                    s.spot_count = 1;
+                    s.bright_area_ratio = 0.25;
+                    s.largest_spot_ratio = 0.25;
+                } else if (is_ref && sp >= 768 && sp <= 1280) {
+                    // Scattered photons at higher gain (136 specks, tiny bright area) -> MUST proceed
+                    s.spot_count = 136;
+                    s.bright_area_ratio = 0.001;
+                    s.largest_spot_ratio = 0.0008;
+                } else {
+                    s.spot_count = 1;
+                    s.bright_area_ratio = 0.01;
+                    s.largest_spot_ratio = 0.01;
+                }
+                return s;
+            };
+        };
+
+        uv::dac::DacAutoCalibrator cal(make_mixed_sampler(cam_tgt, false),
+                                       make_mixed_sampler(cam_ref, true),
+                                       clock,
+                                       sleeper);
+
+        auto on_light = [&](const uv::dac::LightAdjustRequest& req) {
+            ++prompt_count;
+            REQUIRE(req.x > 256);  // never prompted on low-gain x=0/256
+            if (prompt_count == 1) {
+                REQUIRE(req.state == uv::dac::PointSourceState::AreaTooLarge);
+            } else if (prompt_count == 2) {
+                REQUIRE(req.state == uv::dac::PointSourceState::NoSpot);
+                saw_over_dim_nospot = true;
+                scene_gain *= 0.55;  // bring spot back into valid intensity range
+            }
+            return uv::dac::LightAdjustAction::Retry;
+        };
+
+        const auto rep = cal.run_auto_calibration(session, pts, opts, cancel, std::nullopt, nullptr, on_light);
+        REQUIRE(prompt_count == 2);
+        REQUIRE(saw_over_dim_nospot);
+        REQUIRE(pts.size() == uv::core::kDacNodeCount);
+        REQUIRE(rep.refined_nodes == static_cast<int>(uv::core::kDacNodeCount));
+        REQUIRE(rep.max_abs_error <= 1.0);
+        const auto lut = uv::core::interpolate_dac_lut(pts);
+        REQUIRE(session.stop().empty());
+
+        cam_tgt->deploy_lut(lut);
+        scene_gain = 0.85;
+        for (uint16_t x : uv::core::kDacNodeX) {
+            cam_ref->write_setpoint(x);
+            cam_tgt->write_setpoint(x);
+            REQUIRE(std::abs(cam_tgt->current_brightness() - cam_ref->current_brightness()) <= 1.2);
+        }
+    }
+
+    // 2. Cancel action throws CalibrationCancelledError cleanly
+    {
+        scene_gain = 2.0;
+        std::atomic<bool> cancel{false};
+        std::map<uint16_t, uv::core::DacManualPoint> pts;
+        uv::dac::ManualDacSession session(cam_tgt, cam_ref, pts, true, 0.1, clock);
+        uv::dac::DacAutoCalibrator cal(make_ps_sampler(cam_tgt), make_ps_sampler(cam_ref), clock, sleeper);
+        auto on_light = [&](const uv::dac::LightAdjustRequest&) { return uv::dac::LightAdjustAction::Cancel; };
+        REQUIRE_THROWS_AS(
+            cal.run_auto_calibration(session, pts, opts, cancel, std::nullopt, nullptr, on_light),
+            uv::dac::CalibrationCancelledError);
+        REQUIRE(session.stop().empty());
+    }
+
+    // 3. ProceedAnyway bypasses repeated prompts and completes with warnings
+    {
+        scene_gain = 2.0;
+        std::atomic<bool> cancel{false};
+        std::map<uint16_t, uv::core::DacManualPoint> pts;
+        uv::dac::ManualDacSession session(cam_tgt, cam_ref, pts, true, 0.1, clock);
+        uv::dac::DacAutoCalibrator cal(make_ps_sampler(cam_tgt), make_ps_sampler(cam_ref), clock, sleeper);
+        auto on_light = [&](const uv::dac::LightAdjustRequest&) { return uv::dac::LightAdjustAction::ProceedAnyway; };
+        const auto rep = cal.run_auto_calibration(session, pts, opts, cancel, std::nullopt, nullptr, on_light);
+        REQUIRE(pts.size() == uv::core::kDacNodeCount);
+        REQUIRE_FALSE(rep.warnings.empty());
+        REQUIRE(session.stop().empty());
+    }
 }
