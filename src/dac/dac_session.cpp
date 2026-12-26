@@ -78,6 +78,13 @@ public:
         }
     }
 
+    uint16_t read_calibration_max() override {
+        std::string err;
+        const auto value = ensure_handle().read_calibration_max(&err);
+        if (!value) throw std::runtime_error("读取目标机 DAC 标定上限失败：" + err);
+        return *value;
+    }
+
     uint8_t read_mode() override {
         auto& h = ensure_handle();
         std::string err;
@@ -324,6 +331,8 @@ std::vector<DacDeviceEndpoint> discover_dac_devices() {
         ep.vendor_id = cam.vendor_id;
         ep.product_id = cam.product_id;
         ep.current_mode = *mode_opt;
+        const auto limit = handle->read_calibration_max(&err);
+        if (limit && *limit > 0 && *limit <= 4095) ep.calibration_max = limit;
         ep.current_setpoint = static_cast<uint16_t>(*sat_opt);
         if (!cam.serial_number.empty()) {
             ep.identity = "usb:" + cam.serial_number;
@@ -392,6 +401,18 @@ ManualDacSession::ManualDacSession(std::shared_ptr<SetpointDevice> target,
     if (original_target_mode_ != kDacModeNormal ||
         (reference_ && original_reference_mode_ != kDacModeNormal)) {
         throw std::invalid_argument("检测到残留线性模式；请先点击“恢复正常模式”并确认，再开始标定。");
+    }
+
+    // Discovery can be stale. Never substitute the PU maximum for this limit.
+    target_max_ = target_->read_calibration_max();
+    if (target_max_ == 0 || target_max_ > 4095) {
+        throw std::invalid_argument("目标机返回的 DAC 标定上限无效，请检查固件配置。");
+    }
+    for (const auto& entry : points_) {
+        if (entry.second.y > target_max_) {
+            throw std::invalid_argument("已有标定点超过目标机上限 " + std::to_string(target_max_) +
+                                        "，请先备份并清空标定点。");
+        }
     }
 
     active_ = true;
@@ -481,7 +502,7 @@ void ManualDacSession::select(uint16_t x) {
         throw std::invalid_argument("请选择固定 17 点中的参考输入。");
     }
     const auto it = points_.find(x);
-    const uint16_t y = (it != points_.end()) ? it->second.y : x;
+    const uint16_t y = std::min(target_max_, (it != points_.end()) ? it->second.y : x);
 
     current_x_.reset();
     current_y_.reset();
@@ -504,7 +525,9 @@ void ManualDacSession::select(uint16_t x) {
 
 void ManualDacSession::write_target_raw(uint16_t y) {
     require_active();
-    validate_code(y);
+    if (y > target_max_) {
+        throw std::invalid_argument("目标输出码超出标定范围 0.." + std::to_string(target_max_));
+    }
     current_y_.reset();
     ready_at_sec_ = std::numeric_limits<double>::infinity();
     try {
@@ -540,23 +563,10 @@ void ManualDacSession::write_reference_raw(uint16_t x) {
 
 void ManualDacSession::adjust(uint16_t y) {
     require_active();
-    validate_code(y);
     if (!current_x_.has_value()) {
         throw std::invalid_argument("请先选择参考点。");
     }
-
-    current_y_.reset();
-    ready_at_sec_ = std::numeric_limits<double>::infinity();
-    try {
-        check_modes();
-        write_and_verify_setpoint(*target_, y);
-        check_modes();
-    } catch (...) {
-        stop();
-        throw;
-    }
-    current_y_ = y;
-    ready_at_sec_ = clock_() + settle_seconds_;
+    write_target_raw(y);
 }
 
 void ManualDacSession::record(const BrightnessSample& reference_sample,

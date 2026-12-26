@@ -90,6 +90,8 @@ bool write_dac_mode(const std::string& device_id,
 class NativeDacHandle {
 public:
     virtual ~NativeDacHandle() = default;
+    // XU 0x0E, independent of the full 12-bit PU saturation range.
+    virtual std::optional<uint16_t> read_calibration_max(std::string* error_out = nullptr) = 0;
     virtual std::optional<uint8_t> read_mode(std::string* error_out = nullptr) = 0;
     virtual bool write_mode(uint8_t mode, std::string* error_out = nullptr) = 0;
     virtual std::optional<int32_t> read_saturation(std::string* error_out = nullptr) = 0;

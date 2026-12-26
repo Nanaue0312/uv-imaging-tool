@@ -148,6 +148,7 @@ private:
     void render_curve_plot();
     void sync_table_selection(int row);
     void sync_current_node_ui(uint16_t x);
+    void set_target_range(std::optional<uint16_t> limit);
     void update_controls();
     bool fresh_samples() const;
     bool can_record() const;
@@ -251,6 +252,7 @@ private:
     QProgressBar* auto_progress_bar_ = nullptr;
 
     QComboBox* point_combo_ = nullptr;
+    QLabel* target_range_label_ = nullptr;
     QSpinBox* target_spin_ = nullptr;
     QSlider* target_slider_ = nullptr;
     QPushButton* apply_button_ = nullptr;

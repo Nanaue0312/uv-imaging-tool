@@ -76,6 +76,7 @@ public:
     virtual std::string identity() const = 0;
     virtual uint16_t read_setpoint() = 0;
     virtual void write_setpoint(uint16_t value) = 0;
+    virtual uint16_t read_calibration_max() = 0;
     virtual uint8_t read_mode() = 0;
     virtual void write_mode(uint8_t mode) = 0;
 };
@@ -89,6 +90,7 @@ struct DacDeviceEndpoint {
     uint16_t product_id = 0;
     uint8_t current_mode = 0;
     uint16_t current_setpoint = 0;
+    std::optional<uint16_t> calibration_max; // Optional on NORMAL-only reference cameras.
 };
 
 /**
@@ -136,6 +138,7 @@ public:
     double settle_seconds() const { return settle_seconds_; }
     void set_settle_seconds(double settle_seconds);
 
+    uint16_t target_max() const { return target_max_; }
     uint16_t original_target_setpoint() const { return original_target_setpoint_; }
     uint16_t original_reference_setpoint() const { return original_reference_setpoint_; }
     uint8_t original_target_mode() const { return original_target_mode_; }
@@ -206,6 +209,7 @@ private:
     std::optional<uint16_t> current_y_;
     double ready_at_sec_ = 0.0;
 
+    uint16_t target_max_ = 0;
     uint16_t original_target_setpoint_ = 0;
     uint16_t original_reference_setpoint_ = 0;
     uint8_t original_target_mode_ = 0;

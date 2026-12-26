@@ -43,6 +43,7 @@ const GUID kDacXuGuid = {
 };
 
 constexpr ULONG kDacModeSelector = 0x0D;
+constexpr ULONG kDacCalibrationMaxSelector = 0x0E;
 constexpr int kMaxNodeProbe = 32;
 
 struct PuKeyMapping {
@@ -358,30 +359,23 @@ bool ks_procamp_get_range(HANDLE h, ULONG prop_id, PuControlRange& range_out) {
     return false;
 }
 
-bool ks_xu_ioctl(HANDLE h, ULONG flags, ULONG node_id, uint8_t& mode_byte) {
+bool ks_dac_transfer(HANDLE h, ULONG flags, ULONG node_id, ULONG selector,
+                     uint8_t* data, DWORD size) {
     KSP_NODE req{};
     req.Property.Set = kDacXuGuid;
-    req.Property.Id = kDacModeSelector;
+    req.Property.Id = selector;
     req.Property.Flags = flags | KSPROPERTY_TYPE_TOPOLOGY;
     req.NodeId = node_id;
 
-    uint8_t buf = mode_byte;
     DWORD returned = 0;
-    const BOOL ok = DeviceIoControl(
-        h, IOCTL_KS_PROPERTY,
-        &req, sizeof(req),
-        &buf, sizeof(buf),
-        &returned, nullptr);
-    if (!ok) {
-        return false;
-    }
-    if (flags == KSPROPERTY_TYPE_GET) {
-        if (returned != 1 || buf > 1) {
-            return false;
-        }
-        mode_byte = buf;
-    }
-    return true;
+    return DeviceIoControl(h, IOCTL_KS_PROPERTY, &req, sizeof(req), data, size,
+                           &returned, nullptr) &&
+           (flags != KSPROPERTY_TYPE_GET || returned == size);
+}
+
+bool ks_xu_ioctl(HANDLE h, ULONG flags, ULONG node_id, uint8_t& mode_byte) {
+    return ks_dac_transfer(h, flags, node_id, kDacModeSelector, &mode_byte, 1) &&
+           (flags != KSPROPERTY_TYPE_GET || mode_byte <= 1);
 }
 
 std::optional<ULONG> find_dac_xu_node(HANDLE h) {
@@ -585,6 +579,18 @@ class WinKsDacHandle final : public NativeDacHandle {
 public:
     WinKsDacHandle(std::string device_id, ULONG xu_node)
         : device_id_(std::move(device_id)), xu_node_(xu_node) {}
+
+    std::optional<uint16_t> read_calibration_max(std::string* error_out) override {
+        ScopedHandle handle(open_ks_device(device_id_, error_out));
+        if (!handle.valid()) return std::nullopt;
+        uint8_t data[2]{};
+        if (!ks_dac_transfer(handle.h, KSPROPERTY_TYPE_GET, xu_node_,
+                             kDacCalibrationMaxSelector, data, sizeof(data))) {
+            if (error_out) *error_out = "无法读取 XU 0x0E，请检查目标机固件。";
+            return std::nullopt;
+        }
+        return static_cast<uint16_t>(data[0] | (data[1] << 8));
+    }
 
     std::optional<uint8_t> read_mode(std::string* error_out) override {
         ScopedHandle handle(open_ks_device(device_id_, error_out));

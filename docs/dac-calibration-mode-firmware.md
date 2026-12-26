@@ -2,11 +2,7 @@
 
 ## 交付状态与兼容性
 
-上位机已按本文实现模式设置 / 查询、PU 输入控制、会话恢复与模拟测试。**固件尚未修改，也未做真实相机联调。**
-
-当前上位机使用 **selector `0x0D`**。这是本次对接选定的候选编号，不是已经核实空闲的固件编号。固件负责人必须先核对现有 XU 控制表；如有冲突，双方同步修改上位机 `noise_detect/dac/mode.py` 的 `MODE_SELECTOR`、固件描述符、请求处理及测试。不得直接刷入有冲突的实现。
-
-两个相机都需要实现本接口。旧固件只支持旧 `0x0C` 曲线接口或 PU Saturation 时，不再进入此版标定流程；不会按设备名称回退，也不会通过写入来探测能力。
+Windows 和 macOS 上位机使用 XU `0x0D` 切换模式、`0x0E` 读取目标机的标定输出上限。两台相机都要支持模式与 PU 输入；仅作为参考的相机可不支持 `0x0E`。不能用写入探测能力。实际 USB 驱动和板上电压仍需联调。
 
 ## 1. 两条接口各自负责什么
 
@@ -15,11 +11,11 @@ PU Saturation（0..4095） → 输入 x
                               │
                    XU 模式选择
                    ├─ NORMAL：正常映射路径 → DAC
-                   └─ CALIBRATION_LINEAR：输出码 = x → DAC
+                   └─ CALIBRATION_LINEAR：输出码 = min(x, 标定上限) → DAC
 ```
 
 - PU Saturation 继续用于设置、读回数值，不复用特殊输入值来传递命令。
-- XU 不再负责标定中的 17 节点曲线传输，只负责模式。
+- XU 不再负责标定中的 17 节点曲线传输，负责模式与标定上限查询。
 - 临时线性模式不得删除、覆盖或重新生成 `/userdata/dac_curve.bin`，也不得覆盖正常模式使用的内存 LUT。
 - 退出线性模式后恢复正常映射，不代表刚导出的新 LUT 已部署。
 - 不在本次范围：曲线上传、自动搜索、永久恢复出厂曲线、文件部署。
@@ -30,9 +26,10 @@ PU Saturation（0..4095） → 输入 x
 | --- | --- |
 | GUID（文本） | `41769EA2-04DE-E347-8B2B-F4341AFF003B` |
 | `guidExtensionCode` 的 16 字节 | `A2 9E 76 41 DE 04 47 E3 8B 2B F4 34 1A FF 00 3B` |
-| 模式 selector | `0x0D`，固件核对后确认 |
+| 模式 selector | `0x0D` |
 | 模式载荷 | 1 字节无符号枚举 |
-| `bmControls` | 声明 selector 13，即 **bit 12**；第二字节 OR `0x10`，不是 bit 13 |
+| 标定上限 selector | `0x0E`，2 字节小端，只读 |
+| `bmControls` | `07 36`，bit 12 为模式、bit 13 为标定上限，`bNumControls=7` |
 | `bControlSize` | 至少能容纳上述位，即至少 2 字节；保留其他有效控制位 |
 | 其他长度 / 数量字段 | `bLength`、`bNumControls` 等须与最终描述符及目标 UVC 栈一致，不能只改位图不更新配套字段 |
 
@@ -47,11 +44,20 @@ Linux 当前要求该 USB 设备描述符中恰好一个匹配 GUID 且声明模
 | 值 | 模式 | 必需语义 |
 | --- | --- | --- |
 | `0x00` | NORMAL | 使用正常 DAC 映射路径；文件存在时按原有有效 LUT 策略运行，无文件 / 无效文件沿用既有明确策略 |
-| `0x01` | CALIBRATION_LINEAR | 临时旁路 LUT，PU 输入 x 对应实际 DAC 输出码 x |
+| `0x01` | CALIBRATION_LINEAR | 临时旁路 LUT，输出码为 `min(x, 标定上限)` |
 
 不存在其他合法枚举；模式是易失状态，不能写入持久化配置。
 
-### UVC 请求
+### 目标机标定上限（XU 0x0E）
+
+读取同一 XU：`bmRequestType=0xA1`、`bRequest=GET_CUR (0x81)`、`wValue=0x0E00`、`wIndex=(unit ID << 8) | VC 接口号`、`wLength=2`。返回 uint16 小端的 **DAC 码**，不是毫伏。`GET_MAX`、`GET_DEF` 同值；`GET_MIN=0`、`GET_RES=1`、`GET_LEN=02 00`、`GET_INFO=01`；拒绝写入。
+
+- 固件启动时计算 `min(4095, floor(output_max_mv × 4096 / dac_vref_mv))`。默认 `2350/3300` 得 `2916`（`64 0B`），`2500/3300` 得 `3103`（`1F 0C`）。修改配置后需重启相机服务。
+- 扫描时查询上限，连接目标机时显示在输出 y 旁。开始标定前重新读取目标机；缺失、读取失败、非两字节、结果不在 `1..4095` 或已有标定点超限时拒绝开始，不回退到 PU 上限，也不改动已有点。
+- 17 个逻辑输入 x 和 4096 项 LUT 不变。手动输出 y、单机 17/33/65 点扫描、单点逼近和双机搜索均限制在 `0..上限`。正常模式回测与参考机仍用完整 x 范围。
+- 保存和恢复的是 PU 逻辑输入，它可以高于上限。LINEAR 期间由固件限制实际输出；NORMAL 恢复原映射，可能超过此值。这不是全局电压保护。
+
+### 模式请求（XU 0x0D）
 
 | 请求 | 建议响应 / 行为 |
 | --- | --- |
@@ -71,7 +77,7 @@ Linux 当前要求该 USB 设备描述符中恰好一个匹配 GUID 且声明模
 - `wIndex = (XU unit ID << 8) | VideoControl interface number`。
 - 数据长度按上述请求分别处理，不能让旧 34 字节长度硬编码继续作用于新控制。
 
-这些是待固件实现并在目标 UVC 栈验证的对接要求，不是固件当前能力的声明。上位机显式发送模式 GET_CUR / SET_CUR 并校验结果；GET_LEN / GET_INFO 等能力请求还可能由系统驱动发起，不能因应用层未显式调用而省略。
+上位机显式发送模式 GET_CUR / SET_CUR 并校验结果；GET_LEN / GET_INFO 等能力请求还可能由系统驱动发起，不能因应用层未显式调用而省略。
 
 长度错误、非法枚举、不能接管 DAC 控制源或输出更新失败，必须通过固件 UVC 栈的正确错误机制报告失败，不能夹紧为合法模式或伪报成功。
 
@@ -107,7 +113,7 @@ set_pu_input(x):
 ## 5. 上位机如何调用
 
 1. 只读检测模式接口与 PU 当前值，并严格关联两台视频设备身份。
-2. 开始前读取两台模式和输入，完成所有备份。
+2. 开始前读取两台模式和输入，并重新确认目标机 `0x0E` 上限，完成所有备份。
 3. 如果任何一台不是 NORMAL，拒绝开始，提示使用“恢复正常模式”。该按钮经用户确认后将两台设为 NORMAL 并读回，不修改输入；它不声称恢复上次崩溃前的输入。
 4. 只将目标设为 CALIBRATION_LINEAR，读回验证；参考保持 NORMAL。
 5. PU 分别设置参考 x、目标 y；设置前后及记录前核对模式，记录前核对输入，并等待稳定期与新画面。
@@ -127,7 +133,7 @@ set_pu_input(x):
 
 ## 7. 固件修改检查表
 
-- [ ] 核对 `0x0D` 是否可用，确认 GUID、unit ID、VC interface 和旧控制兼容策略。
+- [ ] 核对 `0x0D` 和 `0x0E` 是否可用，确认 GUID、unit ID、VC interface 和旧控制兼容策略。
 - [ ] 修改 XU 描述符、控制位图、控制长度 / 能力响应及请求分发。
 - [ ] 加入易失模式与并发保护，实现临时旁路 LUT，不触碰原曲线文件。
 - [ ] 接通 PU 12 位输入及读回，明确 DAC 控制源仲裁。
@@ -137,7 +143,7 @@ set_pu_input(x):
 
 ## 8. 联调验收
 
-1. 使用一条已知非线性 LUT，检查同一输入在 NORMAL / LINEAR 下的实际 DAC 输出，退出后恢复原映射；验证 0、4095 和中间点。
+1. 使用已知非线性 LUT 和 2350/3300 配置，确认上限为 2916；检查 0、2916、2917、4095 在 NORMAL / LINEAR 下的逻辑读回与实际输出。验证退出时恢复原输入与模式。
 2. 对 `dac_curve.bin` 做前后哈希对比，并检查正常内存 LUT 不变。
 3. 连续两次人工标定，无需删除文件、重启；只有目标进入线性模式。
 4. 验证 SET_CUR / GET_CUR、GET_LEN、GET_INFO、非法枚举、错误长度、重复设置和硬件更新失败。
@@ -147,11 +153,8 @@ set_pu_input(x):
 
 ## 9. 上位机定位
 
-- `noise_detect/dac/mode.py`：协议常量、严格编码 / 解码、描述符控制位识别。
-- `noise_detect/dac/native/backend_{windows,linux,macos}.py`：三平台模式传输与发现。
-- `noise_detect/dac/worker.py`、`devices.py`：隔离进程 IPC 与身份校验。
-- `noise_detect/dac/session.py`：开始、记录、恢复及初始化失败处理。
-- `noise_detect/ui/dac_panel.py`：前提确认、模式提示与手动恢复按钮。
-- `tests/test_dac_mode.py`、`tests/test_dac_mode_native.py`、`tests/test_dac_ui.py`：协议、恢复、模拟平台传输和 UI 测试。
-
-自动化测试仅证明相应软件逻辑与模拟调用，不证明真实固件、USB 驱动或模拟电路已通过验收。
+- `src/platform/win/win_ks_control.cpp`、`src/platform/macos/mac_iokit_control.mm`：原生 XU 读取。
+- `src/dac/dac_session.cpp`：设备发现、会话复核、标定写入、恢复。
+- `src/dac/dac_auto_calibrator.cpp`、`src/core/dac_calibration.cpp`：动态扫点、搜索与 LUT 插值。
+- `src/ui/dac_panel.cpp`：目标输出范围显示及手动控制。
+- `tests/cpp/test_m3_dac.cpp`：`[limit]` 专项回归与 `[dac]` 完整标定测试。

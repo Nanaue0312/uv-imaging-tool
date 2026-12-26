@@ -6,6 +6,7 @@
 #include "dac/dac_auto_calibrator.h"
 #include "dac/dac_session.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <functional>
@@ -24,16 +25,24 @@ public:
 
     std::string identity() const override { return id_; }
     uint16_t read_setpoint() override { return setpoint_; }
+    uint16_t read_calibration_max() override {
+        if (!limit) throw std::runtime_error("XU 0x0E unavailable");
+        return *limit;
+    }
+    std::optional<uint16_t> limit = 4095;
     void write_setpoint(uint16_t v) override {
+        ++writes;
         if (fail_setpoint_write) throw std::runtime_error("simulated setpoint write failure");
         setpoint_ = tamper_readback ? static_cast<uint16_t>((v + 1) % 4096) : v;
     }
     uint8_t read_mode() override { return mode_; }
     void write_mode(uint8_t m) override {
+        ++writes;
         if (fail_mode_write) throw std::runtime_error("simulated mode write failure");
         mode_ = m;
     }
 
+    unsigned writes = 0;
     bool fail_setpoint_write = false;
     bool fail_mode_write = false;
     bool tamper_readback = false;
@@ -203,6 +212,8 @@ public:
         setpoint_ = v;
         write_history.push_back(v);
     }
+    uint16_t read_calibration_max() override { return limit; }
+    uint16_t limit = 4095;
     uint8_t read_mode() override { return mode_; }
     void write_mode(uint8_t m) override { mode_ = m; }
 
@@ -792,6 +803,100 @@ TEST_CASE("M3 Dual-camera segmented auto-calibration pauses on non-point-source 
         const auto rep = cal.run_auto_calibration(session, pts, opts, cancel, std::nullopt, nullptr, on_light);
         REQUIRE(pts.size() == uv::core::kDacNodeCount);
         REQUIRE_FALSE(rep.warnings.empty());
+        REQUIRE(session.stop().empty());
+    }
+}
+
+TEST_CASE("M3 reads the target ceiling before any write, never the reference ceiling", "[m3][dac][limit]") {
+    auto target = std::make_shared<MockSetpointDevice>("target", 3800, uv::dac::kDacModeNormal);
+    auto ref = std::make_shared<MockSetpointDevice>("ref", 3210, uv::dac::kDacModeNormal);
+    ref->limit.reset();
+    std::map<uint16_t, uv::core::DacManualPoint> points;
+    target->limit.reset();
+    REQUIRE_THROWS_AS(uv::dac::ManualDacSession(target, ref, points, true), std::runtime_error);
+    for (uint16_t invalid : {0, 4096, 65535}) {
+        target->limit = invalid;
+        REQUIRE_THROWS_AS(uv::dac::ManualDacSession(target, ref, points, true), std::invalid_argument);
+    }
+    target->limit = 2916;
+    points[4095].y = 3000;
+    REQUIRE_THROWS_AS(uv::dac::ManualDacSession(target, ref, points, true), std::invalid_argument);
+    REQUIRE(target->writes == 0);
+    REQUIRE(ref->writes == 0);
+    points.clear();
+    for (uint16_t limit : {2916, 3103}) {
+        target->limit = limit;
+        uv::dac::ManualDacSession session(target, ref, points, true);
+        REQUIRE(session.target_max() == limit);
+        session.select(4095);
+        REQUIRE(ref->read_setpoint() == 4095);
+        REQUIRE(target->read_setpoint() == limit);
+        REQUIRE(session.current_y() == limit);
+        const auto writes = target->writes;
+        REQUIRE_THROWS_AS(session.adjust(limit + 1), std::invalid_argument);
+        REQUIRE_THROWS_AS(session.write_target_raw(4095), std::invalid_argument);
+        REQUIRE(target->writes == writes);
+        session.adjust(limit);
+        REQUIRE(session.stop().empty());
+        REQUIRE(target->read_setpoint() == 3800);
+        REQUIRE(target->read_mode() == uv::dac::kDacModeNormal);
+        REQUIRE(ref->read_setpoint() == 3210);
+    }
+}
+
+TEST_CASE("M3 output sweeps span the target ceiling without repeated probes", "[m3][dac][limit]") {
+    for (size_t n : {17, 33, 65}) {
+        const auto codes = uv::core::build_dac_sweep_codes(n, 2916);
+        REQUIRE(codes.size() == n);
+        REQUIRE(codes.front() == 0);
+        REQUIRE(codes[n / 2] == 1458);
+        REQUIRE(codes.back() == 2916);
+        REQUIRE(std::adjacent_find(codes.begin(), codes.end(), std::greater_equal<>()) == codes.end());
+    }
+    const auto full = uv::core::build_dac_sweep_codes(17, 4095);
+    REQUIRE(std::equal(full.begin(), full.end(), uv::core::kDacNodeX.begin(), uv::core::kDacNodeX.end()));
+    REQUIRE(uv::core::build_dac_sweep_codes(65, 1) == std::vector<uint16_t>{0, 1});
+    REQUIRE_THROWS_AS(uv::core::build_dac_sweep_codes(33, 0), std::invalid_argument);
+}
+
+TEST_CASE("M3 single and dual calibration cap Y, not the 4096-entry LUT domain", "[m3][dac][auto][limit]") {
+    double now = 1.0;
+    auto clock = [&] { return now; };
+    auto sleep = [&](int) { now += 0.05; };
+    auto response = [](uint16_t y) { return 10.0 + 220.0 * y / 4095.0; };
+    auto target = std::make_shared<SimulatedDacCamera>("target", 0, response);
+    target->limit = 2916;
+    auto ref = std::make_shared<SimulatedDacCamera>("ref", 0, response);
+    auto sampler = [&](auto camera) {
+        return [&, camera]() -> std::optional<uv::dac::BrightnessSample> {
+            now += 0.04;
+            return uv::dac::BrightnessSample{camera->current_brightness(), now};
+        };
+    };
+    uv::dac::AutoCalibrationOptions opts;
+    opts.steady_frame_count = 2;
+    opts.discard_initial_frames = 1;
+    opts.enable_closed_loop_refine = true;
+    opts.poll_interval_ms = 0;
+    std::atomic<bool> cancel{false};
+    for (bool dual : {false, true}) {
+        std::map<uint16_t, uv::core::DacManualPoint> points;
+        target->write_history.clear();
+        uv::dac::ManualDacSession session(target, dual ? ref : nullptr, points, true, 0.1, clock, true);
+        uv::dac::DacAutoCalibrator cal(sampler(target), sampler(ref), clock, sleep);
+        auto single = cal.refine_single_node(session, 4095, 250.0, 4095, opts, cancel);
+        REQUIRE(single.best_y == 2916);
+        REQUIRE(single.saturation == uv::core::DacSaturationFlag::ClampedHigh);
+        const auto report = cal.run_auto_calibration(session, points, opts, cancel,
+                                                     uv::core::TargetBrightnessCurve::make_linear(10, 230));
+        REQUIRE_FALSE(report.warnings.empty());
+        REQUIRE(points.size() == 17);
+        REQUIRE(points.at(4095).y == 2916);
+        REQUIRE(*std::max_element(target->write_history.begin(), target->write_history.end()) == 2916);
+        if (dual) REQUIRE(ref->read_setpoint() == 4095);
+        const auto lut = uv::core::interpolate_dac_lut(points);
+        REQUIRE(lut.size() == 4096);
+        REQUIRE(lut.back() == 2916);
         REQUIRE(session.stop().empty());
     }
 }

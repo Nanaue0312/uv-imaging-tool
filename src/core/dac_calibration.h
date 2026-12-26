@@ -108,9 +108,9 @@ struct DacExportMetadata {
 };
 
 /**
- * Generate evenly spaced sweep codes in [0, 4095] for 17 / 33 / 65 points (always includes 0 and 4095).
+ * Sweep target output codes, including 0 and max_code. Logical X nodes stay fixed.
  */
-std::vector<uint16_t> build_dac_sweep_codes(size_t count = 33);
+std::vector<uint16_t> build_dac_sweep_codes(size_t count = 33, uint16_t max_code = 4095);
 
 /**
  * Pool Adjacent Violators Algorithm (PAVA) isotonic non-decreasing regression on response samples.

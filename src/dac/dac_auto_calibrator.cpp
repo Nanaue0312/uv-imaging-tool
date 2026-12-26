@@ -196,6 +196,7 @@ AutoCalibrationReport DacAutoCalibrator::run_auto_calibration(
         throw std::runtime_error("自动标定需要在已启动的标定会话中运行。");
     }
     const bool dual = session.is_dual_camera();
+    const uint16_t target_max = session.target_max();
     if (dual && !reference_sampler_) {
         throw std::invalid_argument("双相机模式缺少参考相机亮度采样源。");
     }
@@ -291,7 +292,7 @@ AutoCalibrationReport DacAutoCalibrator::run_auto_calibration(
 
             const uint16_t init_y = (k == 0)
                 ? 0
-                : static_cast<uint16_t>(next_gear_up(static_cast<int>(prev_y), 4095));
+                : static_cast<uint16_t>(next_gear_up(static_cast<int>(prev_y), target_max));
 
             emit("refine",
                  "逐档标定 " + std::to_string(k + 1) + "/17 (x=" + std::to_string(x) + ")：对齐目标相机…",
@@ -305,7 +306,7 @@ AutoCalibrationReport DacAutoCalibrator::run_auto_calibration(
                 cancel_flag,
                 0.0,
                 prev_y,
-                4095,
+                target_max,
                 ready_floor);
 
             if (!session.current_y().has_value() || *session.current_y() != ref_res.best_y) {
@@ -350,7 +351,7 @@ AutoCalibrationReport DacAutoCalibrator::run_auto_calibration(
         if (sat_high_count > 0) {
             report.warnings.push_back(
                 "有 " + std::to_string(sat_high_count) +
-                " 个亮端节点超出目标机最高可达亮度（已截断到 y=4095）。");
+                " 个亮端节点超出目标机最高可达亮度（已截断到 y=" + std::to_string(target_max) + "）。");
         }
         if (jitter_warnings > 0) {
             report.warnings.push_back(
@@ -374,7 +375,7 @@ AutoCalibrationReport DacAutoCalibrator::run_auto_calibration(
         return report;
     }
 
-    const auto sweep_codes = uv::core::build_dac_sweep_codes(opts.sweep_point_count);
+    const auto sweep_codes = uv::core::build_dac_sweep_codes(opts.sweep_point_count, target_max);
     const int tgt_steps = static_cast<int>(sweep_codes.size());
     const int refine_steps = opts.enable_closed_loop_refine ? static_cast<int>(uv::core::kDacNodeCount) : 0;
     const int total_steps = tgt_steps + refine_steps + 1;
@@ -431,7 +432,7 @@ AutoCalibrationReport DacAutoCalibrator::run_auto_calibration(
     if (report.sweep_result.saturated_high_count > 0) {
         report.warnings.push_back(
             "有 " + std::to_string(report.sweep_result.saturated_high_count) +
-            " 个亮端节点超出目标机最高可达亮度（已截断到 y=4095）。");
+            " 个亮端节点超出目标机最高可达亮度（已截断到 y=" + std::to_string(target_max) + "）。");
     }
     if (jitter_warnings > 0) {
         report.warnings.push_back(
@@ -469,7 +470,7 @@ AutoCalibrationReport DacAutoCalibrator::run_auto_calibration(
                 cancel_flag,
                 slope,
                 prev_y,
-                4095);
+                target_max);
 
             // Park at best_y if the last iteration wasn't already there, and record formally via session
             if (!session.current_y().has_value() || *session.current_y() != ref_res.best_y) {
@@ -538,6 +539,10 @@ SinglePointRefineResult DacAutoCalibrator::refine_single_node(
     }
     if (min_y_bound > max_y_bound) {
         std::swap(min_y_bound, max_y_bound);
+    }
+    max_y_bound = std::min(max_y_bound, session.target_max());
+    if (min_y_bound > max_y_bound) {
+        throw std::invalid_argument("搜索区间超出目标机 DAC 标定范围。");
     }
     uint16_t cur_y = std::clamp(initial_y, min_y_bound, max_y_bound);
 
@@ -699,7 +704,7 @@ SinglePointRefineResult DacAutoCalibrator::refine_single_node(
     res.converged = (best_abs_err <= tol);
     if (best_y == 0 && best_l > desired_brightness + tol) {
         res.saturation = uv::core::DacSaturationFlag::ClampedLow;
-    } else if (best_y == 4095 && best_l < desired_brightness - tol) {
+    } else if (best_y == session.target_max() && best_l < desired_brightness - tol) {
         res.saturation = uv::core::DacSaturationFlag::ClampedHigh;
     }
     return res;

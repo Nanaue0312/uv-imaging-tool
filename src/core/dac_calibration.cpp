@@ -253,31 +253,20 @@ TargetBrightnessCurve TargetBrightnessCurve::from_json_string(const std::string&
     return c;
 }
 
-std::vector<uint16_t> build_dac_sweep_codes(size_t count) {
-    if (count < 2) {
-        throw std::invalid_argument("扫点数量必须至少为 2。");
+std::vector<uint16_t> build_dac_sweep_codes(size_t count, uint16_t max_code) {
+    if (count < 2 || max_code == 0 || max_code > 4095) {
+        throw std::invalid_argument("扫点数量至少为 2，目标机标定上限必须在 1..4095 范围内。");
     }
-    if (count == kDacNodeCount) {
-        return std::vector<uint16_t>(kDacNodeX.begin(), kDacNodeX.end());
-    }
+    count = std::min(count, static_cast<size_t>(max_code) + 1);
+    // Preserve the original 256/128/64-code spacing at full scale.
+    const bool full_scale_grid = max_code == 4095 && (count == 17 || count == 33 || count == 65);
+    const double span = full_scale_grid ? 4096.0 : max_code;
     std::vector<uint16_t> codes;
     codes.reserve(count);
-    const size_t segments = count - 1;
-    for (size_t i = 0; i < count; ++i) {
-        uint16_t code = 0;
-        if (i == segments) {
-            code = 4095;
-        } else {
-            const double raw = (4096.0 * static_cast<double>(i)) / static_cast<double>(segments);
-            code = static_cast<uint16_t>(std::min<int>(4095, static_cast<int>(std::llround(raw))));
-        }
-        if (codes.empty() || codes.back() != code) {
-            codes.push_back(code);
-        }
+    for (size_t i = 0; i < count - 1; ++i) {
+        codes.push_back(static_cast<uint16_t>(std::llround(span * i / (count - 1))));
     }
-    if (codes.back() != 4095) {
-        codes.push_back(4095);
-    }
+    codes.push_back(max_code);
     return codes;
 }
 

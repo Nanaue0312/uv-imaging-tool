@@ -377,7 +377,7 @@ DacPanel::DacPanel(const std::filesystem::path& output_root, QWidget* parent)
     connect(point_combo_, QOverload<int>::of(&QComboBox::activated), this, &DacPanel::on_select_point);
 
     target_spin_ = new QSpinBox(ctrl_card);
-    target_spin_->setRange(0, 4095);
+    target_spin_->setRange(0, 0);
     target_spin_->setMinimumWidth(88);
 
     apply_button_ = new QPushButton(QStringLiteral("应用"), ctrl_card);
@@ -386,13 +386,14 @@ DacPanel::DacPanel(const std::filesystem::path& output_root, QWidget* parent)
 
     node_row->addWidget(new QLabel(QStringLiteral("设定 x:"), ctrl_card));
     node_row->addWidget(point_combo_, 1);
-    node_row->addWidget(new QLabel(QStringLiteral("输出 y:"), ctrl_card));
+    target_range_label_ = new QLabel(QStringLiteral("输出 y: —"), ctrl_card);
+    node_row->addWidget(target_range_label_);
     node_row->addWidget(target_spin_, 1);
     node_row->addWidget(apply_button_);
     ctrl_layout->addLayout(node_row);
 
     target_slider_ = new QSlider(Qt::Horizontal, ctrl_card);
-    target_slider_->setRange(0, 4095);
+    target_slider_->setRange(0, 0);
     connect(target_slider_, &QSlider::valueChanged, target_spin_, &QSpinBox::setValue);
     connect(target_spin_, QOverload<int>::of(&QSpinBox::valueChanged), target_slider_, &QSlider::setValue);
     connect(target_spin_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) { update_controls(); });
@@ -1020,6 +1021,7 @@ void DacPanel::open_target_from_catalog(const QCameraDevice& target_camera, cons
         throw;
     }
 
+    set_target_range(target_ep->calibration_max);
     poll_timer_.start();
     status_label_->setText(
         is_dual_mode()
@@ -1027,6 +1029,19 @@ void DacPanel::open_target_from_catalog(const QCameraDevice& target_camera, cons
             : QStringLiteral("单机目标曲线模式已连接；点击「开始标定」后可使用「一键自动标定」对齐目标亮度曲线。"));
     update_resolution_displays();
     update_controls();
+}
+
+void DacPanel::set_target_range(std::optional<uint16_t> limit) {
+    const int maximum = limit.value_or(0);
+    // A range change can clamp the value. Do not emit a user edit on disconnect.
+    const bool spin_blocked = target_spin_->blockSignals(true);
+    const bool slider_blocked = target_slider_->blockSignals(true);
+    target_spin_->setRange(0, maximum);
+    target_slider_->setRange(0, maximum);
+    target_spin_->blockSignals(spin_blocked);
+    target_slider_->blockSignals(slider_blocked);
+    target_range_label_->setText(limit ? QStringLiteral("输出 y: 0–%1").arg(maximum)
+                                       : QStringLiteral("输出 y: —"));
 }
 
 bool DacPanel::close_connection() {
@@ -1062,6 +1077,7 @@ bool DacPanel::confirm_close(QWidget* parent) {
 
 void DacPanel::close_streams() {
     poll_timer_.stop();
+    set_target_range(std::nullopt);
     for (auto& p : previews_) {
         if (p) p->close();
     }
@@ -1312,6 +1328,8 @@ void DacPanel::on_begin_calibration() {
     const uint16_t x = static_cast<uint16_t>(point_combo_->currentData().toInt());
     const bool single_target = !is_dual_mode();
     sync_table_selection(point_combo_->currentIndex());
+    // Do not mistake a failed preflight for a failed restore of a previous session.
+    session_.reset();
     run_job(JobKind::Begin, [this, settle, x, single_target]() {
         session_ = std::make_unique<uv::dac::ManualDacSession>(
             target_conn_, reference_conn_, points_, /*confirmed=*/true, settle,
@@ -1882,6 +1900,10 @@ void DacPanel::on_job_finished() {
     }
     auto_progress_bar_->setVisible(false);
 
+    if (kind == JobKind::Begin) {
+        if (is_active() && !fault_) set_target_range(session_->target_max());
+        else set_target_range(std::nullopt);
+    }
     if (!job_error_.isEmpty()) {
         const QString err_text = job_error_;
         status_label_->setText(err_text);

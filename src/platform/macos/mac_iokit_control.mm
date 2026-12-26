@@ -43,6 +43,7 @@ constexpr uint8_t kDacXuGuidBytes[16] = {
     0xA2, 0x9E, 0x76, 0x41, 0xDE, 0x04, 0x47, 0xE3,
     0x8B, 0x2B, 0xF4, 0x34, 0x1A, 0xFF, 0x00, 0x3B,
 };
+constexpr uint8_t kDacCalibrationMaxSelector = 0x0E;
 constexpr uint8_t kDacModeSelector = 0x0D;  // bmControls bit 12 (byte[1] & 0x10)
 constexpr uint32_t kControlTimeoutMs = 1000;
 
@@ -80,6 +81,7 @@ struct UvcTopology {
     uint32_t pu_bm_controls = 0;
     std::optional<uint8_t> xu_unit_id;
     bool xu_ambiguous = false;
+    bool has_calibration_max = false;
 };
 
 const MacPuSpec* find_pu_spec(const std::string& key) {
@@ -250,6 +252,7 @@ UvcTopology parse_uvc_topology(const uint8_t* cfg_bytes,
                                 topo.xu_unit_id.reset();
                             } else if (!topo.xu_ambiguous) {
                                 topo.xu_unit_id = desc[3];
+                                topo.has_calibration_max = (desc[bm_off + 1] & 0x20u) != 0;
                             }
                         }
                     }
@@ -533,6 +536,21 @@ public:
         return true;
     }
 
+    std::optional<uint16_t> read_calibration_max(std::string* error_out) const {
+        if (topology_.xu_ambiguous || !topology_.xu_unit_id || !topology_.has_calibration_max) {
+            if (error_out) *error_out = "未找到唯一的 XU 0x0E，请检查目标机固件。";
+            return std::nullopt;
+        }
+        uint8_t data[2]{};
+        IOReturn kr = kIOReturnSuccess;
+        if (!control_transfer(0xA1, kUvcGetCur, kDacCalibrationMaxSelector << 8,
+                              *topology_.xu_unit_id, data, sizeof(data), &kr)) {
+            if (error_out) *error_out = "读取 XU 0x0E 失败（" + format_ioreturn(kr) + "）";
+            return std::nullopt;
+        }
+        return static_cast<uint16_t>(decode_uvc_int(data, sizeof(data), false));
+    }
+
     std::optional<uint8_t> read_dac_mode(std::string* error_out) const {
         if (topology_.xu_ambiguous) {
             if (error_out) *error_out = "检测到多个匹配的 DAC 标定模式 XU，拒绝猜测";
@@ -623,6 +641,11 @@ class MacIokitDacHandle final : public NativeDacHandle {
 public:
     explicit MacIokitDacHandle(std::unique_ptr<MacUvcSession> session)
         : session_(std::move(session)) {}
+
+    std::optional<uint16_t> read_calibration_max(std::string* error_out) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return session_->read_calibration_max(error_out);
+    }
 
     std::optional<uint8_t> read_mode(std::string* error_out) override {
         std::lock_guard<std::mutex> lock(mutex_);

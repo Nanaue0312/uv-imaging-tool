@@ -133,13 +133,9 @@ public:
 
     /**
      * Full automatic calibration inside an active ManualDacSession:
-     *  - Dual-camera mode (`session.is_dual_camera()`):
-     *      1) Sweep reference camera across 17 nodes to measure L_ref(x_k)
-     *      2) Sweep target camera across N codes (under CALIBRATION_LINEAR) to measure L_tgt(y)
-     *      3) Isotonic PAVA + monotone inversion -> initial 17-node y(x_k)
-     *      4) Optional closed-loop secant/bisection refinement against live reference brightness
-     *  - Single-camera mode (`!session.is_dual_camera()`):
-     *      Uses `target_curve` for L*(x_k), skips reference sweep, performs steps 2-4 against L*(x_k).
+     *  - Dual: match live reference brightness at all 17 full-range X nodes.
+     *  - Single: sweep 0..session.target_max(), invert and optionally refine.
+     *  - Both modes limit target Y to the ceiling reported by the target XU.
      *
      * Updates `points_store` in place (guaranteeing monotonic non-decreasing y across all 17 nodes).
      */
@@ -167,7 +163,7 @@ public:
         const std::atomic<bool>& cancel_flag,
         double local_slope_hint = 0.0,
         uint16_t min_y_bound = 0,
-        uint16_t max_y_bound = 4095,
+        uint16_t max_y_bound = 4095, // Always intersected with session.target_max().
         double min_ready_at_sec = 0.0);
 
     /**
